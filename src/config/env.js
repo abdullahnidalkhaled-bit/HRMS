@@ -7,6 +7,8 @@ const {
   NODE_ENV,
   PUBLIC_HOST,
   CORS_ORIGINS,
+  HEADER_TIMEOUT,
+  REQUEST_TIMEOUT,
 } = process.env;
 
 if (!JWT_SECRET || JWT_SECRET.length < 32) {
@@ -25,6 +27,8 @@ module.exports = {
   jwtSecret: JWT_SECRET,
   tokenTtlSeconds: Number(TOKEN_TTL_SECONDS) || 3600,
   isProduction,
+  HEADER_TIMEOUT,
+  REQUEST_TIMEOUT,
   publicHost: PUBLIC_HOST,
   corsOrigins: (CORS_ORIGINS || "")
     .split(",")
