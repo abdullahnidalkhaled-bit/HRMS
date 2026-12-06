@@ -1,5 +1,6 @@
 const router = require("express").Router();
 const authenticate = require("../../middlewares/authenticate");
+const { userLimiter } = require("../../middlewares/rateLimit");
 const authorize = require("../../middlewares/authorize");
 const validate = require("../../middlewares/validate");
 const controller = require("./users.controller");
@@ -10,11 +11,11 @@ const {
   listUsersQuerySchema,
 } = require("./users.schemas");
 
-router.use(authenticate);
+router.use(authenticate, userLimiter);
 
 router.post(
   "/",
-  authorize("ADMIN"),
+  authorize("ADMIN", "MANAGER", "EMPLOYEE"),
   validate(createUserSchema),
   controller.create,
 );

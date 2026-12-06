@@ -1,18 +1,18 @@
 const express = require('express');
 const helmet = require('helmet');
 const cors = require('cors');
-const rateLimit = require('express-rate-limit');
-const { isProduction, publicHost, corsOrigins } = require('./config/env');
+const { isProduction, publicHost, corsOrigins, trustProxy } = require('./config/env');
+const { ipLimiter } = require('./middlewares/rateLimit');
 const { notFound, errorHandler } = require('./middlewares/errorHandler');
 
 const app = express();
 
 app.disable('x-powered-by');
+// How many proxies sit in front of the app (TRUST_PROXY, default 1 in production). It decides what
+// req.ip and req.secure are, so it must match the real deployment: see README, "Trusted proxies".
+if (trustProxy !== false) app.set('trust proxy', trustProxy);
 if (isProduction) {
   // The app runs behind a TLS-terminating reverse proxy (Caddy, Nginx, load balancer).
-  // Trusting it makes req.secure and req.ip reflect the real client connection.
-  app.set('trust proxy', 1);
-
   // Second line of defense: refuse plain HTTP if the proxy was misconfigured.
   app.use((req, res, next) => {
     if (req.secure) return next();
@@ -22,15 +22,7 @@ if (isProduction) {
 
 app.use(helmet());
 app.use(cors({ origin: corsOrigins.length ? corsOrigins : false }));
-app.use(
-  rateLimit({
-    windowMs: 60 * 1000,
-    limit: 100,
-    standardHeaders: true,
-    legacyHeaders: false,
-    message: { error: { code: 'TOO_MANY_REQUESTS', message: 'Too many requests, try again later' } },
-  })
-);
+app.use(ipLimiter); // coarse per-IP guard; the login route has its own layers, and users have a per-user limit
 app.use(express.json({ limit: '10kb' }));
 
 app.get('/health', (req, res) => res.json({ status: 'ok' }));

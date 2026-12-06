@@ -1,0 +1,25 @@
+# A throw-away PostgreSQL for the integration tests (npm run db:test:up / npm run db:test:down).
+# Not for development data and never for production: the data lives in memory and disappears with the container.
+#
+# It matches the default of the tests (tests/support/db.js):
+#   postgresql://hr_test:hr_test@127.0.0.1:54329/hr_test
+# An unusual port (not 5432, not 5433) so it never collides with a PostgreSQL you already run. The credentials are deliberately
+# public: the server only listens on 127.0.0.1.
+services:
+  postgres-test:
+    image: postgres:18
+    environment:
+      POSTGRES_USER: hr_test
+      POSTGRES_PASSWORD: hr_test
+      POSTGRES_DB: hr_test
+    ports:
+      - "127.0.0.1:54329:5432"
+    tmpfs:
+      - /var/lib/postgresql
+    # fsync off: the data is disposable and the tests run faster
+    command: ["postgres", "-c", "fsync=off", "-c", "max_connections=200"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U hr_test -d hr_test"]
+      interval: 2s
+      timeout: 3s
+      retries: 30

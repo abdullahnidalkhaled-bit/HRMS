@@ -1,8 +1,11 @@
-const router = require("express").Router();
+const express = require("express");
 const { z } = require("zod");
-const rateLimit = require("express-rate-limit");
 const validate = require("../../middlewares/validate");
 const authenticate = require("../../middlewares/authenticate");
+const { userLimiter } = require("../../middlewares/rateLimit");
+const { createLoginRateLimit } = require("../../middlewares/loginRateLimit");
+const { jwtSecret } = require("../../config/env");
+const { kv, config } = require("../../config/rateLimit");
 const controller = require("./auth.controller");
 
 const loginSchema = z.object({
@@ -10,21 +13,24 @@ const loginSchema = z.object({
   password: z.string().min(1).max(128),
 });
 
-// Slows down password guessing: 10 attempts per 15 minutes per IP.
-const loginLimiter = rateLimit({
-  windowMs: 15 * 60 * 1000,
-  limit: 10,
-  standardHeaders: true,
-  legacyHeaders: false,
-  message: {
-    error: {
-      code: "TOO_MANY_REQUESTS",
-      message: "Too many attempts, try again later",
-    },
-  },
-});
+// Order matters: the email must be validated (and normalized) before it is used as a rate limit key.
+function createAuthRouter(
+  protect = createLoginRateLimit({ kv, config: config.login, secret: jwtSecret }),
+) {
+  const router = express.Router();
 
-router.post("/login", loginLimiter, validate(loginSchema), controller.login);
-router.get("/me", authenticate, controller.me);
+  router.post(
+    "/login",
+    protect.ipLimiter,
+    validate(loginSchema),
+    protect.failureLimiter,
+    protect.accountThrottle,
+    controller.login,
+  );
+  router.get("/me", authenticate, userLimiter, controller.me);
 
-module.exports = router;
+  return router;
+}
+
+module.exports = createAuthRouter();
+module.exports.createAuthRouter = createAuthRouter; // tests build routers with their own store and limits

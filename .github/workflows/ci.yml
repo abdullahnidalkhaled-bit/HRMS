@@ -1,0 +1,83 @@
+name: CI
+
+# Runs on every pull request and on pushes to the long-lived branches.
+on:
+  pull_request:
+  push:
+    branches: [main, develop]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A newer push to the same branch makes the older run pointless.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Node ${{ matrix.node }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [22, 24] # the engines range of package.json starts at 22
+
+    # A real PostgreSQL, the same major version the project was verified with. The credentials are throw-away
+    # values of this CI container only; no repository secret is needed.
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: hr_test
+          POSTGRES_PASSWORD: hr_test
+          POSTGRES_DB: hr_test
+        ports:
+          - 54329:5432
+        options: >-
+          --health-cmd "pg_isready -U hr_test -d hr_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+
+    env:
+      # The integration tests (tests/support/db.js) use this database; each test file works in its own schema.
+      TEST_DATABASE_URL: postgresql://hr_test:hr_test@localhost:54329/hr_test
+      # The Prisma CLI reads these two (schema.prisma). Same throw-away database.
+      DATABASE_URL: postgresql://hr_test:hr_test@localhost:54329/hr_test
+      MIGRATE_DATABASE_URL: postgresql://hr_test:hr_test@localhost:54329/hr_test
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+
+      # 1. install: exactly what package-lock.json says (fails if it is out of sync with package.json)
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Validate the Prisma schema and generate the client
+        run: |
+          npx prisma validate
+          npx prisma generate
+
+      # 2. migrate: the real migrations on an empty database (the tests then apply them again in their own schemas)
+      - name: Apply the Prisma migrations
+        run: npx prisma migrate deploy
+
+      # 3. test: unit and integration tests, real PostgreSQL. A failing test fails the job.
+      - name: Test
+        run: npm test
+
+      # 4. lint: there is no ESLint in this project; this parses every JavaScript file
+      - name: Syntax check
+        run: npm run check:syntax
+
+      # 5. dependency audit of what runs in production
+      - name: Dependency audit (production dependencies)
+        run: npm audit --omit=dev

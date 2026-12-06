@@ -4,7 +4,18 @@
   "description": "",
   "main": "index.js",
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "start": "node src/server.js",
+    "test": "node --test \"tests/**/*.test.js\"",
+    "test:unit": "node --test \"tests/**/*.unit.test.js\"",
+    "test:integration": "node --test \"tests/**/*.integration.test.js\"",
+    "check:syntax": "node scripts/check-syntax.js",
+    "audit:prod": "npm audit --omit=dev",
+    "db:test:up": "docker compose -f docker-compose.test.yml up -d --wait",
+    "db:test:down": "docker compose -f docker-compose.test.yml down -v",
+    "attendance:close-stale": "node src/jobs/closeStaleAttendance.js"
+  },
+  "engines": {
+    "node": ">=22"
   },
   "keywords": [],
   "author": "",
@@ -17,10 +28,16 @@
     "express": "^5.3.0",
     "express-rate-limit": "^8.7.5",
     "helmet": "^8.3.0",
+    "ioredis": "^5.11.1",
     "zod": "^4.6.7"
   },
   "devDependencies": {
-    "prisma": "^6.19.3"
+    "prisma": "^6.19.3",
+    "supertest": "^7.3.2"
+  },
+  "overrides": {
+    "deepmerge-ts": "8.0.2",
+    "effect": "3.22.6"
   },
   "allowScripts": {
     "prisma@6.19.3": true,

@@ -4,8 +4,8 @@ generator client {
 
 datasource db {
   provider  = "postgresql"
-  url       = env("DATABASE_URL")          // runtime: limited user (hr_app)
-  directUrl = env("MIGRATE_DATABASE_URL")  // prisma migrate: owner user (postgres)
+  url       = env("DATABASE_URL") // runtime: limited user (hr_app)
+  directUrl = env("MIGRATE_DATABASE_URL") // prisma migrate: owner user (postgres)
 }
 
 enum Role {
@@ -15,45 +15,70 @@ enum Role {
 }
 
 model OrgUnit {
-  id        String   @id @default(uuid())
+  id        String    @id @default(uuid())
   name      String
   parentId  String?
-  parent    OrgUnit? @relation("OrgUnitTree", fields: [parentId], references: [id], onDelete: Restrict)
+  parent    OrgUnit?  @relation("OrgUnitTree", fields: [parentId], references: [id], onDelete: Restrict)
   children  OrgUnit[] @relation("OrgUnitTree")
   users     User[]
-  createdAt DateTime @default(now())
-  updatedAt DateTime @updatedAt
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
 
   @@unique([parentId, name])
   @@index([parentId])
 }
 
 model User {
-  id           String   @id @default(uuid())
-  name         String
-  email        String   @unique
-  passwordHash String
-  role         Role     @default(EMPLOYEE)
-  isActive     Boolean  @default(true)
-  orgUnitId    String?
-  orgUnit      OrgUnit? @relation(fields: [orgUnitId], references: [id], onDelete: Restrict)
-  attendances  Attendance[]
-  createdAt    DateTime @default(now())
-  updatedAt    DateTime @updatedAt
+  id              String       @id @default(uuid())
+  name            String
+  email           String       @unique
+  passwordHash    String
+  role            Role         @default(EMPLOYEE)
+  isActive        Boolean      @default(true)
+  orgUnitId       String?
+  orgUnit         OrgUnit?     @relation(fields: [orgUnitId], references: [id], onDelete: Restrict)
+  attendances     Attendance[]
+  auditsAsActor   AuditLog[]   @relation("AuditActor")
+  auditsAsSubject AuditLog[]   @relation("AuditSubject")
+  createdAt       DateTime     @default(now())
+  updatedAt       DateTime     @updatedAt
 
   @@index([orgUnitId])
 }
 
 model Attendance {
-  id         String    @id @default(uuid())
-  userId     String
-  user       User      @relation(fields: [userId], references: [id], onDelete: Restrict)
-  workDate   DateTime  @db.Date
-  checkInAt  DateTime
-  checkOutAt DateTime?
-  createdAt  DateTime  @default(now())
+  id          String    @id @default(uuid())
+  userId      String
+  user        User      @relation(fields: [userId], references: [id], onDelete: Restrict)
+  workDate    DateTime  @db.Date
+  checkInAt   DateTime
+  checkOutAt  DateTime?
+  autoClosed  Boolean   @default(false) // closed by the system because the employee forgot to check out
+  correctedAt DateTime? // set when an ADMIN corrected the session; the details are in AuditLog
+  createdAt   DateTime  @default(now())
 
   @@index([userId, workDate])
+}
+
+// Append-only trail of changes that matter (written inside the same transaction as the change).
+// The application role only gets SELECT and INSERT on it (see prisma/db-roles.sql).
+model AuditLog {
+  id            String   @id @default(uuid())
+  actorId       String? // who did it; null = the system itself
+  actor         User?    @relation("AuditActor", fields: [actorId], references: [id], onDelete: Restrict)
+  subjectUserId String? // the employee the change is about
+  subject       User?    @relation("AuditSubject", fields: [subjectUserId], references: [id], onDelete: Restrict)
+  action        String // e.g. ATTENDANCE_CORRECTED
+  entity        String // e.g. Attendance
+  entityId      String
+  before        Json?
+  after         Json?
+  reason        String?
+  createdAt     DateTime @default(now())
+
+  @@index([entity, entityId])
+  @@index([subjectUserId, createdAt])
+  @@index([actorId, createdAt])
 }
 
 // Add this manually in the generated migration.sql (Prisma can't express it):

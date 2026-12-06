@@ -10,6 +10,17 @@ const dateString = z
   .regex(/^\d{4}-\d{2}-\d{2}$/, "Use format YYYY-MM-DD")
   .refine(isRealDate, "Invalid date");
 
+const idParams = z.object({ id: z.string().uuid() });
+
+// Admin correction: the new check-out (an ISO 8601 instant WITH an offset, so there is no guessing
+// about time zones) and why it is being changed. Unknown fields are rejected.
+const correctAttendanceSchema = z
+  .object({
+    checkOutAt: z.iso.datetime({ offset: true }).transform((value) => new Date(value)),
+    reason: z.string().trim().min(3, "Reason must be at least 3 characters").max(500),
+  })
+  .strict();
+
 const listAttendanceQuerySchema = z
   .object({
     page: z.coerce.number().int().min(1).default(1),
@@ -23,4 +34,4 @@ const listAttendanceQuerySchema = z
     path: ["from"],
   });
 
-module.exports = { listAttendanceQuerySchema };
+module.exports = { idParams, correctAttendanceSchema, listAttendanceQuerySchema };

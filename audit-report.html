@@ -1,0 +1,944 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Backend Audit — HRMS</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+Arabic:wght@400;500;600;700&display=swap">
+<style>
+:root{
+  --bg:#f4f6f9;--card:#fff;--ink:#16202e;--muted:#5b6678;--line:#e1e6ee;
+  --brand:#0b3a5b;--brand2:#14608f;--soft:#eaf2f9;
+  --high:#b42318;--high-bg:#fdecea;--med:#9a5b00;--med-bg:#fff3dc;--low:#175cd3;--low-bg:#e8f0fe;--ok:#067647;--ok-bg:#e4f5ec;
+  --code-bg:#0f1b2a;--code-ink:#e6edf6;--shadow:0 1px 2px rgba(16,24,40,.06),0 1px 3px rgba(16,24,40,.08);
+}
+@media (prefers-color-scheme:dark){
+  :root{--bg:#0d131b;--card:#151d28;--ink:#e6ebf2;--muted:#9aa7b8;--line:#263142;--brand:#a9d1f3;--brand2:#74b4e8;--soft:#18283a;
+  --high:#ff9188;--high-bg:#3a1b19;--med:#f5bd69;--med-bg:#3a2b12;--low:#8ab4ff;--low-bg:#172542;--ok:#62d6a0;--ok-bg:#12332a;
+  --code-bg:#090f16;--shadow:none}
+}
+*{box-sizing:border-box}
+html{scroll-behavior:smooth;scroll-padding-top:88px}
+body{margin:0;background:var(--bg);color:var(--ink);font-family:"IBM Plex Sans Arabic","Segoe UI",Tahoma,system-ui,sans-serif;line-height:1.85;font-size:16px}
+code,pre,.en{font-family:ui-monospace,"Cascadia Code",Consolas,Menlo,monospace}
+code{direction:ltr;unicode-bidi:isolate;background:var(--soft);color:var(--brand);padding:1px 7px;border-radius:5px;font-size:.88em;white-space:nowrap}
+pre{direction:ltr;text-align:left;background:var(--code-bg);color:var(--code-ink);padding:14px 16px;border-radius:10px;overflow-x:auto;font-size:13px;line-height:1.65;margin:10px 0 4px}
+pre code{background:none;color:inherit;padding:0;white-space:pre;font-size:inherit}
+a{color:var(--brand2)}
+.wrap{max-width:1180px;margin:0 auto;padding:0 20px}
+
+/* header */
+.hero{background:linear-gradient(135deg,#0b3a5b 0%,#14608f 60%,#1c7ea8 100%);color:#fff;padding:44px 0 36px}
+.hero h1{margin:6px 0 8px;font-size:34px;line-height:1.3;font-weight:700}
+.hero p{margin:0;max-width:760px;opacity:.92}
+.eyebrow{display:inline-block;font-size:13px;font-weight:600;background:rgba(255,255,255,.16);padding:2px 14px;border-radius:999px}
+.meta{display:flex;flex-wrap:wrap;gap:8px;margin-top:18px}
+.meta span{font-size:13px;background:rgba(255,255,255,.14);border:1px solid rgba(255,255,255,.22);padding:3px 12px;border-radius:999px}
+
+/* stats */
+.stats{display:grid;grid-template-columns:repeat(4,1fr);gap:14px;margin:-26px 0 26px;position:relative}
+.stat{background:var(--card);border-radius:12px;padding:16px 18px;box-shadow:var(--shadow);border:1px solid var(--line);border-top:4px solid var(--line)}
+.stat b{display:block;font-size:34px;line-height:1.1;font-weight:700}
+.stat small{color:var(--muted);font-size:13px}
+.stat.high{border-top-color:var(--high)}.stat.high b{color:var(--high)}
+.stat.med{border-top-color:var(--med)}.stat.med b{color:var(--med)}
+.stat.low{border-top-color:var(--low)}.stat.low b{color:var(--low)}
+
+/* layout */
+.shell{display:grid;grid-template-columns:230px minmax(0,1fr);gap:28px;align-items:start}
+nav.toc{position:sticky;top:16px;background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px;box-shadow:var(--shadow);font-size:14px}
+nav.toc h3{margin:0 0 6px;font-size:13px;color:var(--muted);font-weight:600}
+nav.toc a{display:flex;justify-content:space-between;gap:8px;text-decoration:none;color:var(--ink);padding:5px 8px;border-radius:7px}
+nav.toc a:hover{background:var(--soft)}
+nav.toc a i{font-style:normal;font-size:12px;color:var(--muted);background:var(--soft);border-radius:999px;padding:0 8px}
+nav.toc hr{border:0;border-top:1px solid var(--line);margin:8px 0}
+
+section.block{margin-bottom:34px}
+section.block>h2{font-size:23px;margin:0 0 6px;color:var(--brand);display:flex;align-items:center;gap:10px}
+section.block>h2 .n{font-size:13px;font-weight:600;background:var(--soft);color:var(--brand2);padding:0 12px;border-radius:999px}
+section.block>p.lead{margin:0 0 14px;color:var(--muted)}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:18px 22px;box-shadow:var(--shadow)}
+.card h3{margin:0 0 8px;font-size:17px;color:var(--brand)}
+.card ul{margin:0;padding-inline-start:20px}.card li{margin-block:4px}
+
+/* summary */
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+.verdict{border-inline-start:5px solid var(--med);background:var(--med-bg);border-radius:10px;padding:14px 18px;margin-bottom:14px}
+.verdict b{color:var(--med)}
+.bars .row{display:grid;grid-template-columns:130px 1fr 44px;gap:10px;align-items:center;margin:7px 0;font-size:14px}
+.bars .track{height:9px;background:var(--soft);border-radius:999px;overflow:hidden}
+.bars .fill{height:100%;border-radius:999px;background:linear-gradient(90deg,var(--brand2),var(--brand))}
+.bars .row span:last-child{color:var(--muted);direction:ltr;text-align:left;font-size:13px}
+ol.top{margin:0;padding-inline-start:22px}ol.top li{margin-block:6px}
+.good li::marker{color:var(--ok)}
+
+/* filter */
+.filters{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:0 0 16px;position:sticky;top:0;z-index:5;background:var(--bg);padding:10px 0;border-bottom:1px solid var(--line)}
+.filters button{font:inherit;font-size:14px;border:1px solid var(--line);background:var(--card);color:var(--ink);padding:3px 14px;border-radius:999px;cursor:pointer}
+.filters button[aria-pressed=true]{background:var(--brand);color:#fff;border-color:var(--brand)}
+.filters .sp{flex:1}
+.filters button.ghost{border-style:dashed;color:var(--muted)}
+
+/* findings */
+details.f{background:var(--card);border:1px solid var(--line);border-radius:12px;margin:0 0 10px;box-shadow:var(--shadow);border-inline-start:5px solid var(--line)}
+details.f[data-sev=high]{border-inline-start-color:var(--high)}
+details.f[data-sev=medium]{border-inline-start-color:var(--med)}
+details.f[data-sev=low]{border-inline-start-color:var(--low)}
+details.f>summary{list-style:none;cursor:pointer;padding:12px 16px;display:flex;flex-wrap:wrap;align-items:center;gap:8px 12px}
+details.f>summary::-webkit-details-marker{display:none}
+details.f>summary::before{content:"◂";color:var(--muted);transition:transform .15s}
+details.f[open]>summary::before{transform:rotate(-90deg)}
+.fid{font-family:ui-monospace,Consolas,monospace;font-size:12.5px;font-weight:700;color:var(--muted);direction:ltr}
+.ft{font-weight:600;flex:1 1 320px}
+.chips{display:flex;flex-wrap:wrap;gap:6px}
+.chip{font-size:12px;font-weight:600;padding:0 10px;border-radius:999px;line-height:22px;white-space:nowrap}
+.sev.high{background:var(--high-bg);color:var(--high)}
+.sev.medium{background:var(--med-bg);color:var(--med)}
+.sev.low{background:var(--low-bg);color:var(--low)}
+.ev.t{background:var(--ok-bg);color:var(--ok)}
+.ev.r{background:var(--soft);color:var(--muted)}
+.eff{background:var(--soft);color:var(--brand2)}
+.fb{padding:2px 20px 16px;border-top:1px dashed var(--line)}
+.fb h4{margin:14px 0 2px;font-size:14px;color:var(--brand2)}
+.fb p{margin:2px 0}
+.fb ul{margin:2px 0;padding-inline-start:20px}.fb li{margin-block:3px}
+.loc{margin:10px 0 0;font-size:13.5px;color:var(--muted)}
+.loc code{margin-inline-start:4px}
+.note{background:var(--soft);border-radius:8px;padding:8px 12px;margin-top:8px;font-size:14.5px}
+
+/* tables */
+.tw{overflow-x:auto}
+table{width:100%;border-collapse:collapse;font-size:14.5px}
+th,td{text-align:start;padding:9px 12px;border-bottom:1px solid var(--line);vertical-align:top}
+th{color:var(--brand2);font-size:13px;background:var(--soft)}
+td.num{white-space:nowrap}
+.phase{display:grid;grid-template-columns:repeat(3,1fr);gap:14px}
+.phase .card{border-top:4px solid var(--brand2)}
+.phase .card.now{border-top-color:var(--high)}.phase .card.next{border-top-color:var(--med)}.phase .card.later{border-top-color:var(--low)}
+.phase small{color:var(--muted)}
+footer{padding:26px 0 54px;color:var(--muted);font-size:13.5px;text-align:center}
+
+@media (max-width:960px){
+  .shell{grid-template-columns:1fr}
+  nav.toc{position:static;display:flex;flex-wrap:wrap;gap:4px}
+  nav.toc h3,nav.toc hr{display:none}
+  .stats{grid-template-columns:repeat(2,1fr)}
+  .grid2,.phase{grid-template-columns:1fr}
+}
+@media (max-width:520px){.hero h1{font-size:26px}.bars .row{grid-template-columns:100px 1fr 40px}}
+@media print{
+  :root{--bg:#fff;--card:#fff;--ink:#000;--muted:#444;--line:#ccc;--shadow:none}
+  .filters,nav.toc{display:none}.shell{display:block}.hero{background:#0b3a5b!important;-webkit-print-color-adjust:exact;print-color-adjust:exact}
+  details.f{break-inside:avoid}.stats{margin-top:12px}
+}
+</style>
+</head>
+<body>
+
+<header class="hero">
+  <div class="wrap">
+    <span class="eyebrow">Senior Backend Audit</span>
+    <h1>تقرير فحص الـ Backend الكامل — نظام HRMS</h1>
+    <p>مراجعة شاملة للأمان والاعتمادية وقاعدة البيانات والأداء ومنطق الأعمال وجودة التسليم، مع تجارب فعلية على الكود الحقيقي لإثبات أهم النقاط.</p>
+    <div class="meta">
+      <span>التاريخ: 2026-12-06</span>
+      <span class="en">Node.js 26 · Express 5 · Prisma 6.19 · PostgreSQL</span>
+      <span>الملفات المقروءة: 35 ملفاً (كل الـ source + schema + migration + SQL)</span>
+      <span>التجارب المنفّذة: 10</span>
+    </div>
+  </div>
+</header>
+
+<main class="wrap">
+
+  <div class="stats">
+    <div class="stat high"><b>5</b><small>High — يُصلح قبل أي إنتاج</small></div>
+    <div class="stat med"><b>16</b><small>Medium — يُجدول في الـ sprint القادم</small></div>
+    <div class="stat low"><b>11</b><small>Low — تحسينات وتنظيف</small></div>
+    <div class="stat"><b>32</b><small>إجمالي الملاحظات (لا يوجد Critical)</small></div>
+  </div>
+
+  <div class="shell">
+
+    <nav class="toc" aria-label="فهرس التقرير">
+      <h3>الملخص</h3>
+      <a href="#summary">الخلاصة التنفيذية</a>
+      <a href="#strengths">نقاط القوة</a>
+      <hr>
+      <h3>الملاحظات</h3>
+      <a href="#sec">أمان ومصادقة <i>8</i></a>
+      <a href="#ops">تشغيل واعتمادية <i>5</i></a>
+      <a href="#db">قاعدة البيانات <i>6</i></a>
+      <a href="#perf">أداء <i>3</i></a>
+      <a href="#biz">منطق الأعمال <i>5</i></a>
+      <a href="#dev">جودة وتسليم <i>5</i></a>
+      <hr>
+      <h3>المراجع</h3>
+      <a href="#evidence">التجارب والأدلة</a>
+      <a href="#roadmap">خطة الإصلاح</a>
+      <a href="#limits">حدود الفحص</a>
+    </nav>
+
+    <div>
+
+      <!-- ================= SUMMARY ================= -->
+      <section class="block" id="summary">
+        <h2>الخلاصة التنفيذية</h2>
+        <div class="verdict">
+          <b>الحكم العام:</b> المشروع منظّم ومبني بوعي أمني واضح بالنسبة لحجمه (طبقات واضحة، <span class="en">strict validation</span>، <span class="en">least-privilege DB user</span>، حماية من race conditions في الحضور). هو <b>جاهز كـ Demo / تسليم تقييم</b>، لكنه <b>غير جاهز للإنتاج</b> قبل إغلاق بنود الـ High الخمسة وبعض الـ Medium. أخطر ما وجدته أن جزءاً من الـ hardening <b>لا يعمل فعلياً</b> (الـ timeouts) وأن تصميم الـ rate limit سيقفل مستخدمين شرعيين من نفس الشبكة.
+        </div>
+        <div class="grid2">
+          <div class="card bars">
+            <h3>تقدير النضج حسب المجال <small style="color:var(--muted);font-weight:400">(تقدير شخصي من 5)</small></h3>
+            <div class="row"><span>الأمان</span><div class="track"><div class="fill" style="width:70%"></div></div><span>3.5</span></div>
+            <div class="row"><span>الاعتمادية / Ops</span><div class="track"><div class="fill" style="width:50%"></div></div><span>2.5</span></div>
+            <div class="row"><span>سلامة البيانات</span><div class="track"><div class="fill" style="width:70%"></div></div><span>3.5</span></div>
+            <div class="row"><span>الأداء</span><div class="track"><div class="fill" style="width:60%"></div></div><span>3.0</span></div>
+            <div class="row"><span>الاختبارات</span><div class="track"><div class="fill" style="width:10%"></div></div><span>0.5</span></div>
+            <div class="row"><span>قابلية الصيانة</span><div class="track"><div class="fill" style="width:72%"></div></div><span>3.6</span></div>
+          </div>
+          <div class="card">
+            <h3>أهم 5 أشياء تُصلح أولاً</h3>
+            <ol class="top">
+              <li><b>OPS-1</b> — الـ timeouts معطّلة فعلياً (إصلاح في 10 دقائق).</li>
+              <li><b>SEC-1</b> — إعادة تصميم الـ login rate limit (يقفل المكتب كله بعد 10 دخول).</li>
+              <li><b>BIZ-1</b> — نسيان الـ check-out يقفل الموظف عن الحضور بلا حل.</li>
+              <li><b>DEV-1 / DEV-2</b> — لا اختبارات، وملفات التسليم (<span class="en">Postman</span> و <span class="en">.env.example</span>) غير موجودة.</li>
+              <li><b>DB-1 / DB-2 / DB-3</b> — ضمانات السلامة التي تعتمد على الـ app فقط (races).</li>
+            </ol>
+          </div>
+        </div>
+        <div class="card" style="margin-top:14px">
+          <h3>Quick wins (أقل من ساعة لكل واحد)</h3>
+          <ul>
+            <li><b>OPS-1</b> parse للـ timeouts · <b>SEC-4</b> <code>Cache-Control: no-store</code> · <b>OPS-5</b> تحويل أخطاء 4xx بدل 500 · <b>OPS-3</b> نقل <code>/health</code> قبل الـ redirect.</li>
+            <li><b>PERF-3</b> سقف لـ <code>page</code> · <b>DEV-4</b> تنظيف <code>.env</code> من التكرار · <b>DB-6</b> <code>REVOKE CREATE ON SCHEMA public</code> + <code>statement_timeout</code>.</li>
+          </ul>
+        </div>
+      </section>
+
+      <!-- ================= STRENGTHS ================= -->
+      <section class="block" id="strengths">
+        <h2>نقاط القوة (يجب الحفاظ عليها)</h2>
+        <div class="card good">
+          <ul>
+            <li><b>بنية نظيفة:</b> <span class="en">routes → controller → service</span> و Prisma يُستدعى من الـ services فقط.</li>
+            <li><b>Validation صارم:</b> <code>zod .strict()</code> على كل الـ inputs يمنع <span class="en">mass assignment</span>، والـ params تُتحقق كـ UUID، والـ body محدود بـ 10kb.</li>
+            <li><b>Authorization على مستويين:</b> role + resource-level، مع حماية <span class="en">privilege escalation</span> في <code>updateUser</code> وحماية الـ admin من قفل نفسه.</li>
+            <li><b>Auth مكتوب بعناية:</b> <code>scrypt</code> مع salt لكل مستخدم، <code>timingSafeEqual</code>، dummy hash لمنع user enumeration بالتوقيت، JWT بـ header ثابت (يمنع <code>alg:none</code>)، تحقق من <code>exp</code>، وفرض طول السر ≥ 32 عند الإقلاع.</li>
+            <li><b>التحقق من المستخدم في كل request:</b> الـ deactivation وتغيير الـ role يسريان فوراً.</li>
+            <li><b>قاعدة بيانات محكمة:</b> <code>onDelete: Restrict</code>، <span class="en">partial unique index</span> لجلسة حضور واحدة مفتوحة، <code>CHECK</code> لترتيب الأوقات، ودور <code>hr_app</code> بلا <code>DELETE</code> على User/Attendance.</li>
+            <li><b>Concurrency في الحضور:</b> تحويل <code>P2002</code> إلى 409، و<code>updateMany</code> شرطي في الـ check-out.</li>
+            <li><b>SQL آمن:</b> الاستعلام الخام الوحيد (<code>$queryRaw</code>) يستخدم tagged template، والـ recursive CTE يستخدم <code>UNION</code> فينتهي حتى مع بيانات دائرية.</li>
+            <li><b>أخطاء موحّدة</b> بدون تسريب internals، <span class="en">CORS whitelist</span>، <code>helmet</code>، <code>x-powered-by</code> معطّل، وـ HTTPS redirect يبني الوجهة من <code>PUBLIC_HOST</code> الثابت لا من الـ Host header.</li>
+            <li><b>لا أسرار في تاريخ git</b> (فحصت <code>git log -S</code>) و<code>.env</code> مُتجاهَل.</li>
+          </ul>
+        </div>
+      </section>
+
+      <!-- ================= FILTERS ================= -->
+      <div class="filters" role="toolbar" aria-label="تصفية حسب الخطورة">
+        <span style="font-size:14px;color:var(--muted)">تصفية:</span>
+        <button data-f="all" aria-pressed="true">الكل (32)</button>
+        <button data-f="high" aria-pressed="false">High (5)</button>
+        <button data-f="medium" aria-pressed="false">Medium (16)</button>
+        <button data-f="low" aria-pressed="false">Low (11)</button>
+        <span class="sp"></span>
+        <button class="ghost" id="openAll">فتح الكل</button>
+        <button class="ghost" id="closeAll">طي الكل</button>
+      </div>
+
+      <!-- ================= SECURITY ================= -->
+      <section class="block" id="sec">
+        <h2>أمان ومصادقة <span class="n">8 ملاحظات</span></h2>
+        <p class="lead">لا توجد ثغرة تسمح باختراق مباشر بدون مصادقة، لكن توجد ثغرات في تصميم الحماية (rate limit، revocation، تكلفة الـ hashing).</p>
+
+        <details class="f" data-sev="high" id="SEC-1" open>
+          <summary><span class="fid">SEC-1</span><span class="ft">تصميم الـ Rate Limit يقفل مستخدمين شرعيين ولا يوقف الـ brute-force الموزّع</span>
+            <span class="chips"><span class="chip sev high">High</span><span class="chip ev t">✔ جُرِّب فعلياً</span><span class="chip eff">جهد: S–M</span></span></summary>
+          <div class="fb">
+            <p class="loc">الموقع: <code>src/modules/auth/auth.routes.js:14-25</code> <code>src/app.js:25-33</code></p>
+            <h4>المشكلة</h4>
+            <ul>
+              <li>المفتاح هو الـ IP فقط، و<code>loginLimiter</code> يعدّ الطلبات <b>الناجحة</b> أيضاً. جرّبت 12 تسجيل دخول <b>بكلمة مرور صحيحة</b> من نفس الـ IP: النتيجة <code>200 ×10</code> ثم <code>429 ×2</code>.</li>
+              <li>الـ limiter العام (100 طلب/دقيقة لكل IP) يُطبّق قبل المصادقة، فمكتب كامل خلف <span class="en">NAT</span> يُحسب كمستخدم واحد.</li>
+              <li>لا يوجد throttling لكل حساب: botnet بعناوين كثيرة يجرّب كلمات المرور على نفس الحساب بحرية.</li>
+              <li>الـ store في الذاكرة: يُصفَّر مع كل restart ولا يُشارك بين الـ instances.</li>
+              <li><code>trust proxy: 1</code> يفترض proxy واحداً؛ لو وُجد CDN + Load Balancer فسيظهر كل المستخدمين بـ IP واحد.</li>
+            </ul>
+            <h4>الأثر</h4>
+            <p>صباح الأحد الساعة 9:00 يسجّل 40 موظفاً دخولهم من شبكة الشركة: بعد العاشر يُحجب الجميع 15 دقيقة. أي أنه <span class="en">self-inflicted DoS</span>، وفي نفس الوقت المهاجم الموزّع غير مقيَّد.</p>
+            <h4>الإصلاح</h4>
+            <pre><code>const { ipKeyGenerator } = require("express-rate-limit");
+
+const loginLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 5,                                  // FAILED attempts per (ip + email)
+  skipSuccessfulRequests: true,
+  keyGenerator: (req) =&gt; `${ipKeyGenerator(req.ip)}|${req.body.email}`,
+  // store: new RedisStore({ ... })          // shared across instances / restarts
+});
+// validate() first so the email is already trimmed + lower-cased
+router.post("/login", ipLimiter /* loose: 100 / 15min per IP */, validate(loginSchema), loginLimiter, controller.login);</code></pre>
+            <p>وللـ limiter العام: مفتاح <code>req.user.id</code> بعد <code>authenticate</code> للـ routes المحمية، مع إضافة backoff/lockout مؤقت للحساب بعد عدد محاولات فاشلة، والتأكد من عدد الـ proxies الحقيقي في <code>trust proxy</code>.</p>
+          </div>
+        </details>
+
+        <details class="f" data-sev="medium" id="SEC-2">
+          <summary><span class="fid">SEC-2</span><span class="ft">التوكنات غير قابلة للإبطال: تغيير كلمة المرور لا يُنهي الجلسات الحالية</span>
+            <span class="chips"><span class="chip sev medium">Medium</span><span class="chip ev r">قراءة كود</span><span class="chip eff">جهد: M</span></span></summary>
+          <div class="fb">
+            <p class="loc">الموقع: <code>src/utils/token.js</code> <code>src/middlewares/authenticate.js</code> <code>users.service.js:146-160</code></p>
+            <h4>المشكلة</h4>
+            <ul>
+              <li>الـ JWT صالح حتى <code>exp</code> (ساعة افتراضياً) حتى بعد تغيير كلمة المرور أو إعادة تعيينها من الـ admin. لا يوجد logout ولا refresh token ولا <code>jti</code>.</li>
+              <li>لا claims مثل <code>iss</code> / <code>aud</code> / <code>kid</code>: تدوير السر يعني إسقاط كل الجلسات، ونفس السر في staging و production يجعل التوكنات قابلة للتبادل.</li>
+              <li>في <code>verifyToken</code> الشرط <code>data.exp &lt;= now</code> يقبل توكناً بدون <code>exp</code> (لا يمكن تزويره بدون السر، لكنها ثغرة defence-in-depth).</li>
+            </ul>
+            <h4>الإصلاح</h4>
+            <pre><code>// schema.prisma  →  User.tokenVersion Int @default(0)
+// token.js       →  payload { sub, tv: user.tokenVersion, iat, exp }
+// authenticate.js
+select: { id: true, role: true, orgUnitId: true, isActive: true, tokenVersion: true }
+if (!user || !user.isActive || user.tokenVersion !== payload.tv) throw new AppError(401, "UNAUTHENTICATED", "Invalid or expired token");
+
+// users.service.js — on password change / reset / role change / deactivate:
+update.tokenVersion = { increment: 1 };
+
+// verifyToken: reject tokens without a numeric exp
+if (typeof data.sub !== "string" || typeof data.exp !== "number" || data.exp &lt;= now) return null;</code></pre>
+            <p>إذا احتجت UX أفضل: access token قصير (10–15 دقيقة) + refresh token يُخزَّن مُجزَّأً (<span class="en">hashed</span>) في DB مع rotation.</p>
+          </div>
+        </details>
+
+        <details class="f" data-sev="medium" id="SEC-3">
+          <summary><span class="fid">SEC-3</span><span class="ft">إعدادات scrypt أقل من التوصية، بلا إمكانية ترقية، والـ hashing يمكن أن يخنق الخادم</span>
+            <span class="chips"><span class="chip sev medium">Medium</span><span class="chip ev t">✔ جُرِّب فعلياً</span><span class="chip eff">جهد: M</span></span></summary>
+          <div class="fb">
+            <p class="loc">الموقع: <code>src/utils/password.js:5-24</code></p>
+            <h4>المشكلة (بالأرقام التي قسمتها)</h4>
+            <ul>
+              <li>الاستدعاء بلا options ⇒ <code>N=16384</code> (≈ <b>42ms</b>). توصية OWASP: <code>N=2^17, r=8, p=1</code> (≈ <b>360ms</b> على نفس الجهاز).</li>
+              <li>الصيغة <code>salt:hash</code> لا تحمل الـ params ⇒ لا يمكن رفع التكلفة لاحقاً بدون كسر كل الحسابات. ومحاولة رفع <code>N</code> بدون <code>maxmem</code> ترمي <code>RangeError: memory limit exceeded</code>.</li>
+              <li><code>scrypt</code> يعمل على <span class="en">libuv threadpool</span> (4 threads) المشترك مع <code>fs</code> و<code>dns</code>: سقف ≈ <b>80 hash/ثانية</b>، وعند وجود 64 job في الطابور تأخّرت قراءة ملف بسيط <b>715ms</b> (الطبيعي ~1ms). أي login flood يبطّئ الخادم كله.</li>
+              <li><code>verifyPassword</code> يرمي <code>TypeError</code> (⇒ 500) لو كان الـ hash المخزّن بصيغة غير متوقعة.</li>
+            </ul>
+            <h4>الإصلاح</h4>
+            <pre><code>const PARAMS = { N: 2 ** 16, r: 8, p: 1, maxmem: 256 * 1024 * 1024 };   // measure on YOUR server, aim 100–250ms
+// stored: scrypt$65536$8$1$&lt;saltHex&gt;$&lt;hashHex&gt;  → params travel with the hash
+
+async function verifyPassword(pw, stored) {
+  const [alg, N, r, p, saltHex, hashHex] = stored.split("$");
+  if (alg !== "scrypt" || !hashHex) return false;        // never throw → never a 500
+  // derive with the stored params, timingSafeEqual, and rehash on login if params are outdated
+}</code></pre>
+            <ul>
+              <li>فكّر بـ <code>crypto.argon2</code> المدمج (متوفر في Node ≥ 24.7 — تحقق من توثيق نسختك) بدل أي dependency خارجية.</li>
+              <li>ارفع <code>UV_THREADPOOL_SIZE</code> وضع semaphore يحدّ التوازي في الـ hashing ويرجع <code>503/429</code> عند الامتلاء. ولا تنسَ <code>password.normalize("NFKC")</code>.</li>
+            </ul>
+          </div>
+        </details>
+
+        <details class="f" data-sev="medium" id="SEC-5">
+          <summary><span class="fid">SEC-5</span><span class="ft">لا يوجد Audit Log لعمليات حساسة في نظام HR</span>
+            <span class="chips"><span class="chip sev medium">Medium</span><span class="chip ev r">قراءة كود</span><span class="chip eff">جهد: M</span></span></summary>
+          <div class="fb">
+            <p class="loc">الموقع: <code>users.service.js</code> <code>org-units.service.js</code> (كل عمليات الكتابة)</p>
+            <h4>المشكلة</h4>
+            <p>تغيير الـ role، تعطيل مستخدم، نقل وحدة تنظيمية، إعادة تعيين كلمة مرور — لا شيء منها يُسجَّل (من فعل؟ متى؟ ماذا كانت القيمة السابقة؟). في بيانات HR هذا مطلب امتثال وتحقيق أساسي.</p>
+            <h4>الإصلاح</h4>
+            <p>جدول <code>AuditLog(id, actorId, action, entity, entityId, before jsonb, after jsonb, requestId, createdAt)</code> يُكتب داخل نفس الـ transaction للعملية، مع منح <code>hr_app</code> صلاحية <code>INSERT</code> فقط عليه (append-only). ويُفضّل لاحقاً MFA لحسابات الـ ADMIN.</p>
+          </div>
+        </details>
+
+        <details class="f" data-sev="medium" id="SEC-6">
+          <summary><span class="fid">SEC-6</span><span class="ft">دورة حياة الحساب ناقصة: لا reset، الـ seed يتجاوز سياسة كلمة المرور، وسباق الـ admin الأخير</span>
+            <span class="chips"><span class="chip sev medium">Medium</span><span class="chip ev r">قراءة كود</span><span class="chip eff">جهد: M</span></span></summary>
+          <div class="fb">
+            <p class="loc">الموقع: <code>prisma/seed.js:12-21</code> <code>users.service.js:129,174-186</code></p>
+            <ul>
+              <li><b>لا forgot/reset password:</b> المستخدم الذي ينسى كلمته يعتمد على admin يرى كلمة المرور الجديدة بنفسه. المطلوب رابط reset بتوكن لمرة واحدة، مُجزَّأ في DB، صالح 30 دقيقة، وflag <code>mustChangePassword</code> بعد أي تعيين من admin.</li>
+              <li><b>الـ seed يتجاوز السياسة:</b> يأخذ <code>SEED_ADMIN_PASSWORD</code> كما هو (كلمة المرور الحالية في <code>.env</code> طولها 8 فقط) بلا تحقق من <code>createUserSchema</code>، وبلا <code>trim().toLowerCase()</code> للإيميل — لو احتوى الإيميل حرفاً كبيراً يُنشأ الحساب لكن <code>login</code> (الذي يخفّض الحروف) لن يطابقه أبداً. (القيمة الحالية صغيرة الحروف فالمشكلة كامنة.) كما أن <code>main()</code> بلا <code>.catch</code>.</li>
+              <li><b>سباق الـ admin الأخير:</b> الحماية تمنع الـ admin من تعطيل <i>نفسه</i> فقط. لو عطّل adminان بعضهما بنفس اللحظة ينتهي النظام بلا admin فعّال. الحل: transaction يتحقق من وجود admin فعّال آخر مع <code>pg_advisory_xact_lock</code>.</li>
+            </ul>
+          </div>
+        </details>
+
+        <details class="f" data-sev="low" id="SEC-4">
+          <summary><span class="fid">SEC-4</span><span class="ft">استجابات تحتوي بيانات شخصية بلا <code>Cache-Control: no-store</code> ومعها ETag</span>
+            <span class="chips"><span class="chip sev low">Low</span><span class="chip ev t">✔ جُرِّب فعلياً</span><span class="chip eff">جهد: S</span></span></summary>
+          <div class="fb">
+            <p class="loc">الموقع: <code>src/app.js</code></p>
+            <p>تحققت من <code>/api/auth/me</code>: الاستجابة تحمل <code>ETag: W/"66-…"</code> ولا تحمل أي <code>Cache-Control</code>. قد تُخزَّن بيانات HR في cache وسيط أو متصفح مشترك.</p>
+            <pre><code>app.set("etag", false);
+app.use("/api", (req, res, next) =&gt; { res.set("Cache-Control", "no-store"); next(); });</code></pre>
+          </div>
+        </details>
+
+        <details class="f" data-sev="low" id="SEC-7">
+          <summary><span class="fid">SEC-7</span><span class="ft">تسريب معلومات: 404 مقابل 403، وتسريب اسم الوحدة الأم للموظف</span>
+            <span class="chips"><span class="chip sev low">Low</span><span class="chip ev r">قراءة كود</span><span class="chip eff">جهد: S</span></span></summary>
+          <div class="fb">
+            <p class="loc">الموقع: <code>users.service.js:88-101,103-119</code> <code>org-units.service.js:70-91</code></p>
+            <ul>
+              <li>الكود يجلب السجل أولاً ثم يفحص الصلاحية: ID غير موجود ⇒ 404، موجود بلا صلاحية ⇒ 403، فيمكن تعداد الـ IDs (الخطر منخفض لأنها UUID v4).</li>
+              <li><code>getUnit</code> يرجع <code>parent: {id, name}</code> و<code>_count.users</code> لأي موظف يطلب وحدته، رغم أن <code>getTree</code> يُخفي الأب عنه عمداً — تناقض في سياسة الرؤية.</li>
+            </ul>
+            <p><b>الإصلاح:</b> ردّ موحّد 404 للخارج عن النطاق، وـ <code>select</code> مختلف حسب الـ role.</p>
+          </div>
+        </details>
+
+        <details class="f" data-sev="low" id="SEC-8">
+          <summary><span class="fid">SEC-8</span><span class="ft">تنبيهات <code>npm audit</code>: 4 ثغرات High في سلسلة Prisma CLI، وخطة ترقية غائبة</span>
+            <span class="chips"><span class="chip sev low">Low</span><span class="chip ev t">✔ جُرِّب فعلياً</span><span class="chip eff">جهد: L</span></span></summary>
+          <div class="fb">
+            <p class="loc">الموقع: <code>package.json</code> (<code>prisma</code> ← <code>@prisma/config</code> ← <code>deepmerge-ts</code>, <code>effect</code>)</p>
+            <p><code>deepmerge-ts &lt; 8</code> (stack exhaustion) و<code>effect ≤ 3.22</code> (ReDoS) تأتي عبر أدوات الـ CLI الخاصة بـ Prisma، أي <b>ليست في مسار الـ request</b>، فالخطر العملي منخفض. الحل الكامل هو الترقية إلى Prisma 7 (<span class="en">breaking</span>: generator جديد وـ driver adapters). المطلوب: جدولة الترقية، وإضافة <code>npm audit --omit=dev</code> وـ Renovate/Dependabot في الـ CI، وحقل <code>engines</code>، واستخدام <code>npm ci</code>.</p>
+          </div>
+        </details>
+      </section>
+
+      <!-- ================= OPS ================= -->
+      <section class="block" id="ops">
+        <h2>تشغيل واعتمادية <span class="n">5 ملاحظات</span></h2>
+        <p class="lead">أضعف مجال في المشروع: الكود يعمل على جهاز المطور لكنه ينقصه ما يحتاجه الإنتاج (shutdown، health، logging).</p>
+
+        <details class="f" data-sev="high" id="OPS-1" open>
+          <summary><span class="fid">OPS-1</span><span class="ft">إعداد الـ Timeouts لا يعمل — بل يُعطّل حماية Node الافتراضية</span>
+            <span class="chips"><span class="chip sev high">High</span><span class="chip ev t">✔ جُرِّب فعلياً</span><span class="chip eff">جهد: S</span></span></summary>
+          <div class="fb">
+            <p class="loc">الموقع: <code>src/server.js:8-9</code> <code>src/config/env.js:30-31</code> <code>.env</code></p>
+            <h4>المشكلة</h4>
+            <p><code>HEADER_TIMEOUT</code> و<code>REQUEST_TIMEOUT</code> تُقرأ من <code>process.env</code> كـ <b>string</b> وتُمرَّر كما هي إلى <code>server.headersTimeout</code> و<code>server.requestTimeout</code>. والقيمة في <code>.env</code> هي <code>30_000</code> و<code>20_000</code> (مع underscore) و<code>Number("30_000")</code> يساوي <code>NaN</code>.</p>
+            <p>جرّبت على Node 26 باستخدام اتصال يرسل headers ببطء (Slowloris): مع رقم صحيح <code>1000</code> قُطع الاتصال بعد <b>1053ms</b>؛ ومع string (<code>"1_000"</code> وحتى <code>"1000"</code>) أو <code>undefined</code> أو <code>NaN</code> بقي الاتصال <b>مفتوحاً بلا حد</b>.</p>
+            <h4>الأثر</h4>
+            <p>الـ commit <i>"add request and header timeout"</i> جعل الوضع <b>أسوأ من عدم فعل شيء</b>: كان Node سيطبّق افتراضياً 60s للـ headers و300s للـ request، والآن لا يوجد أي حد ⇒ الخادم عرضة لاستنزاف الـ sockets، وبدون أي خطأ عند التشغيل يخبرك بذلك.</p>
+            <h4>الإصلاح</h4>
+            <pre><code>// env.js — parse + validate, fail fast
+const ms = (name, def) =&gt; {
+  const raw = process.env[name];
+  if (raw === undefined || raw === "") return def;
+  const n = Number(raw.replace(/_/g, ""));
+  if (!Number.isInteger(n) || n &lt;= 0) throw new Error(`${name} must be a positive integer (ms)`);
+  return n;
+};
+module.exports.HEADER_TIMEOUT  = ms("HEADER_TIMEOUT", 20000);
+module.exports.REQUEST_TIMEOUT = ms("REQUEST_TIMEOUT", 30000);
+
+// and a regression test: assert.equal(typeof server.headersTimeout, "number")</code></pre>
+            <p>الأفضل نقل كل متغيرات البيئة إلى <code>zod schema</code> واحد (انظر DEV-4).</p>
+          </div>
+        </details>
+
+        <details class="f" data-sev="medium" id="OPS-2">
+          <summary><span class="fid">OPS-2</span><span class="ft">لا Graceful Shutdown ولا معالجة <code>unhandledRejection</code>، و<code>keepAliveTimeout</code> افتراضي</span>
+            <span class="chips"><span class="chip sev medium">Medium</span><span class="chip ev r">قراءة كود</span><span class="chip eff">جهد: S</span></span></summary>
+          <div class="fb">
+            <p class="loc">الموقع: <code>src/server.js</code></p>
+            <h4>المشكلة</h4>
+            <ul>
+              <li>عند <code>SIGTERM</code> (كل deploy / scale-down) تُقطع الـ requests الجارية وتُترك الـ connections مفتوحة في Postgres لأن <code>prisma.$disconnect()</code> لا يُستدعى.</li>
+              <li><code>keepAliveTimeout</code> الافتراضي 5 ثوانٍ، أقل من idle timeout لمعظم الـ load balancers (ALB = 60s) فتظهر أخطاء <code>502</code> متقطعة.</li>
+              <li>لا handler لـ <code>unhandledRejection</code> / <code>uncaughtException</code>.</li>
+            </ul>
+            <h4>الإصلاح</h4>
+            <pre><code>server.keepAliveTimeout = 65_000;     // &gt; LB idle timeout (verify the relation with headersTimeout on your Node version)
+const shutdown = (signal) =&gt; {
+  console.log(`${signal} received, draining...`);
+  server.close(async () =&gt; { await prisma.$disconnect(); process.exit(0); });
+  server.closeIdleConnections();
+  setTimeout(() =&gt; process.exit(1), 10_000).unref();      // hard stop
+};
+["SIGTERM", "SIGINT"].forEach((s) =&gt; process.on(s, () =&gt; shutdown(s)));
+process.on("unhandledRejection", (err) =&gt; { console.error(err); shutdown("unhandledRejection"); });</code></pre>
+          </div>
+        </details>
+
+        <details class="f" data-sev="medium" id="OPS-3">
+          <summary><span class="fid">OPS-3</span><span class="ft">الـ HTTPS redirect يكسر Health Checks، و<code>/health</code> لا يفحص قاعدة البيانات</span>
+            <span class="chips"><span class="chip sev medium">Medium</span><span class="chip ev t">✔ جُرِّب فعلياً</span><span class="chip eff">جهد: S</span></span></summary>
+          <div class="fb">
+            <p class="loc">الموقع: <code>src/app.js:11-21,36</code></p>
+            <ul>
+              <li>الـ redirect middleware يسبق <code>/health</code>. جرّبت: <code>GET /health</code> عبر HTTP عادي ⇒ <code>308 → https://hr.example.com/health</code>، فأي probe من الـ LB / Kubernetes عبر HTTP يعتبر الخدمة معطّلة. (مع <code>X-Forwarded-Proto: https</code> يرجع 200.)</li>
+              <li>الـ <code>/health</code> يؤكد أن العملية حيّة فقط، لا أن الـ DB متصلة (لا <span class="en">readiness</span>).</li>
+              <li>الـ redirect بـ <code>308</code> على <code>POST /login</code> يحافظ على الـ body: العميل أرسل كلمة المرور فعلاً عبر HTTP قبل أن يُعاد توجيهه. الحماية الحقيقية هي رفض الطلب على HTTP + HSTS (يرسله <code>helmet</code> لكن المتصفح يتجاهله على HTTP، فيفيد بعد أول زيارة عبر HTTPS؛ فكّر بالـ preload).</li>
+            </ul>
+            <pre><code>// BEFORE the redirect middleware
+app.get("/health/live", (req, res) =&gt; res.json({ status: "ok" }));
+app.get("/health/ready", async (req, res) =&gt; {
+  try { await prisma.$queryRaw`SELECT 1`; res.json({ status: "ready" }); }
+  catch { res.status(503).json({ status: "db_unavailable" }); }
+});
+// for /api over plain HTTP: refuse, don't redirect a request that already carries a password
+if (!req.secure) return res.status(426).json({ error: { code: "HTTPS_REQUIRED", message: "Use HTTPS" } });</code></pre>
+          </div>
+        </details>
+
+        <details class="f" data-sev="medium" id="OPS-4">
+          <summary><span class="fid">OPS-4</span><span class="ft">لا Observability: بلا request logs ولا Request-ID ولا metrics، والـ logs قد تحمل PII</span>
+            <span class="chips"><span class="chip sev medium">Medium</span><span class="chip ev r">قراءة كود</span><span class="chip eff">جهد: M</span></span></summary>
+          <div class="fb">
+            <p class="loc">الموقع: <code>src/middlewares/errorHandler.js:58</code></p>
+            <ul>
+              <li>الـ logging الوحيد هو <code>console.error(err)</code> للـ 500؛ لا سجل للطلبات ولا للمستخدم المنفّذ ولا زمن الاستجابة ولا ربط بين أخطاء الـ client والـ server (<code>x-request-id</code>).</li>
+              <li>طباعة الـ Prisma errors كاملة قد تتضمن قيم الـ query (إيميلات، IDs) ⇒ PII في الـ logs بلا redaction.</li>
+              <li>لا metrics (latency، error rate، حالة الـ connection pool) ولا تنبيهات.</li>
+            </ul>
+            <pre><code>app.use(pinoHttp({
+  genReqId: (req) =&gt; req.headers["x-request-id"] ?? crypto.randomUUID(),
+  redact: ["req.headers.authorization", "req.body.password", "req.body.currentPassword"],
+}));
+// new PrismaClient({ log: ["warn", "error"] }) + prom-client for latency / pool metrics</code></pre>
+          </div>
+        </details>
+
+        <details class="f" data-sev="low" id="OPS-5">
+          <summary><span class="fid">OPS-5</span><span class="ft">أخطاء الـ client من Express تتحول إلى 500 (URIError، encoding…) وأخطاء الـ DB لا تُعطي 503</span>
+            <span class="chips"><span class="chip sev low">Low</span><span class="chip ev t">✔ جُرِّب فعلياً</span><span class="chip eff">جهد: S</span></span></summary>
+          <div class="fb">
+            <p class="loc">الموقع: <code>src/middlewares/errorHandler.js:31-64</code></p>
+            <p>الـ handler يعالج <code>AppError</code> و<code>entity.parse.failed</code> و<code>entity.too.large</code> فقط. جرّبت <code>GET /api/users/%E0%A4%A</code> بتوكن صحيح: Express رمى <code>URIError</code> بـ <code>status: 400</code> لكن الاستجابة كانت <b>500</b> مع stack trace في الـ logs. أي عميل يستطيع توليد 500 + log spam متى شاء (يضرّ التنبيهات). كذلك <code>P1001</code> (DB غير متاحة) و<code>P2024</code> (pool timeout) تُرجَع 500 بدل 503.</p>
+            <pre><code>const status = err.status ?? err.statusCode;
+if (status &gt;= 400 &amp;&amp; status &lt; 500) {
+  return res.status(status).json({ error: { code: err.code ?? "BAD_REQUEST", message: err.expose ? err.message : "Bad request" } });
+}
+if (["P1001", "P1002", "P2024"].includes(err.code)) {
+  return res.status(503).json({ error: { code: "SERVICE_UNAVAILABLE", message: "Try again shortly" } });
+}</code></pre>
+          </div>
+        </details>
+      </section>
+
+      <!-- ================= DB ================= -->
+      <section class="block" id="db">
+        <h2>قاعدة البيانات <span class="n">6 ملاحظات</span></h2>
+        <p class="lead">التصميم الأساسي جيد. المشكلة أن عدة ضمانات تعتمد على فحص في الـ app (check-then-act) بدل قيد في قاعدة البيانات.</p>
+
+        <details class="f" data-sev="medium" id="DB-1">
+          <summary><span class="fid">DB-1</span><span class="ft">فرادة اسم الوحدة الجذرية تُفرض في الـ app فقط (سباق) وبقواعد مختلفة عن الـ DB</span>
+            <span class="chips"><span class="chip sev medium">Medium</span><span class="chip ev r">قراءة كود</span><span class="chip eff">جهد: S–M</span></span></summary>
+          <div class="fb">
+            <p class="loc">الموقع: <code>schema.prisma:27</code> <code>org-units.service.js:22-38</code></p>
+            <ul>
+              <li>في PostgreSQL قيمة <code>NULL ≠ NULL</code> داخل unique index، فالقيد <code>@@unique([parentId, name])</code> لا يمنع وحدتين جذريتين بنفس الاسم. الحماية موجودة في <code>assertNameFree</code> فقط (فحص ثم إدخال) فطلبان متزامنان يمرّان معاً.</li>
+              <li>الـ app يقارن بـ <code>mode: "insensitive"</code> بينما الـ unique index حساس لحالة الأحرف: <code>HR</code> و<code>hr</code> يمرّان لو تجاوزت الـ app، ويوجد تناقض بين القاعدتين.</li>
+            </ul>
+            <pre><code>DROP INDEX "OrgUnit_parentId_name_key";
+CREATE UNIQUE INDEX "OrgUnit_root_name_ci"    ON "OrgUnit"(lower("name"))             WHERE "parentId" IS NULL;
+CREATE UNIQUE INDEX "OrgUnit_sibling_name_ci" ON "OrgUnit"("parentId", lower("name")) WHERE "parentId" IS NOT NULL;
+-- keep assertNameFree only as a friendlier pre-check; the index is the real guard (P2002 → 409)</code></pre>
+            <p class="note">بديل لـ PostgreSQL ≥ 15: <code>UNIQUE NULLS NOT DISTINCT</code> (لكنه لا يعالج حالة الأحرف). انتبه لـ DB-3 لأن Prisma لا يعرف هذه الـ indexes.</p>
+          </div>
+        </details>
+
+        <details class="f" data-sev="medium" id="DB-2">
+          <summary><span class="fid">DB-2</span><span class="ft">سباق إنشاء الدورات (cycles) عند نقل الوحدات التنظيمية بالتوازي</span>
+            <span class="chips"><span class="chip sev medium">Medium</span><span class="chip ev r">قراءة كود</span><span class="chip eff">جهد: S</span></span></summary>
+          <div class="fb">
+            <p class="loc">الموقع: <code>src/modules/org-units/org-units.service.js:93-130</code> (يُقرّ به الـ README)</p>
+            <p>فحص الدورة (<code>getSubtreeIds</code>) ثم <code>update</code> بلا transaction: النقلتان <i>A تحت B</i> و<i>B تحت A</i> المتزامنتان تنجحان كلتاهما. ينتج حلقة مغلقة؛ وعندها لا تصبح أي عقدة منها <b>root</b> في <code>getTree</code> فتختفي الوحدتان وكل ما تحتهما من الشجرة بصمت.</p>
+            <pre><code>await prisma.$transaction(async (tx) =&gt; {
+  await tx.$executeRaw`SELECT pg_advisory_xact_lock(42)`;   // serialize all tree mutations (admin-only, rare)
+  // ...assertParentExists + cycle check + assertNameFree + update, all through tx...
+});
+// alternative: { isolationLevel: "Serializable" } + retry on P2034</code></pre>
+          </div>
+        </details>
+
+        <details class="f" data-sev="medium" id="DB-3">
+          <summary><span class="fid">DB-3</span><span class="ft">الـ Partial Unique Index (أهم ضمانة في الحضور) يعيش في SQL يدوي قد يُحذف مع migration لاحق</span>
+            <span class="chips"><span class="chip sev medium">Medium</span><span class="chip ev r">قراءة كود · يُتحقق منه</span><span class="chip eff">جهد: S</span></span></summary>
+          <div class="fb">
+            <p class="loc">الموقع: <code>prisma/migrations/20261129085436_init/migration.sql:66-73</code> <code>schema.prisma:59-63</code></p>
+            <p>الـ index <code>Attendance_one_open_per_user</code> غير معرّف في <code>schema.prisma</code>. عند أول <code>prisma migrate dev</code> بعد تعديل الـ schema قد يولّد Prisma migration تحتوي <code>DROP INDEX</code> له (مشكلة معروفة مع الـ partial indexes — تحقّق من سلوك نسختك). النتيجة الصامتة: عودة الـ race condition في check-in وتكرار الجلسات المفتوحة. (الـ <code>CHECK</code> constraint لا يتأثر لأن Prisma يتجاهله.)</p>
+            <p><b>الإصلاح:</b> مراجعة أي migration جديدة (grep عن <code>DROP INDEX</code> في الـ CI)، واختبار integration يتأكد من وجود الـ index (<code>SELECT 1 FROM pg_indexes WHERE indexname = 'Attendance_one_open_per_user'</code>) ويشغّل check-in متوازياً ويتوقع نجاح واحد فقط.</p>
+          </div>
+        </details>
+
+        <details class="f" data-sev="medium" id="DB-4">
+          <summary><span class="fid">DB-4</span><span class="ft">فهارس ناقصة: ترتيب الحضور، قائمة المستخدمين، والبحث بـ ILIKE</span>
+            <span class="chips"><span class="chip sev medium">Medium</span><span class="chip ev r">قراءة كود</span><span class="chip eff">جهد: S</span></span></summary>
+          <div class="fb">
+            <p class="loc">الموقع: <code>schema.prisma:44,56</code> · <code>attendance.service.js:80-91</code> · <code>users.service.js:65-79</code></p>
+            <ul>
+              <li><b>Attendance</b> (أكبر جدول وينمو دائماً): كل القوائم <code>ORDER BY "checkInAt" DESC</code> لكن الفهرس الوحيد <code>(userId, workDate)</code>. عرض الـ admin/manager بلا فلتر يعمل <span class="en">scan + sort</span> على الجدول كله، وكذلك <code>COUNT(*)</code>.</li>
+              <li><b>User:</b> <code>ORDER BY "createdAt" DESC</code> بلا فهرس، والبحث <code>contains + insensitive</code> ⇒ <code>ILIKE '%x%'</code> ⇒ sequential scan.</li>
+            </ul>
+            <pre><code>// schema.prisma
+model Attendance { @@index([userId, checkInAt(sort: Desc)])  @@index([checkInAt(sort: Desc)]) }
+model User       { @@index([createdAt(sort: Desc)]) }
+
+-- raw SQL migration
+CREATE EXTENSION IF NOT EXISTS pg_trgm;
+CREATE INDEX "User_name_trgm"  ON "User" USING gin ("name"  gin_trgm_ops);
+CREATE INDEX "User_email_trgm" ON "User" USING gin ("email" gin_trgm_ops);</code></pre>
+          </div>
+        </details>
+
+        <details class="f" data-sev="medium" id="DB-6">
+          <summary><span class="fid">DB-6</span><span class="ft">إعداد الأدوار والاتصال: كلمة مرور ثابتة في المستودع، بلا timeouts ولا TLS ولا pool settings</span>
+            <span class="chips"><span class="chip sev medium">Medium</span><span class="chip ev r">قراءة كود</span><span class="chip eff">جهد: S</span></span></summary>
+          <div class="fb">
+            <p class="loc">الموقع: <code>prisma/db-roles.sql:4</code> · <code>DATABASE_URL</code></p>
+            <ul>
+              <li>السكربت المُلتزَم به يحتوي <code>PASSWORD 'ChangeThisStrongPass123'</code>: لو شُغّل كما هو فكلمة مرور حساب التطبيق معروفة لكل من يقرأ المستودع.</li>
+              <li>لا <code>REVOKE CREATE ON SCHEMA public FROM PUBLIC</code> (في PostgreSQL ≤ 14 أي role يستطيع إنشاء objects)، ولا <code>statement_timeout</code> / <code>lock_timeout</code> / <code>idle_in_transaction_session_timeout</code> للدور، ولا <code>ALTER DEFAULT PRIVILEGES</code> (الـ README يطلب إضافة الـ GRANT يدوياً لكل جدول جديد).</li>
+              <li>الـ <code>DATABASE_URL</code> بلا <code>sslmode=require</code> ولا <code>connection_limit</code> / <code>pool_timeout</code> (الـ pool الافتراضي في Prisma = <code>cpus*2+1</code> وقد يُرهق الـ DB مع عدة instances).</li>
+            </ul>
+            <pre><code>-- psql -v app_pw="$(openssl rand -base64 32)" -f db-roles.sql      (never commit the password)
+CREATE ROLE hr_app LOGIN PASSWORD :'app_pw';
+REVOKE CREATE ON SCHEMA public FROM PUBLIC;
+ALTER ROLE hr_app SET statement_timeout = '5s';
+ALTER ROLE hr_app SET lock_timeout = '3s';
+ALTER ROLE hr_app SET idle_in_transaction_session_timeout = '10s';
+
+# .env
+DATABASE_URL="postgresql://hr_app:***@db:5432/hr_system?sslmode=require&amp;connection_limit=10&amp;pool_timeout=10"</code></pre>
+          </div>
+        </details>
+
+        <details class="f" data-sev="low" id="DB-5">
+          <summary><span class="fid">DB-5</span><span class="ft">أنواع الأعمدة: UUID كنص، timestamps بلا timezone، والإيميل غير محمي بالـ DB من اختلاف الحالة</span>
+            <span class="chips"><span class="chip sev low">Low</span><span class="chip ev r">قراءة كود</span><span class="chip eff">جهد: M</span></span></summary>
+          <div class="fb">
+            <p class="loc">الموقع: <code>migration.sql</code> (كل الجداول)</p>
+            <ul>
+              <li>الـ <code>id</code> نوعه <code>TEXT</code> (36 بايت) بدل <code>uuid</code> (16 بايت)، وـ UUID v4 العشوائي يُجزّئ الـ B-tree للـ PK؛ البديل UUIDv7 (<code>uuid(7)</code> في Prisma).</li>
+              <li>الأوقات <code>TIMESTAMP(3)</code> بلا timezone: صحيحة عبر Prisma فقط وملتبسة لأي أداة SQL/BI. استخدم <code>@db.Timestamptz(3)</code>.</li>
+              <li>الإيميل <code>UNIQUE</code> حساس لحالة الأحرف والتحويل لـ lowercase يحدث في zod فقط (الـ seed يتجاوزه — انظر SEC-6). أضف <code>CHECK (email = lower(email))</code> أو <code>citext</code>.</li>
+              <li><code>Attendance.workDate</code> قيمة مشتقة من <code>checkInAt</code> ومخزّنة منفصلة (احتمال عدم تطابق) — الأفضل <span class="en">generated column</span> بحسب timezone (انظر BIZ-2).</li>
+            </ul>
+            <pre><code>id        String   @id @default(uuid(7)) @db.Uuid
+createdAt DateTime @default(now()) @db.Timestamptz(3)
+-- migration needs care: ALTER COLUMN ... TYPE uuid USING id::uuid  (and the FK columns together)</code></pre>
+          </div>
+        </details>
+      </section>
+
+      <!-- ================= PERF ================= -->
+      <section class="block" id="perf">
+        <h2>أداء <span class="n">3 ملاحظات</span></h2>
+        <p class="lead">لا مشاكل حرجة اليوم، لكن هذه النقاط ستظهر مع نمو عدد الموظفين والحضور.</p>
+
+        <details class="f" data-sev="medium" id="PERF-1">
+          <summary><span class="fid">PERF-1</span><span class="ft"><code>getTree</code> يحمّل جدول الوحدات كاملاً لكل مستخدم حتى الموظف العادي</span>
+            <span class="chips"><span class="chip sev medium">Medium</span><span class="chip ev r">قراءة كود</span><span class="chip eff">جهد: M</span></span></summary>
+          <div class="fb">
+            <p class="loc">الموقع: <code>src/modules/org-units/org-units.service.js:50-68</code></p>
+            <p>كل طلب لـ <code>/org-units/tree</code> يقرأ كل الصفوف، يبني <code>Map</code> ويرتّبها، ثم يُرجع للـ EMPLOYEE وحدته وحدها (والـ MANAGER فرعه فقط): تكلفة O(N) في الذاكرة والـ DB لنتيجة O(1).</p>
+            <pre><code>// non-ADMIN: fetch only the actor's subtree (UNION, not UNION ALL, so a bad cycle can't loop)
+const rows = await prisma.$queryRaw`
+  WITH RECURSIVE t AS (
+    SELECT id, name, "parentId" FROM "OrgUnit" WHERE id = ${actor.orgUnitId}
+    UNION
+    SELECT o.id, o.name, o."parentId" FROM "OrgUnit" o JOIN t ON o."parentId" = t.id)
+  SELECT * FROM t ORDER BY name`;
+// EMPLOYEE: a single findUnique.  ADMIN: in-memory cache (TTL 30s) invalidated on create/update/delete.</code></pre>
+          </div>
+        </details>
+
+        <details class="f" data-sev="medium" id="PERF-2">
+          <summary><span class="fid">PERF-2</span><span class="ft">عدد استعلامات زائد لكل طلب (Check-in = 3 و Check-out = 4 و CTE متكرر)</span>
+            <span class="chips"><span class="chip sev medium">Medium</span><span class="chip ev r">قراءة كود</span><span class="chip eff">جهد: M</span></span></summary>
+          <div class="fb">
+            <p class="loc">الموقع: <code>authenticate.js:15</code> · <code>attendance.service.js:20-71</code> · <code>users.service.js:75-83</code> · <code>orgTree.js</code></p>
+            <ul>
+              <li><code>authenticate</code> = استعلام DB في كل طلب (مطلوب للإبطال الفوري، لكنه الأغلى تراكمياً).</li>
+              <li><b>check-in:</b> <code>authenticate</code> + <code>findFirst</code> + <code>create</code> (الـ <code>findFirst</code> زائد لأن الـ unique index يكفي). <b>check-out:</b> <code>authenticate</code> + <code>findFirst</code> + <code>updateMany</code> + <code>findUnique</code> ⇒ 4 استعلامات يمكن أن تكون استعلاماً واحداً.</li>
+              <li>القوائم تستخدم <code>$transaction([findMany, count])</code> أي <code>BEGIN/COMMIT</code> إضافية؛ و<code>getVisibleUnitIds</code> (recursive CTE) يُعاد حسابه في كل طلب لكل manager وأحياناً أكثر من مرة.</li>
+            </ul>
+            <pre><code>// check-out in ONE statement, no race, no extra reads (use DB time, see BIZ-3)
+const [row] = await prisma.$queryRaw`
+  UPDATE "Attendance" SET "checkOutAt" = now()
+  WHERE "userId" = ${userId} AND "checkOutAt" IS NULL
+  RETURNING "id", "userId", "workDate", "checkInAt", "checkOutAt"`;
+if (!row) throw new AppError(409, "NOT_CHECKED_IN", "You have no open check-in");</code></pre>
+            <p>وأيضاً: <code>Promise.all</code> بدل الـ transaction للـ list+count، وتخزين نتيجة <code>getVisibleUnitIds</code> مؤقتاً (TTL 30s) أو closure table إن كبرت الشجرة، وـ LRU لـ <code>authenticate</code> لمدة 5–10 ثوانٍ مقابل تأخير بسيط في سريان التعطيل (قرار تجاري).</p>
+          </div>
+        </details>
+
+        <details class="f" data-sev="low" id="PERF-3">
+          <summary><span class="fid">PERF-3</span><span class="ft">الـ Pagination: <code>page</code> بلا سقف، OFFSET عميق، <code>COUNT(*)</code> دائم، ونطاق تواريخ مفتوح</span>
+            <span class="chips"><span class="chip sev low">Low</span><span class="chip ev t">✔ جُرِّب فعلياً</span><span class="chip eff">جهد: S</span></span></summary>
+          <div class="fb">
+            <p class="loc">الموقع: <code>users.schemas.js:47</code> <code>attendance.schemas.js:14</code> <code>utils/pagination.js</code></p>
+            <p>جرّبت <code>?page=9007199254740991&amp;limit=100</code>: قُبل الطلب وأُرسل <code>skip = 900719925474099000</code> إلى Prisma. كذلك يمكن طلب <code>from=0001-01-01&amp;to=9999-12-31</code>. الـ OFFSET العميق + <code>COUNT(*)</code> على جدول الحضور يصبحان بطيئين.</p>
+            <pre><code>page: z.coerce.number().int().min(1).max(10_000).default(1),
+// attendance: default window when from/to are missing, and a max span (e.g. 92 days)
+// long-term: keyset pagination on (checkInAt, id) and make `total` optional</code></pre>
+          </div>
+        </details>
+      </section>
+
+      <!-- ================= BIZ ================= -->
+      <section class="block" id="biz">
+        <h2>منطق الأعمال <span class="n">5 ملاحظات</span></h2>
+        <p class="lead">المنطق المنفَّذ صحيح، لكن هناك سيناريوهات واقعية يومية لا يغطيها.</p>
+
+        <details class="f" data-sev="high" id="BIZ-1" open>
+          <summary><span class="fid">BIZ-1</span><span class="ft">نسيان الـ Check-out يقفل الموظف عن الحضور ولا توجد طريقة تصحيح</span>
+            <span class="chips"><span class="chip sev high">High</span><span class="chip ev r">قراءة كود</span><span class="chip eff">جهد: M</span></span></summary>
+          <div class="fb">
+            <p class="loc">الموقع: <code>src/modules/attendance/attendance.service.js:20-31</code> (يُقرّ به الـ README)</p>
+            <h4>المشكلة</h4>
+            <p>أي جلسة مفتوحة تمنع <b>أي</b> check-in جديد (<code>409 ALREADY_CHECKED_IN</code>) حتى يعمل صاحبها check-out. موظف ينسى الخروج مساء الخميس يجد صباح الأحد أنه لا يستطيع تسجيل الدخول، وعند خروجه يُسجَّل له 60 ساعة عمل. لا يوجد endpoint للـ admin لإغلاق/تصحيح جلسة، ولا حد أقصى لمدة الجلسة، ولا مهمة تغلقها تلقائياً.</p>
+            <h4>الإصلاح</h4>
+            <pre><code>// 1) at check-in: close a stale session instead of blocking the user
+await prisma.$transaction(async (tx) =&gt; {
+  await tx.$executeRaw`
+    UPDATE "Attendance"
+       SET "checkOutAt" = "checkInAt" + interval '8 hours', "autoClosed" = true
+     WHERE "userId" = ${userId} AND "checkOutAt" IS NULL
+       AND "checkInAt" &lt; now() - interval '16 hours'`;   // limits are business rules → config
+  return tx.attendance.create({ data: { userId, checkInAt: now, workDate } });
+});</code></pre>
+            <ul>
+              <li>أضف عموداً <code>autoClosed Boolean</code> لتمييز الإغلاق التلقائي في التقارير.</li>
+              <li>مهمة مجدولة (<code>pg_cron</code> أو cron خارجي) تغلق الجلسات المتجاوزة للحد الأقصى.</li>
+              <li><code>PATCH /api/attendance/:id</code> للـ ADMIN مع سبب إلزامي وتسجيل في الـ Audit Log (SEC-5).</li>
+            </ul>
+          </div>
+        </details>
+
+        <details class="f" data-sev="medium" id="BIZ-2">
+          <summary><span class="fid">BIZ-2</span><span class="ft"><code>workDate</code> بتوقيت UTC فقط: يوم العمل خاطئ لمن يعمل في UTC+3</span>
+            <span class="chips"><span class="chip sev medium">Medium</span><span class="chip ev r">قراءة كود</span><span class="chip eff">جهد: M</span></span></summary>
+          <div class="fb">
+            <p class="loc">الموقع: <code>attendance.service.js:14-18</code> · <code>dateCondition</code> (سطر 73-78)</p>
+            <p>الـ <code>workDate</code> هو يوم UTC لوقت الـ check-in. لشركة في توقيت UTC+3 تُسجَّل أي بصمة بين 00:00 و03:00 محلياً على اليوم السابق، وتُحسب فلاتر <code>from/to</code> على نفس الأساس فتظهر تقارير شهرية بحدود يوم خاطئة. لا يوجد مفهوم timezone في النظام.</p>
+            <p><b>الإصلاح:</b> حقل <code>timezone</code> (IANA) على مستوى الشركة أو الـ OrgUnit، وحساب <code>workDate = (checkInAt AT TIME ZONE tz)::date</code>، وتفسير <code>from/to</code> بنفس الـ timezone. وأيضاً أضف تعريف الورديات الليلية (الجلسة التي تعبر منتصف الليل تأخذ تاريخ بدايتها — وهذا حالياً صحيح).</p>
+          </div>
+        </details>
+
+        <details class="f" data-sev="medium" id="BIZ-3">
+          <summary><span class="fid">BIZ-3</span><span class="ft">الوقت يؤخذ من ساعة الـ app لا من الـ DB: خطر خرق الـ CHECK مع أكثر من instance</span>
+            <span class="chips"><span class="chip sev medium">Medium</span><span class="chip ev r">قراءة كود</span><span class="chip eff">جهد: S</span></span></summary>
+          <div class="fb">
+            <p class="loc">الموقع: <code>attendance.service.js:33,62</code></p>
+            <p>الـ <code>checkInAt</code> و<code>checkOutAt</code> يُولَّدان بـ <code>new Date()</code> في الـ Node. مع instances متعددة بساعات غير متطابقة (أو إعادة ضبط NTP) قد يصبح <code>checkOutAt &lt; checkInAt</code> فيرفضه قيد <code>Attendance_checkout_after_checkin</code> ويظهر للمستخدم <b>500</b> (الخطأ غير مُعالَج).</p>
+            <p><b>الإصلاح:</b> مصدر وقت واحد هو قاعدة البيانات (<code>now()</code> / <code>@default(now())</code>) كما في مثال PERF-2، مع التحويل إلى <code>Timestamptz</code> أولاً (DB-5) كي لا يعتمد الناتج على timezone الجلسة.</p>
+          </div>
+        </details>
+
+        <details class="f" data-sev="low" id="BIZ-4">
+          <summary><span class="fid">BIZ-4</span><span class="ft">نموذج صلاحيات المدير مرتبط بوحدة المستخدم لا بمسؤولية فعلية عن وحدة</span>
+            <span class="chips"><span class="chip sev low">Low</span><span class="chip ev r">قراءة كود</span><span class="chip eff">جهد: M</span></span></summary>
+          <div class="fb">
+            <p class="loc">الموقع: <code>src/utils/orgTree.js:20-25</code></p>
+            <ul>
+              <li>نطاق الـ MANAGER = الوحدة التي ينتمي إليها + أبناؤها. لا يوجد <code>OrgUnit.managerId</code>: كل مدراء الوحدة الواحدة متساوون، ولا يمكن تعيين مدير لوحدة ليس عضواً فيها، ومدير بلا <code>orgUnitId</code> يرى نفسه فقط بصمت.</li>
+              <li>المدير يرى حسابات الـ ADMIN الموضوعة داخل وحدته، ولا يوجد قيد يمنع ذلك.</li>
+              <li>الـ <code>canView</code> و<code>getVisibleUnitIds</code> و<code>ADMIN_ONLY_FIELDS</code> قرارات صلاحيات موزّعة (انظر DEV-5).</li>
+            </ul>
+          </div>
+        </details>
+
+        <details class="f" data-sev="low" id="BIZ-5">
+          <summary><span class="fid">BIZ-5</span><span class="ft">فجوات صغيرة: <code>/auth/me</code> ناقص، ولا حد لعدد جلسات اليوم</span>
+            <span class="chips"><span class="chip sev low">Low</span><span class="chip ev r">قراءة كود</span><span class="chip eff">جهد: S</span></span></summary>
+          <div class="fb">
+            <p class="loc">الموقع: <code>auth.controller.js:9</code> <code>authenticate.js:15-18</code></p>
+            <ul>
+              <li><code>GET /api/auth/me</code> يرجع <code>req.user</code> الذي يحتوي فقط <code>id, role, orgUnitId, isActive</code> — بلا الاسم والإيميل، رغم أن الـ README يصفه كـ "Current user". على الـ client أن يستدعي <code>/users/:id</code> بعدها.</li>
+              <li>لا حد لعدد دورات check-in/out في اليوم ولا حد أدنى لمدة الجلسة، فيمكن توليد آلاف الصفوف بـ 100 طلب/دقيقة لحساب واحد (يتفاقم مع تضخّم جدول الحضور — فكّر لاحقاً بـ partitioning شهري وأرشفة).</li>
+            </ul>
+          </div>
+        </details>
+      </section>
+
+      <!-- ================= DEV ================= -->
+      <section class="block" id="dev">
+        <h2>جودة وتسليم <span class="n">5 ملاحظات</span></h2>
+        <p class="lead">الكود مقروء، لكن لا شيء يضمن أنه سيبقى صحيحاً بعد التعديل القادم.</p>
+
+        <details class="f" data-sev="high" id="DEV-1" open>
+          <summary><span class="fid">DEV-1</span><span class="ft">لا اختبارات آلية ولا CI، والمنطق الحساس (الصلاحيات والـ concurrency) بلا شبكة أمان</span>
+            <span class="chips"><span class="chip sev high">High</span><span class="chip ev t">✔ تحقق منه</span><span class="chip eff">جهد: L</span></span></summary>
+          <div class="fb">
+            <p class="loc">الموقع: <code>package.json:7</code> (<code>"test": "echo \"Error: no test specified\""</code>)</p>
+            <h4>المشكلة</h4>
+            <p>الاعتماد على Postman فقط. لا يوجد اختبار يضمن: مصفوفة الصلاحيات (3 أدوار × كل endpoint)، منع <span class="en">privilege escalation</span> في <code>PATCH /users/:id</code>، كشف الدورات، تزامن check-in، رفض JWT المُعدَّل أو المنتهي، ولا أن ضبط الـ timeouts يعمل (كان سيلتقط OPS-1). كل تعديل مستقبلي يُخاطر بكسر الأمان بصمت.</p>
+            <h4>الإصلاح</h4>
+            <ul>
+              <li><code>node:test</code> + <code>supertest</code> على Postgres حقيقي (Docker / testcontainers) مع migrations الفعلية (فتُختبر الـ index والـ CHECK أيضاً).</li>
+              <li>اختبار مصفوفة جدولي:</li>
+            </ul>
+            <pre><code>const MATRIX = [
+  ["EMPLOYEE", "GET",   "/api/users",                403],
+  ["MANAGER",  "POST",  "/api/users",                403],
+  ["MANAGER",  "PATCH", "/api/users/&lt;other-id&gt;",    403],
+  ["ADMIN",    "PATCH", "/api/users/&lt;self&gt;  {role}", 400],
+];
+for (const [role, method, path, status] of MATRIX)
+  test(`${role} ${method} ${path} → ${status}`, async () =&gt; { /* ... */ });
+// + Promise.all([checkIn(), checkIn()]) → exactly one 201 and one 409
+// + CI: migrate → test → lint → npm audit --omit=dev</code></pre>
+            <p class="note">ملاحظة: شغّلت الـ routes الحقيقية في هذا الفحص بـ Prisma وهمي بدون DB، أي أن اختبارات الـ HTTP نفسها رخيصة جداً حتى قبل إضافة Postgres.</p>
+          </div>
+        </details>
+
+        <details class="f" data-sev="high" id="DEV-2" open>
+          <summary><span class="fid">DEV-2</span><span class="ft">ملفات التسليم المذكورة في الـ README غير موجودة: Postman و <span class="en">.env.example</span></span>
+            <span class="chips"><span class="chip sev high">High</span><span class="chip ev t">✔ جُرِّب فعلياً</span><span class="chip eff">جهد: S–M</span></span></summary>
+          <div class="fb">
+            <p class="loc">الموقع: <code>README.md:12,18</code></p>
+            <p>الـ README يطلب <code>cp .env.example .env</code> و"Import <code>postman/hr-system.postman_collection.json</code>"، لكن <code>git ls-files</code> لا يعرض أياً منهما ولا يوجد مجلد <code>postman/</code> على القرص. تعليمات التشغيل لا تعمل لأي شخص آخر، والـ Postman collection مطلوب صراحة في وثيقة المهمة (<code>intern-task.html</code>) كمُخرَج.</p>
+            <p><b>الإصلاح:</b> إضافة <code>.env.example</code> (بقيم وهمية وتعليق لكل متغير، مع الإشارة إلى أن <code>MIGRATE_DATABASE_URL</code> يحمل مستخدم الـ owner) وـ collection + environment ملفين.</p>
+          </div>
+        </details>
+
+        <details class="f" data-sev="low" id="DEV-3">
+          <summary><span class="fid">DEV-3</span><span class="ft">أدوات المشروع: scripts ناقصة، بلا lint/format، بلا Docker/CI</span>
+            <span class="chips"><span class="chip sev low">Low</span><span class="chip ev r">قراءة كود</span><span class="chip eff">جهد: S</span></span></summary>
+          <div class="fb">
+            <p class="loc">الموقع: <code>package.json</code> · <code>src/app.js</code></p>
+            <ul>
+              <li><code>"main": "index.js"</code> غير موجود، ولا scripts لـ <code>start</code> / <code>dev</code> / <code>migrate</code> / <code>seed</code>، ولا حقل <code>engines</code> (يعمل على Node 26 هنا؛ حدّد الأدنى).</li>
+              <li>لا ESLint/Prettier: <code>app.js</code> بـ single quotes وباقي الملفات بـ double quotes، وهناك تعليق <code>eslint-disable</code> بلا ESLint.</li>
+              <li>لا <code>Dockerfile</code> / <code>docker-compose</code> (app + postgres) ولا pipeline، وملف <code>intern-task.html</code> مُلتزَم به في جذر المستودع.</li>
+            </ul>
+          </div>
+        </details>
+
+        <details class="f" data-sev="low" id="DEV-4">
+          <summary><span class="fid">DEV-4</span><span class="ft">نظافة <code>.env</code>: مفاتيح مكررة، <code>NODE_ENV=production</code> محلياً، ولا يوجد تحقق من المتغيرات</span>
+            <span class="chips"><span class="chip sev low">Low</span><span class="chip ev t">✔ جُرِّب فعلياً</span><span class="chip eff">جهد: S</span></span></summary>
+          <div class="fb">
+            <p class="loc">الموقع: <code>.env</code> · <code>src/config/env.js</code></p>
+            <ul>
+              <li><code>DATABASE_URL</code> مكرر مرتين (الأول بمستخدم <code>postgres</code> السوبر والثاني بمستخدم <code>hr_app</code>) و<code>CORS_ORIGINS</code> مكرر. <code>dotenv</code> يأخذ آخر قيمة بصمت — تحققت أنه يختار <code>hr_app</code> — لكن وجود رابط السوبر يوم ما في المتغير الخطأ كارثة (يلغي كل الـ least-privilege).</li>
+              <li><code>NODE_ENV=production</code> داخل ملف التطوير ⇒ أي طلب HTTP محلي (Postman) يُعاد توجيهه 308 إلى <code>https://hr.example.com</code>.</li>
+              <li>الـ <code>env.js</code> يتحقق من <code>JWT_SECRET</code> و<code>PUBLIC_HOST</code> فقط؛ وبقية القيم (كالـ timeouts) تمر بلا تحقق (سبب OPS-1). كذلك <code>dotenv</code> v18 يطبع banner عند كل تشغيل (<code>quiet: true</code>).</li>
+            </ul>
+            <p><b>الإصلاح:</b> ملف <code>.env.development</code> منفصل، وإبقاء <code>MIGRATE_DATABASE_URL</code> خارج بيئة runtime (CI/CD فقط)، وـ <code>zod</code> schema واحد لكل المتغيرات يفشل الإقلاع عند أي قيمة خاطئة.</p>
+          </div>
+        </details>
+
+        <details class="f" data-sev="low" id="DEV-5">
+          <summary><span class="fid">DEV-5</span><span class="ft">هيكلة الكود: سياسة صلاحيات موزّعة، <code>asyncHandler</code> زائد في Express 5، واستخدام zod مُهمَل</span>
+            <span class="chips"><span class="chip sev low">Low</span><span class="chip ev r">قراءة كود</span><span class="chip eff">جهد: M</span></span></summary>
+          <div class="fb">
+            <p class="loc">الموقع: <code>utils/asyncHandler.js</code> · <code>*.schemas.js</code> · <code>users.service.js:35-43</code></p>
+            <ul>
+              <li>قرارات الصلاحيات موزّعة على الـ routes (<code>authorize</code>) والـ services (<code>canView</code>، <code>ADMIN_ONLY_FIELDS</code>) و<code>orgTree.js</code>. وحدة <code>policy</code> واحدة (<code>can(actor, action, resource)</code>) تسهّل التدقيق والاختبار.</li>
+              <li>الـ <code>asyncHandler</code> يحلّ مشكلة Express 4 (يقول الـ README ذلك) بينما التطبيق على <b>Express 5</b> الذي يمرّر rejections تلقائياً — تجريد بلا فائدة يمكن حذفه.</li>
+              <li>zod 4: <code>z.string().email()</code> و<code>.uuid()</code> مُهمَلة لصالح <code>z.email()</code> و<code>z.uuid()</code> (والأخيرة صارمة بصيغة RFC فترفض معرّفات غير قياسية)، وـ <code>idParams</code> مكرر في وحدتين — انقله إلى ملف مشترك.</li>
+              <li>JavaScript بلا types: فكّر بـ JSDoc + <code>// @ts-check</code> أو الانتقال إلى TypeScript تدريجياً.</li>
+            </ul>
+          </div>
+        </details>
+      </section>
+
+      <!-- ================= EVIDENCE ================= -->
+      <section class="block" id="evidence">
+        <h2>التجارب والأدلة</h2>
+        <p class="lead">شغّلتُ الكود الحقيقي للتطبيق (بـ Prisma وهمي عند الحاجة، بدون لمس الملفات أو قاعدة البيانات) لإثبات الملاحظات التالية.</p>
+        <div class="card tw">
+          <table>
+            <thead><tr><th>#</th><th>التجربة</th><th>النتيجة</th><th>الملاحظة</th></tr></thead>
+            <tbody>
+              <tr><td class="num">E1</td><td>اتصال Slowloris (headers لا تكتمل) مع قيم timeout مختلفة</td><td>رقم <code>1000</code> ⇒ قُطع بعد 1053ms · string / <code>undefined</code> / <code>NaN</code> ⇒ لم يُقطع</td><td><a href="#OPS-1">OPS-1</a></td></tr>
+              <tr><td class="num">E2</td><td>12 تسجيل دخول صحيح من نفس الـ IP</td><td><code>200 ×10</code> ثم <code>429 ×2</code></td><td><a href="#SEC-1">SEC-1</a></td></tr>
+              <tr><td class="num">E3</td><td><code>GET /api/users/%E0%A4%A</code> بتوكن صحيح</td><td>Express: <code>status 400</code> · التطبيق: <b>500</b></td><td><a href="#OPS-5">OPS-5</a></td></tr>
+              <tr><td class="num">E4</td><td><code>/health</code> في وضع production عبر HTTP</td><td><code>308 → https://hr.example.com/health</code></td><td><a href="#OPS-3">OPS-3</a></td></tr>
+              <tr><td class="num">E5</td><td>ترويسات <code>/api/auth/me</code></td><td><code>ETag</code> موجود · <code>Cache-Control</code> غائب</td><td><a href="#SEC-4">SEC-4</a></td></tr>
+              <tr><td class="num">E6</td><td>تكلفة scrypt وتشبّع الـ threadpool</td><td>42ms (الحالي) · 360ms (OWASP) · ≈80 hash/s · قراءة ملف تأخرت 715ms · رفع <code>N</code> بلا <code>maxmem</code> ⇒ <code>RangeError</code> · hash مشوّه ⇒ <code>TypeError</code></td><td><a href="#SEC-3">SEC-3</a></td></tr>
+              <tr><td class="num">E7</td><td><code>?page=9007199254740991</code> / <code>1e300</code></td><td>الأول مقبول (<code>skip=9×10¹⁷</code>) · الثاني 400</td><td><a href="#PERF-3">PERF-3</a></td></tr>
+              <tr><td class="num">E8</td><td><code>npm audit --omit=dev</code></td><td>4 High (<code>deepmerge-ts</code>, <code>effect</code> عبر <code>prisma</code>)</td><td><a href="#SEC-8">SEC-8</a></td></tr>
+              <tr><td class="num">E9</td><td>وجود <code>postman/</code> و <code>.env.example</code></td><td>غير موجودين (<code>git ls-files</code> + القرص)</td><td><a href="#DEV-2">DEV-2</a></td></tr>
+              <tr><td class="num">E10</td><td>تحليل <code>.env</code> بـ dotenv</td><td>القيم المكررة ⇒ آخر قيمة تفوز · <code>REQUEST_TIMEOUT="30_000"</code></td><td><a href="#DEV-4">DEV-4</a></td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- ================= ROADMAP ================= -->
+      <section class="block" id="roadmap">
+        <h2>خطة الإصلاح المقترحة</h2>
+        <div class="phase">
+          <div class="card now">
+            <h3>الآن <small>(1–2 يوم)</small></h3>
+            <ul>
+              <li>OPS-1 parse للـ timeouts + اختبار</li>
+              <li>SEC-1 إعادة تصميم الـ limiters</li>
+              <li>DEV-2 <code>.env.example</code> + Postman</li>
+              <li>BIZ-1 إغلاق الجلسة القديمة عند check-in + endpoint للـ admin</li>
+              <li>OPS-3 / OPS-5 / SEC-4 / PERF-3 (تعديلات صغيرة)</li>
+              <li>DEV-4 تنظيف <code>.env</code> + <code>REVOKE</code> في DB-6</li>
+            </ul>
+          </div>
+          <div class="card next">
+            <h3>التالي <small>(1–2 أسبوع)</small></h3>
+            <ul>
+              <li>DEV-1 اختبارات + CI (migrate / test / audit)</li>
+              <li>SEC-2 <code>tokenVersion</code> · SEC-3 صيغة hash جديدة</li>
+              <li>DB-1 / DB-2 / DB-3 ضمانات السلامة في الـ DB</li>
+              <li>DB-4 الفهارس · DB-6 الأدوار والـ TLS والـ pool</li>
+              <li>OPS-2 shutdown · OPS-4 logging + request-id</li>
+              <li>BIZ-2 timezone · BIZ-3 وقت الـ DB</li>
+              <li>SEC-5 Audit Log · SEC-6 reset password</li>
+            </ul>
+          </div>
+          <div class="card later">
+            <h3>لاحقاً <small>(حسب النمو)</small></h3>
+            <ul>
+              <li>PERF-1 / PERF-2 تخفيف الاستعلامات والـ cache</li>
+              <li>DB-5 تحويل أنواع الأعمدة (<code>uuid</code>, <code>Timestamptz</code>)</li>
+              <li>SEC-8 ترقية Prisma 7</li>
+              <li>MFA للـ ADMIN · BIZ-4 نموذج المدير</li>
+              <li>Partitioning لجدول الحضور · TypeScript</li>
+            </ul>
+          </div>
+        </div>
+      </section>
+
+      <!-- ================= LIMITS ================= -->
+      <section class="block" id="limits">
+        <h2>حدود هذا الفحص</h2>
+        <div class="card">
+          <ul>
+            <li>لم تتوفر قاعدة بيانات تعمل أثناء الفحص، فبنود الـ DB والأداء (الفهارس، OFFSET، سلوك Prisma مع القيم الكبيرة) مبنية على قراءة الـ schema والـ migration والاستعلامات وليست على <code>EXPLAIN</code> أو load test.</li>
+            <li>لم أطّلع على بيئة النشر الفعلية (proxy، عدد الـ instances، الـ LB)، فبنود <code>trust proxy</code> والـ keep-alive والـ rate-limit مشروطة بها.</li>
+            <li>البند <b>DB-3</b> يحتاج تأكيداً بتجربة <code>prisma migrate dev</code> على نسختك؛ وسرعة <code>crypto.argon2</code> وتوفره يجب التحقق منهما في توثيق Node المستخدم.</li>
+            <li>تقديرات النضج والجهد (S / M / L) اجتهاد شخصي للمساعدة في الترتيب وليست قياسات.</li>
+            <li>لم يُعدَّل أي ملف من ملفات المشروع؛ هذا التقرير هو الملف الجديد الوحيد (غير مُلتزَم به في git).</li>
+          </ul>
+        </div>
+      </section>
+
+    </div>
+  </div>
+</main>
+
+<footer>
+  <div class="wrap">تقرير Audit — HRMS Backend · 2026-12-06</div>
+</footer>
+
+<script>
+(function(){
+  var fs = document.querySelectorAll('.filters button[data-f]');
+  var items = document.querySelectorAll('details.f');
+  var blocks = document.querySelectorAll('section.block');
+  function apply(f){
+    items.forEach(function(d){ d.hidden = !(f === 'all' || d.dataset.sev === f); });
+    blocks.forEach(function(b){
+      var list = b.querySelectorAll('details.f');
+      if(!list.length) return;
+      var any = Array.prototype.some.call(list, function(d){ return !d.hidden; });
+      b.hidden = !any;
+    });
+    fs.forEach(function(b){ b.setAttribute('aria-pressed', b.dataset.f === f ? 'true' : 'false'); });
+  }
+  fs.forEach(function(b){ b.addEventListener('click', function(){ apply(b.dataset.f); }); });
+  document.getElementById('openAll').addEventListener('click', function(){ items.forEach(function(d){ d.open = true; }); });
+  document.getElementById('closeAll').addEventListener('click', function(){ items.forEach(function(d){ d.open = false; }); });
+  window.addEventListener('beforeprint', function(){ items.forEach(function(d){ d.open = true; }); });
+  // open a finding when navigated to by hash (TOC / evidence table links)
+  function openHash(){ var el = location.hash && document.querySelector(location.hash); if(el && el.tagName === 'DETAILS'){ el.hidden = false; el.open = true; } }
+  window.addEventListener('hashchange', openHash); openHash();
+})();
+</script>
+</body>
+</html>
