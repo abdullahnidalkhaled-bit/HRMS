@@ -217,12 +217,17 @@ describe("with a real http.Server", () => {
   const listen = (server) => new Promise((resolve) => server.listen(0, "127.0.0.1", () => resolve(server.address().port)));
 
   test("a request in flight completes with its response, new connections are refused, then exit 0", async () => {
-    const server = http.createServer((req, res) => setTimeout(() => res.end("finished"), 300));
+    let running;
+    const handlerStarted = new Promise((resolve) => (running = resolve));
+    const server = http.createServer((req, res) => {
+      running();
+      setTimeout(() => res.end("finished"), 300);
+    });
     const port = await listen(server);
     const { shutdown, exits } = setup({ server });
 
     const inFlight = fetch(`http://127.0.0.1:${port}/`, { headers: { connection: "close" } }).then((r) => r.text());
-    await wait(80); // the request has reached the handler
+    await handlerStarted; // the request has reached the handler: it is "in flight" for the server
     const done = shutdown.begin("SIGTERM");
     await wait(30);
 
@@ -233,7 +238,12 @@ describe("with a real http.Server", () => {
   });
 
   test("a keep-alive connection that is BUSY when the shutdown begins and idle afterwards does not delay the exit either", async () => {
-    const server = http.createServer((req, res) => setTimeout(() => res.end("done"), 250));
+    let running;
+    const handlerStarted = new Promise((resolve) => (running = resolve));
+    const server = http.createServer((req, res) => {
+      running();
+      setTimeout(() => res.end("done"), 250);
+    });
     server.keepAliveTimeout = 60_000; // like production: Node alone would wait a minute for this connection
     const port = await listen(server);
     const agent = new http.Agent({ keepAlive: true });
@@ -245,7 +255,7 @@ describe("with a real http.Server", () => {
         res.on("data", (chunk) => (text += chunk)).on("end", () => resolve(text));
       }).on("error", reject),
     );
-    await wait(60); // the request is running
+    await handlerStarted; // the request is running (a request still on the wire is not yet "in flight" for the server)
     const startedAt = Date.now();
     const done = shutdown.begin("SIGTERM");
 

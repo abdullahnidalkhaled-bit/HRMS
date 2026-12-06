@@ -51,6 +51,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # check:migrations compares the migrations with the base branch (needs the history)
 
       - uses: actions/setup-node@v4
         with:
@@ -70,7 +72,16 @@ jobs:
       - name: Apply the Prisma migrations
         run: npx prisma migrate deploy
 
+      # 2b. migration safety: no destructive statements, no edited applied migration, the protected indexes and constraints
+      #     kept, and no drift between the migrations and schema.prisma (the two pg_trgm indexes Prisma cannot model are tolerated)
+      - name: Migration safety and schema drift check
+        run: npm run check:migrations -- --drift
+
       # 3. test: unit and integration tests, real PostgreSQL. A failing test fails the job.
+      #    tests/database/db-roles.integration.test.js runs the real prisma/db-roles.sql with psql (preinstalled on ubuntu-latest).
+      - name: PostgreSQL client (needed by the db-roles test)
+        run: psql --version
+
       - name: Test
         run: npm test
 

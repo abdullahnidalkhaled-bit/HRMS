@@ -83,8 +83,8 @@ describe("CI workflow", () => {
     assert.match(ci, /run: npm ci/);
   });
 
-  test("runs install -> migrate -> test -> syntax check -> audit, in that order", () => {
-    const steps = ["run: npm ci", "prisma migrate deploy", "run: npm test", "run: npm run check:syntax", "run: npm audit --omit=dev"].map((s) => ci.indexOf(s));
+  test("runs install -> migrate -> migration safety check -> test -> syntax check -> audit, in that order", () => {
+    const steps = ["run: npm ci", "prisma migrate deploy", "run: npm run check:migrations", "run: npm test", "run: npm run check:syntax", "run: npm audit --omit=dev"].map((s) => ci.indexOf(s));
     assert.ok(steps.every((i) => i >= 0), `a step is missing: ${steps}`);
     assert.deepEqual(steps, [...steps].sort((a, b) => a - b));
   });
