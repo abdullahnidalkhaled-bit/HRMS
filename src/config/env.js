@@ -220,7 +220,7 @@ const passwordHashing = {
 
 // ---- Password reset (SEC-6) ----------------------------------------------------------------------
 function parseMailTransport() {
-  const raw = (process.env.MAIL_TRANSPORT ?? "none").trim();
+  const raw = (process.env.MAIL_TRANSPORT ?? "").trim() || "none"; // blank = the default, like every other setting
   if (raw !== "none" && raw !== "console") throw new Error(`MAIL_TRANSPORT must be "none" or "console", got "${raw}"`);
   if (raw === "console" && isProduction) {
     throw new Error('MAIL_TRANSPORT=console prints reset links to the log: it is refused in production (use a real mail provider)');
