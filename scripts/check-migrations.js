@@ -266,10 +266,14 @@ function resolveBase(options) {
 function checkGit(migrationsDir, options) {
   const errors = [];
   const warnings = [];
-  const cwd = options.repo ?? path.dirname(migrationsDir);
+  // WHERE the migrations folder is inside the work tree is asked of git, from inside the folder, never worked out by comparing
+  // path strings: the same folder has several spellings (on Windows C:\Users\ABDULL~1\... is the 8.3 short name that TEMP
+  // often holds, while git reports C:/Users/Abdullah Khaled/...; also drive letter case, junctions, and /var -> /private/var on
+  // macOS), and path.relative() between two spellings produces "../../.." that git rejects as "outside repository".
   let top;
+  let prefix; // the folder relative to the top of the work tree, with forward slashes and a trailing slash ("" at the top)
   try {
-    top = git(["rev-parse", "--show-toplevel"], cwd);
+    [top, prefix = ""] = git(["rev-parse", "--show-toplevel", "--show-prefix"], migrationsDir).split("\n");
   } catch {
     warnings.push("git: not inside a git work tree, the history check was skipped");
     return { errors, warnings };
@@ -292,7 +296,7 @@ function checkGit(migrationsDir, options) {
     }
   }
 
-  const relative = path.relative(top, migrationsDir).split(path.sep).join("/");
+  const relative = prefix.replace(/\/$/, "") || "."; // the pathspec
   let diff;
   try {
     diff = git(["diff", "--name-status", "--find-renames", reference, "--", relative], top);
@@ -303,7 +307,7 @@ function checkGit(migrationsDir, options) {
   for (const row of diff.split("\n").filter(Boolean)) {
     const [status, ...files] = row.split("\t");
     if (status === "A") continue;
-    const inMigration = files.some((file) => file.slice(relative.length + 1).includes("/")); // a file INSIDE a migration folder
+    const inMigration = files.some((file) => file.slice(prefix.length).includes("/")); // a file INSIDE a migration folder (prefix ends with "/")
     if (inMigration) errors.push(`git: ${status.startsWith("R") ? "renamed" : status === "D" ? "deleted" : "modified"} migration file since ${base}: ${files.join(" -> ")}`);
   }
   return { errors, warnings };

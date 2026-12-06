@@ -62,7 +62,7 @@ Then use the [Postman collection](#postman) to try the API.
 | Command | What it runs | Needs |
 |---|---|---|
 | `npm test` | everything below | PostgreSQL (see next) |
-| `npm run test:unit` | tests that need no database: configuration parsing, rate-limit logic, server timeouts, the attendance policy, `.env.example` / Postman / README / CI consistency | nothing |
+| `npm run test:unit` | tests that need no database: configuration parsing and validation, token and password-hash logic, rate-limit logic, server timeouts and shutdown, the migration checker, `.env.example` / Postman / README / CI consistency | nothing |
 | `npm run test:integration` | the real app on a real PostgreSQL: login, the authorization matrix, privilege escalation, the organization tree, attendance (check-in/out, concurrency, forgotten sessions, admin corrections, the cleanup job), JWT attacks, constraints | PostgreSQL |
 | `npm run check:syntax` | parses every JavaScript file (there is no ESLint in this project) | nothing |
 | `npm run audit:prod` | `npm audit --omit=dev` | network |
@@ -70,7 +70,8 @@ Then use the [Postman collection](#postman) to try the API.
 **The test database.** Integration tests never skip: with no reachable PostgreSQL they FAIL with instructions.
 
 ```bash
-npm run db:test:up         # Docker: a disposable PostgreSQL 18 on 127.0.0.1:54329 (user, password and database: hr_test)
+npm run db:test:up         # Docker: a disposable PostgreSQL 18 on 127.0.0.1:54329; the restricted role hr_test (password and database: hr_test)
+                           #   and the superuser postgres (password hr_test) for the few tests that need it, see below
 npm test
 npm run db:test:down       # remove it
 ```
@@ -87,18 +88,62 @@ tests, so they cannot touch your development database. Every test file works in 
 by the real migrations and dropped afterwards, so files run in parallel without touching each other's data.
 `TEST_DATABASE_URL` and `ALLOW_REMOTE_TEST_DB` are shell variables, not `.env` entries.
 
-**Layout** (`tests/`): `auth/` (login, login rate limit), `authorization/` (the matrix: every route x anonymous, EMPLOYEE,
-MANAGER, ADMIN), `users/` (privilege escalation), `org-units/` (hierarchy, cycles, moves), `attendance/`,
-`security/` (JWT, timeouts, rate limits, `.env.example`), `integration/` (database constraints and migrations, project
-files), `support/` (helpers). Files ending in `.unit.test.js` need no database, `.integration.test.js` do.
+**Layout** (`tests/`): `auth/` (login, hashing and overload, password reset, forced password change), `authorization/`
+(the matrix: every route x anonymous, EMPLOYEE, MANAGER, ADMIN), `users/` (privilege escalation, last administrator, seed),
+`org-units/` (hierarchy, cycles, moves, role-specific tree and its cache), `attendance/` (check-in/out, forgotten sessions,
+corrections, the database clock, company time zone and DST), `audit/` (same-transaction audit rows, redaction, append-only),
+`database/` (migrations on a clean database and on an upgrade, protected indexes and constraints, case-insensitive unit
+names, hierarchy lock, indexes, `db-roles.sql`, the migration checker), `operations/` (shutdown, probes, HTTPS, logging,
+request ids, metrics), `performance/` (statements per request), `security/` (JWT claims and revocation, password hashing,
+configuration, timeouts, rate limits, `.env.example`), `integration/` (project files), `support/` (helpers). Files ending in `.unit.test.js` need no database, `.integration.test.js` do.
 
 No test is marked `todo` or skipped: the two known gaps that used to be listed (audit finding SEC-2: a token without
 `exp` was accepted, tokens were not revoked on a password change) are fixed and tested.
 
-**Needs `psql`.** The test of `prisma/db-roles.sql` (it creates a temporary role, checks its privileges and removes it)
-runs the real script with the `psql` client. It looks for `psql` in the `PSQL` environment variable, then in `PATH`, and
-**fails with instructions** if it finds neither (on Windows it is in `C:\Program Files\PostgreSQL\<version>\bin`). It needs a
-test database user that may create roles (the throw-away PostgreSQL of `npm run db:test:up` and a CI service container do).
+### Tests that need administrative rights (`db-roles`, append-only audit trail)
+
+Two test files must create **databases and roles**: `tests/database/db-roles.integration.test.js` runs the real
+`prisma/db-roles.sql` against a temporary database and checks what the application role it creates may and may not do, and
+`tests/audit/append-only.integration.test.js` creates two temporary roles. The ordinary `TEST_DATABASE_URL` role (which may only
+use one test database) is **never elevated** for this: these tests use a second connection.
+
+| Variable | Required | What |
+|---|---|---|
+| `TEST_DATABASE_URL` | for every integration test | the ordinary, restricted test connection (a database named `*_test`) |
+| `TEST_ADMIN_DATABASE_URL` | for these two files | a **superuser** of a **disposable** PostgreSQL, on the same server as `TEST_DATABASE_URL`. Database: `postgres`, `template1` or `*_test` |
+| `PSQL` | if `psql` is not on the `PATH` | the full path of the `psql` client |
+| `ALLOW_REMOTE_TEST_DB` | only for a remote throw-away server | `true` |
+
+Why a superuser: the test creates and drops its databases and roles, reads the stored password hash (`pg_authid`), and plays the
+migration owner that runs `db-roles.sql`, which PostgreSQL 16 and later only lets a superuser run (even `ALTER ROLE ... NOSUPERUSER`
+is refused otherwise). The administrator is **not** used to check application permissions: every "may it / may it not" assertion runs
+as the temporary application role, which logs in with its own password. Without any of these variables the tests use the Docker
+instance of `npm run db:test:up`, which has exactly these two roles: the superuser `postgres` (the administrator) and a **restricted**
+`hr_test` (owner of its one database, no administrative attribute; `docker/postgres-test/01-roles.sql`). CI does the same and fails
+the job if the administrator is not a superuser or the ordinary role is not restricted, so the suite never runs everything as a
+superuser by accident. Both URLs must point to the same server (the helper refuses otherwise).
+
+**Windows, Git Bash** (replace the passwords; use the PostgreSQL you can throw away, not your development database):
+
+```bash
+export PSQL='/c/Program Files/PostgreSQL/18/bin/psql.exe'
+export TEST_DATABASE_URL='postgresql://hr_test:<hr_test password>@127.0.0.1:5432/hr_test'
+export TEST_ADMIN_DATABASE_URL='postgresql://postgres:<postgres password>@127.0.0.1:5432/postgres'
+npm test                                                  # everything
+node --test tests/database/db-roles.integration.test.js   # only the role script (47 tests)
+```
+
+If the restricted role does not exist yet (run once as the superuser, with your own password):
+`CREATE ROLE hr_test LOGIN PASSWORD '...'; CREATE DATABASE hr_test OWNER hr_test;`
+
+**Safety.** Before anything is created the helper (`tests/support/admin.js`) refuses an unsafe target: a non-local host (unless
+`ALLOW_REMOTE_TEST_DB=true`), a database containing `hr_system`, anything that looks like production, the very database named by
+`DATABASE_URL` / `MIGRATE_DATABASE_URL`, and any database that is neither a maintenance database nor named `*_test`. Databases and
+roles it creates have generated names (`hr_tmp_..._<pid>_<random>`) that are checked again before every `DROP`; only what the run itself
+created is dropped (in `after` hooks, also when the setup fails halfway); every identifier is quoted; `psql` is started with an argument
+array (no shell, so `C:\Program Files\...` works) and passwords reach it through `PGPASSWORD`, not the command line. A missing
+`TEST_ADMIN_DATABASE_URL`, a `psql` that cannot be found or an administrator that is not a superuser **fails with instructions**; these
+tests never skip silently. `psql` is looked up in `PSQL`, then on the `PATH` (the ubuntu runners of GitHub Actions have it).
 
 ## Postman
 
@@ -156,7 +201,7 @@ Two PostgreSQL users are used:
   no `DROP`/`ALTER`/`CREATE`, no `DELETE` on `User` or `Attendance` (users are deactivated, not deleted), and only
   `SELECT` + `INSERT` on `AuditLog` (an append-only trail; a trigger refuses `UPDATE`/`DELETE` for everybody else too).
 
-Setup: run the migrations first, then `prisma/db-roles.sql` as the owner. **The password is not in the file**; it is passed
+Setup: run the migrations first, then `prisma/db-roles.sql` as a **superuser** (normally `postgres`, which is also the owner; PostgreSQL 16 and later refuse the script to a role that only has `CREATEROLE`). **The password is not in the file**; it is passed
 on the command line, so it is never committed:
 
 ```bash

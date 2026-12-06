@@ -292,7 +292,18 @@ describe("git history (applied migration files are never modified)", () => {
 
   test("outside a git work tree the history check is skipped with a warning (the checksums still work)", () => {
     const f = fixture({ "20260101000000_a": ok });
-    const result = run(f);
+    // The premise is "no repository around the fixture". A temporary directory that itself lies inside some work tree (a home
+    // directory that is a repository, a TEMP below a checkout) must not change it: git is told not to look above the fixture's
+    // parent. The canonical spelling is used because git compares the ceiling with its own canonical paths.
+    const saved = process.env.GIT_CEILING_DIRECTORIES;
+    process.env.GIT_CEILING_DIRECTORIES = fs.realpathSync.native(path.dirname(f.root));
+    let result;
+    try {
+      result = run(f);
+    } finally {
+      if (saved === undefined) delete process.env.GIT_CEILING_DIRECTORIES;
+      else process.env.GIT_CEILING_DIRECTORIES = saved;
+    }
     assert.ok(result.warnings.some((w) => w.includes("not inside a git work tree")));
   });
 });

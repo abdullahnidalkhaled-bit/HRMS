@@ -5,51 +5,38 @@ const path = require("node:path");
 const { spawnSync } = require("node:child_process");
 const { after, before, describe, test } = require("node:test");
 const assert = require("node:assert/strict");
-const h = require("../support/db");
+const adminDb = require("../support/admin");
 
 const ROOT = path.resolve(__dirname, "..", "..");
 const SCRIPT = path.join(ROOT, "prisma", "db-roles.sql");
 const PRISMA_CLI = path.join(ROOT, "node_modules", "prisma", "build", "index.js");
 
-// psql: $PSQL, then the PATH. There is no third place: if it is missing the tests FAIL and say how to fix it.
-function findPsql() {
-  for (const candidate of [process.env.PSQL, "psql"].filter(Boolean)) {
-    const probe = spawnSync(candidate, ["--version"], { encoding: "utf8" });
-    if (probe.status === 0) return candidate;
-  }
-  throw new Error(
-    [
-      "psql (the PostgreSQL command line client) was not found, and prisma/db-roles.sql cannot be tested without it.",
-      "  Install the PostgreSQL client tools and put psql on the PATH, or set the PSQL environment variable to its full path.",
-      "  (GitHub Actions' ubuntu runners have psql already.) This test never skips silently.",
-    ].join("\n"),
-  );
-}
-
 // DB-6: prisma/db-roles.sql creates the restricted application role. It is run here against a THROW-AWAY database
 // (created and dropped by the test) with TEMPORARY role names; the real application role is never touched.
+//
+// Two kinds of connection (tests/support/admin.js explains why):
+//   - the ADMINISTRATOR (TEST_ADMIN_DATABASE_URL, a superuser of a disposable instance): creates and drops the temporary
+//     database and roles, plays the "database owner" that runs the migrations and the script (the script must be run by a
+//     superuser), and reads pg_authid. It is NOT used to check what the application may do.
+//   - the temporary APPLICATION role and a temporary OTHER role, which log in with their own passwords: every
+//     "can it / can it not" assertion runs through them. TEST_DATABASE_URL (the ordinary restricted connection) is not
+//     elevated and not used here.
 describe("prisma/db-roles.sql (DB-6)", () => {
-  const suffix = `${process.pid}_${crypto.randomBytes(3).toString("hex")}`;
-  const DB = `hr_roles_${suffix}_test`;
-  const APP = `hr_test_app_${suffix}`;
-  const OTHER = `hr_test_other_${suffix}`; // a role that is not the application role: must stay unable to create objects
-  const roles = [APP, OTHER];
-  let psqlBin;
-  let base; // URL without a database name
+  const suffix = adminDb.uniqueSuffix();
+  const DB = `hr_tmp_roles_${suffix}_test`;
+  const APP = `hr_tmp_app_${suffix}`;
+  const OTHER = `hr_tmp_other_${suffix}`; // a role that is not the application role: must stay unable to create objects
+  const passwordOf = {}; // role -> the password it currently has
+  let setup;
   let tmp;
 
   const password = () => crypto.randomBytes(24).toString("hex");
-  const urlFor = (database, user) => {
-    const url = new URL(h.ctx.baseDatabaseUrl);
-    url.pathname = `/${database}`;
-    url.search = "";
-    if (user) url.username = user;
-    return url.href;
-  };
-  // Runs psql and returns { status, out, err }. -X: no ~/.psqlrc.
+
+  // Runs psql as the administrator (default) or as one of the temporary roles, in `database`. Returns { status, out, err }.
   function psql(args, { database = DB, user } = {}) {
-    const res = spawnSync(psqlBin, ["-X", "-q", "-A", "-t", urlFor(database, user), ...args], { encoding: "utf8" });
-    return { status: res.status, out: res.stdout.trim(), err: res.stderr.trim() };
+    const credentials = { database };
+    if (user) Object.assign(credentials, { user, password: passwordOf[user] });
+    return setup.as(credentials).exec(args);
   }
   const sql = (statement, options) => psql(["-v", "ON_ERROR_STOP=1", "-c", statement], options);
   const value = (statement, options) => {
@@ -60,45 +47,55 @@ describe("prisma/db-roles.sql (DB-6)", () => {
   const runScript = (vars = {}, { database = DB } = {}) => {
     const args = ["-v", "ON_ERROR_STOP=1"];
     for (const [key, val] of Object.entries(vars)) args.push("-v", `${key}=${val}`);
-    return psql([...args, "-f", SCRIPT], { database });
+    const res = psql([...args, "-f", SCRIPT], { database });
+    if (res.status === 0 && vars.app_role === APP && vars.app_pw) passwordOf[APP] = vars.app_pw; // the password the role has now
+    return res;
   };
 
-  before(async () => {
-    psqlBin = findPsql();
-    await h.start();
-    base = h.ctx.baseDatabaseUrl;
-    tmp = fs.mkdtempSync(path.join(os.tmpdir(), "hr-roles-"));
-
-    await h.ctx.prisma.$executeRawUnsafe(`CREATE DATABASE "${DB}"`);
-    // the same migrations as production, applied to the public schema of the throw-away database
-    fs.mkdirSync(path.join(tmp, "prisma"));
-    fs.copyFileSync(path.join(ROOT, "prisma", "schema.prisma"), path.join(tmp, "prisma", "schema.prisma"));
-    fs.cpSync(path.join(ROOT, "prisma", "migrations"), path.join(tmp, "prisma", "migrations"), { recursive: true });
-    const url = urlFor(DB);
-    const deploy = spawnSync(process.execPath, [PRISMA_CLI, "migrate", "deploy", "--schema", path.join(tmp, "prisma", "schema.prisma")], {
-      cwd: tmp,
-      encoding: "utf8",
-      env: { ...process.env, DATABASE_URL: url, MIGRATE_DATABASE_URL: url, PRISMA_HIDE_UPDATE_MESSAGE: "1" },
-    });
-    assert.equal(deploy.status, 0, deploy.stdout + deploy.stderr);
-
-    // PostgreSQL 14 and older let every role create objects in "public": simulate it, so that the script's REVOKE has something to do
-    value(`GRANT CREATE ON SCHEMA public TO PUBLIC`);
-    for (const role of [OTHER]) value(`CREATE ROLE "${role}" LOGIN`, { database: "postgres" });
-  });
-
-  after(async () => {
+  // Removes exactly what this run created, in every case; a failure to clean up is reported, never swallowed.
+  const cleanup = () => {
     try {
-      await h.ctx.prisma.$executeRawUnsafe(`DROP DATABASE IF EXISTS "${DB}" WITH (FORCE)`);
-      for (const role of roles) await h.ctx.prisma.$executeRawUnsafe(`DROP ROLE IF EXISTS "${role}"`);
+      if (setup) setup.scratch.cleanup();
     } finally {
+      if (tmp) fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  };
+
+  before(() => {
+    try {
+      setup = adminDb.setupAdmin(); // throws, with instructions, when TEST_ADMIN_DATABASE_URL or psql is missing or unsuitable
+      const { scratch, target } = setup;
+      scratch.adopt(APP); // created by the script itself, dropped by the cleanup
+      tmp = fs.mkdtempSync(path.join(os.tmpdir(), "hr-roles-"));
+      scratch.createDatabase(DB);
+
+      // the same migrations as production, applied to the public schema of the throw-away database
+      fs.mkdirSync(path.join(tmp, "prisma"));
+      fs.copyFileSync(path.join(ROOT, "prisma", "schema.prisma"), path.join(tmp, "prisma", "schema.prisma"));
+      fs.cpSync(path.join(ROOT, "prisma", "migrations"), path.join(tmp, "prisma", "migrations"), { recursive: true });
+      const url = adminDb.buildUrl({ ...target, database: DB });
+      const deploy = spawnSync(process.execPath, [PRISMA_CLI, "migrate", "deploy", "--schema", path.join(tmp, "prisma", "schema.prisma")], {
+        cwd: tmp,
+        encoding: "utf8",
+        env: { ...process.env, DATABASE_URL: url, MIGRATE_DATABASE_URL: url, PRISMA_HIDE_UPDATE_MESSAGE: "1" },
+      });
+      assert.equal(deploy.status, 0, (deploy.stdout + deploy.stderr).replaceAll(target.password || "\0", "***"));
+
+      // PostgreSQL 14 and older let every role create objects in "public": simulate it, so that the script's REVOKE has something to do
+      value(`GRANT CREATE ON SCHEMA public TO PUBLIC`);
+      passwordOf[OTHER] = password();
+      scratch.createRole(OTHER, { login: true, password: passwordOf[OTHER] });
+    } catch (err) {
       try {
-        if (tmp) fs.rmSync(tmp, { recursive: true, force: true });
-      } finally {
-        await h.stop();
+        cleanup();
+      } catch (cleanupError) {
+        console.error(cleanupError.message); // the original failure below is the one that matters
       }
+      throw err;
     }
   });
+
+  after(cleanup);
 
   describe("the file", () => {
     const text = fs.readFileSync(SCRIPT, "utf8");
@@ -125,7 +122,7 @@ describe("prisma/db-roles.sql (DB-6)", () => {
       const res = runScript({ app_role: APP });
       assert.notEqual(res.status, 0);
       assert.match(res.err + res.out, /app_pw is required/);
-      assert.equal(value(`SELECT count(*) FROM pg_roles WHERE rolname = '${APP}'`, { database: "postgres" }), "0");
+      assert.equal(value(`SELECT count(*) FROM pg_roles WHERE rolname = '${APP}'`), "0");
     });
   });
 
@@ -136,13 +133,13 @@ describe("prisma/db-roles.sql (DB-6)", () => {
     before(() => {
       const res = runScript({ app_role: APP, app_pw: first, db_name: DB });
       assert.equal(res.status, 0, res.err);
-      firstHash = value(`SELECT rolpassword FROM pg_authid WHERE rolname = '${APP}'`, { database: "postgres" });
+      firstHash = value(`SELECT rolpassword FROM pg_authid WHERE rolname = '${APP}'`);
     });
     const asApp = (statement) => sql(statement, { user: APP });
 
     test("the role exists, can log in, and has no dangerous attributes", () => {
       assert.equal(
-        value(`SELECT rolcanlogin::text || ',' || rolsuper::text || ',' || rolcreatedb::text || ',' || rolcreaterole::text || ',' || rolreplication::text || ',' || rolbypassrls::text FROM pg_roles WHERE rolname = '${APP}'`, { database: "postgres" }),
+        value(`SELECT rolcanlogin::text || ',' || rolsuper::text || ',' || rolcreatedb::text || ',' || rolcreaterole::text || ',' || rolreplication::text || ',' || rolbypassrls::text FROM pg_roles WHERE rolname = '${APP}'`),
         "true,false,false,false,false,false",
       );
     });
@@ -242,14 +239,14 @@ describe("prisma/db-roles.sql (DB-6)", () => {
         const before = value(`SELECT string_agg(table_name || ':' || privilege_type, ',' ORDER BY table_name, privilege_type) FROM information_schema.role_table_grants WHERE grantee = '${APP}'`);
         const res = runScript({ app_role: APP, app_pw: first, db_name: DB });
         assert.equal(res.status, 0, res.err);
-        assert.equal(value(`SELECT count(*) FROM pg_roles WHERE rolname = '${APP}'`, { database: "postgres" }), "1");
+        assert.equal(value(`SELECT count(*) FROM pg_roles WHERE rolname = '${APP}'`), "1");
         assert.equal(value(`SELECT string_agg(table_name || ':' || privilege_type, ',' ORDER BY table_name, privilege_type) FROM information_schema.role_table_grants WHERE grantee = '${APP}'`), before);
       });
 
       test("rotates the password: a new app_pw replaces the old hash", () => {
         const next = password();
         assert.equal(runScript({ app_role: APP, app_pw: next, db_name: DB }).status, 0);
-        const rotated = value(`SELECT rolpassword FROM pg_authid WHERE rolname = '${APP}'`, { database: "postgres" });
+        const rotated = value(`SELECT rolpassword FROM pg_authid WHERE rolname = '${APP}'`);
         assert.notEqual(rotated, firstHash);
         assert.match(rotated, /^SCRAM-SHA-256\$/);
       });

@@ -46,6 +46,10 @@ function resolveBaseUrl() {
       `Refusing to run: "${url.hostname}" is not a local host. Set ALLOW_REMOTE_TEST_DB=true only for a throw-away database.`,
     );
   }
+  // On Windows every NEW connection through the name "localhost" costs about 2 s (measured: 4.3 s for the first three pool
+  // connections of Prisma, against 0.14 s for 127.0.0.1), which makes the tests that stagger two requests by a few hundred
+  // milliseconds flaky. A local PostgreSQL listens on 127.0.0.1, so the address is used; elsewhere the URL is used as given.
+  if (process.platform === "win32" && url.hostname === "localhost") url.hostname = "127.0.0.1";
   return url;
 }
 
@@ -244,6 +248,7 @@ async function snapshot() {
 }
 
 module.exports = {
+  DEFAULT_TEST_URL,
   ctx,
   HOUR,
   JWT_SECRET,

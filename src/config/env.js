@@ -166,7 +166,8 @@ if (autoCloseAfterHours > staleAfterHours) {
 // ---- Database connection security (DB-6) ------------------------------------------------------
 // In production the connection to PostgreSQL must be encrypted: ?sslmode=require (or verify-ca / verify-full).
 // DATABASE_ALLOW_NO_TLS=true is the explicit, visible escape hatch for a database on a private network.
-if (isProduction && !parseBoolean("DATABASE_ALLOW_NO_TLS", false)) {
+const allowNoTls = parseBoolean("DATABASE_ALLOW_NO_TLS", false); // validated in every environment, not only in production
+if (isProduction && !allowNoTls) {
   const sslmode = new URL(DATABASE_URL).searchParams.get("sslmode");
   if (!["require", "verify-ca", "verify-full"].includes(sslmode)) {
     throw new Error(

@@ -2,35 +2,51 @@ const crypto = require("node:crypto");
 const { after, before, beforeEach, describe, test } = require("node:test");
 const assert = require("node:assert/strict");
 const h = require("../support/db");
+const adminDb = require("../support/admin");
 
 // SEC-5: the audit trail is append-only, for the application role (privileges) AND for everybody else (trigger).
 // The tests use TEMPORARY roles with a unique name; the real application role (hr_app) is never touched.
 describe("AuditLog is append-only", () => {
   const suffix = crypto.randomBytes(4).toString("hex");
-  const APP = `hr_test_app_${suffix}`; // like hr_app: SELECT and INSERT only
-  const GREEDY = `hr_test_greedy_${suffix}`; // granted everything: only the trigger stands in the way
+  const APP = `hr_tmp_app_${suffix}`; // like hr_app: SELECT and INSERT only
+  const GREEDY = `hr_tmp_greedy_${suffix}`; // granted everything: only the trigger stands in the way
 
+  let setup; // administrative access (tests/support/admin.js): only to create and drop the two temporary roles
+  let testDatabase;
+
+  // The roles are created and dropped through TEST_ADMIN_DATABASE_URL: the ordinary test role (TEST_DATABASE_URL) is not
+  // allowed to create roles and is not elevated. Everything below the setup (the grants on the test schema, the SET ROLE
+  // statements, the assertions) runs through the ordinary connection.
   before(async () => {
     await h.start();
-    const q = (sql) => h.ctx.prisma.$executeRawUnsafe(sql);
-    const s = `"${h.ctx.schema}"`;
-    for (const role of [APP, GREEDY]) {
-      await q(`CREATE ROLE "${role}" NOLOGIN`);
-      await q(`GRANT USAGE ON SCHEMA ${s} TO "${role}"`);
-    }
-    await q(`GRANT SELECT, INSERT ON ${s}."AuditLog" TO "${APP}"`);
-    await q(`GRANT ALL ON ${s}."AuditLog" TO "${GREEDY}"`);
-  });
-  after(async () => {
     try {
+      testDatabase = decodeURIComponent(new URL(h.ctx.baseDatabaseUrl).pathname.slice(1));
+      setup = adminDb.setupAdmin({ sameServerAs: h.ctx.baseDatabaseUrl });
+      const q = (sql) => h.ctx.prisma.$executeRawUnsafe(sql);
+      const s = `"${h.ctx.schema}"`;
+      const [{ me }] = await h.ctx.prisma.$queryRaw`SELECT current_user::text AS me`;
       for (const role of [APP, GREEDY]) {
-        await h.ctx.prisma.$executeRawUnsafe(`DROP OWNED BY "${role}"`);
-        await h.ctx.prisma.$executeRawUnsafe(`DROP ROLE IF EXISTS "${role}"`);
+        setup.scratch.createRole(role);
+        // SET ROLE needs membership: the ordinary connection may become the temporary role, nothing more
+        setup.admin.value(`GRANT ${adminDb.quoteIdent(role)} TO ${adminDb.quoteIdent(me)}`);
+        await q(`GRANT USAGE ON SCHEMA ${s} TO "${role}"`);
       }
+      await q(`GRANT SELECT, INSERT ON ${s}."AuditLog" TO "${APP}"`);
+      await q(`GRANT ALL ON ${s}."AuditLog" TO "${GREEDY}"`);
+    } catch (err) {
+      await teardown().catch((cleanupError) => console.error(cleanupError.message));
+      throw err;
+    }
+  });
+  // Drops exactly the two roles (and their privileges in the test database), then the test schema, even after a failure.
+  async function teardown() {
+    try {
+      if (setup) setup.scratch.cleanup({ privilegeDatabases: [testDatabase] });
     } finally {
       await h.stop();
     }
-  });
+  }
+  after(teardown);
   beforeEach(h.reset);
 
   const table = () => `"${h.ctx.schema}"."AuditLog"`;

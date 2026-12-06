@@ -1,7 +1,10 @@
 -- The restricted database role of the RUNNING application (least privilege).
 --
--- Run it as the database OWNER (the migration account), AFTER `prisma migrate deploy`. The password is NOT in this
--- file: it is passed on the command line, so it is never committed:
+-- Run it as a SUPERUSER of the server (normally `postgres`, which is also the migration account), AFTER
+-- `prisma migrate deploy`. A superuser is required: since PostgreSQL 16 even the `ALTER ROLE ... NOSUPERUSER ...` line
+-- below is refused to a role that is not one ("Only roles with the SUPERUSER attribute may change the SUPERUSER
+-- attribute"), so an owner with only CREATEROLE cannot run this file. The password is NOT in this file: it is passed on
+-- the command line, so it is never committed:
 --
 --   psql "$MIGRATE_DATABASE_URL" -v ON_ERROR_STOP=1 -v app_pw="$(openssl rand -base64 32)" -f prisma/db-roles.sql
 --
