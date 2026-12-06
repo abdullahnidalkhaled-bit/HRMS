@@ -29,14 +29,19 @@ const httpLogger = pinoHttp({
   autoLogging: { ignore: (req) => req.url === "/health/live" || req.url === "/health/ready" },
   customLogLevel: (req, res, err) => (err || res.statusCode >= 500 ? "error" : res.statusCode >= 400 ? "warn" : "info"),
   serializers: {
-    req: (req) => ({ id: req.id, method: req.method, path: req.url.split("?")[0] }),
+    req: (req) => ({ id: req.id, method: req.method, path: (req.originalUrl ?? req.url).split("?")[0] }),
     res: (res) => ({ statusCode: res.statusCode }),
   },
-  customProps: (req, res) => ({
-    route: routeLabel(req),
-    actorId: req.user?.id ?? requestContext.actorId() ?? undefined,
-    errorClass: res.locals?.errorClass,
-  }),
+  // pino-http calls this when the request STARTS (to bind the properties to req.log) and again when the response ends;
+  // only the second call has the route, the actor and the error class, and calling it twice would write every key twice.
+  customProps: (req, res) =>
+    res.writableEnded
+      ? {
+          route: routeLabel(req),
+          actorId: req.user?.id ?? requestContext.actorId() ?? undefined,
+          errorClass: res.locals?.errorClass,
+        }
+      : {},
 });
 
 // While the process shuts down, tell clients not to reuse their connection.

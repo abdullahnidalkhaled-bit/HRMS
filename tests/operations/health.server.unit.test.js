@@ -124,14 +124,12 @@ describe("production: the probes and the HTTPS enforcement", () => {
 });
 
 describe("the probes are not rate limited and do not use the budget of the API", () => {
-  test("hundreds of probes do not produce a single 429, and the API budget of the same address is untouched", async () => {
+  test("dozens of probes do not produce a single 429, and the API budget of the same address is untouched", async () => {
     const app = await startApp({ RATE_LIMIT_IP_PER_MINUTE: "3" });
     try {
       const statuses = new Set();
-      for (let i = 0; i < 40; i++) {
-        statuses.add((await plain(app, "/health/live")).status);
-        statuses.add((await plain(app, "/health/ready")).status);
-      }
+      for (const res of await Promise.all(Array.from({ length: 60 }, () => plain(app, "/health/live")))) statuses.add(res.status);
+      for (let i = 0; i < 4; i++) statuses.add((await plain(app, "/health/ready")).status); // 503: the database is down
       assert.deepEqual([...statuses].sort(), [200, 503], "only the probe answers, never 429");
 
       // the global per-IP limit (3 per minute here) still has its whole budget for the API

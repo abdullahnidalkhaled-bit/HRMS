@@ -116,9 +116,9 @@ describe("migrations on a real database", () => {
         INSERT INTO {s}."User" ("id","name","email","passwordHash","role","orgUnitId","isActive","createdAt","updatedAt") VALUES
           ('u-admin','Admin','admin@old.test','legacy-salt:legacy-hash','ADMIN',NULL,true,now(),now()),
           ('u-emp','Emp','emp@old.test','legacy-salt:legacy-hash','EMPLOYEE','ou-child',true,now(),now());
-        INSERT INTO {s}."Attendance" ("id","userId","workDate","checkInAt","checkOutAt","autoClosed","createdAt","updatedAt") VALUES
-          ('a-closed','u-emp','2026-01-05','2026-01-05 08:00','2026-01-05 16:00',false,now(),now()),
-          ('a-open','u-emp','2026-01-06','2026-01-06 22:30',NULL,false,now(),now());
+        INSERT INTO {s}."Attendance" ("id","userId","workDate","checkInAt","checkOutAt","autoClosed","createdAt") VALUES
+          ('a-closed','u-emp','2026-01-05','2026-01-05 08:00','2026-01-05 16:00',false,now()),
+          ('a-open','u-emp','2026-01-06','2026-01-06 22:30',NULL,false,now());
         INSERT INTO {s}."AuditLog" ("id","entity","entityId","action","createdAt") VALUES ('al-1','User','u-emp','OLD_ACTION',now());`);
       const res = upgraded.add(NAMES.slice(FIRST_NEW)).deploy();
       assert.equal(res.status, 0, res.out);
@@ -150,14 +150,15 @@ describe("migrations on a real database", () => {
       assert.ok(index, "Attendance_one_open_per_user");
       assert.match(index.indexdef, /CREATE UNIQUE INDEX .* ON .*"Attendance" USING btree \("userId"\) WHERE \("checkOutAt" IS NULL\)/);
       const checks = Object.fromEntries(s.constraints.map((c) => [c.conname, c.def]));
-      assert.match(checks.Attendance_checkout_after_checkin, /CHECK \(\("checkOutAt" IS NULL\) OR \("checkOutAt" >= "checkInAt"\)\)/);
-      assert.match(checks.Attendance_auto_closed_has_checkout, /CHECK \(\(NOT "autoClosed"\) OR \("checkOutAt" IS NOT NULL\)\)/);
+      const bare = (definition) => definition.replace(/["()\s]/g, ""); // PostgreSQL adds its own parentheses
+      assert.equal(bare(checks.Attendance_checkout_after_checkin), "CHECKcheckOutAtISNULLORcheckOutAt>=checkInAt");
+      assert.equal(bare(checks.Attendance_auto_closed_has_checkout), "CHECKNOTautoClosedORcheckOutAtISNOTNULL");
       assert.ok(s.triggers.some((t) => t.tgname === "AuditLog_append_only"));
     });
 
     test("the open session of the old data still blocks a second open session (the index works on migrated data)", async () => {
       await assert.rejects(
-        upgraded.sql(`INSERT INTO {s}."Attendance" ("id","userId","workDate","checkInAt","createdAt","updatedAt") VALUES ('a-open-2','u-emp','2026-01-07','2026-01-07 08:00',now(),now())`),
+        upgraded.sql(`INSERT INTO {s}."Attendance" ("id","userId","workDate","checkInAt","createdAt") VALUES ('a-open-2','u-emp','2026-01-07','2026-01-07 08:00',now())`),
         (err) => /Attendance_one_open_per_user|23505/.test(String(err.message) + String(err.meta?.code)),
       );
     });

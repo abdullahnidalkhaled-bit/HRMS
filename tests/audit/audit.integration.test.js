@@ -189,7 +189,14 @@ describe("audit trail", () => {
       await q(`CREATE FUNCTION ${schema()}.hr_test_commit_fail() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'commit refused (test)'; END $$`);
       await q(`CREATE CONSTRAINT TRIGGER hr_test_commit_fail AFTER INSERT ON ${schema()}."AuditLog" DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION ${schema()}.hr_test_commit_fail()`);
     }
+    // The business change itself fails at COMMIT (after the audit insert succeeded): the audit row must not survive it.
+    async function failBusinessCommit(table, event = "INSERT") {
+      await q(`CREATE FUNCTION ${schema()}.hr_test_business_fail() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'business commit refused (test)'; END $$`);
+      await q(`CREATE CONSTRAINT TRIGGER hr_test_business_fail AFTER ${event} ON ${schema()}."${table}" DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION ${schema()}.hr_test_business_fail()`);
+    }
     afterEach(async () => {
+      for (const table of ["OrgUnit", "User"]) await q(`DROP TRIGGER IF EXISTS hr_test_business_fail ON ${schema()}."${table}"`);
+      await q(`DROP FUNCTION IF EXISTS ${schema()}.hr_test_business_fail()`);
       await q(`DROP TRIGGER IF EXISTS hr_test_audit_fail ON ${schema()}."AuditLog"`);
       await q(`DROP TRIGGER IF EXISTS hr_test_commit_fail ON ${schema()}."AuditLog"`);
       await q(`DROP FUNCTION IF EXISTS ${schema()}.hr_test_audit_fail()`);
@@ -215,6 +222,22 @@ describe("audit trail", () => {
       const res = await h.req(admin, "post", "/api/org-units", { name: "Ghost" });
       assert.equal(res.status, 500);
       assert.deepEqual(await counts(), before, "no unit without its audit row, no audit row without its unit");
+    });
+
+    test("if the unit's own commit fails AFTER the audit insert, there is no audit row for a unit that was never created", async () => {
+      const before = await counts();
+      await failBusinessCommit("OrgUnit");
+      assert.equal((await h.req(admin, "post", "/api/org-units", { name: "Never existed" })).status, 500);
+      assert.deepEqual(await counts(), before);
+    });
+
+    test("the same for a user change: a role change that cannot commit leaves no USER_ROLE_CHANGED row", async () => {
+      const user = await h.createUser("EMPLOYEE");
+      const before = await counts();
+      await failBusinessCommit("User", "UPDATE");
+      assert.equal((await h.req(admin, "patch", `/api/users/${user.id}`, { role: "MANAGER" })).status, 500);
+      assert.deepEqual(await counts(), before);
+      assert.equal((await prisma().user.findUnique({ where: { id: user.id } })).role, "EMPLOYEE");
     });
 
     test("the same for a rename: the name does not change when the audit cannot be written", async () => {

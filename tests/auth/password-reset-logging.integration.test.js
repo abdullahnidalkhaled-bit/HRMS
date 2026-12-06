@@ -97,7 +97,7 @@ describe("mail boundary configuration (SEC-6)", () => {
 
   test("MAIL_TRANSPORT=console prints links to the log: allowed in development, refused in production", () => {
     assert.ok(loadConfig({ MAIL_TRANSPORT: "console" }).ok);
-    const refused = loadConfig({ ...production, DATABASE_URL: "postgresql://u:p@db.example.com/x?sslmode=require", MAIL_TRANSPORT: "console" });
+    const refused = loadConfig({ ...production, DATABASE_URL: "postgresql://nobody:nobody@db.example.com/x?sslmode=require", MAIL_TRANSPORT: "console" });
     assert.equal(refused.ok, false);
     assert.match(refused.stderr, /MAIL_TRANSPORT=console prints reset links to the log: it is refused in production/);
   });
@@ -113,10 +113,10 @@ describe("mail boundary configuration (SEC-6)", () => {
     assert.equal(loadConfig({ PASSWORD_RESET_URL: "javascript:alert(1)" }).ok, false);
     assert.equal(loadConfig({ PASSWORD_RESET_URL: "ftp://example.com/reset" }).ok, false);
     assert.equal(loadConfig({ PASSWORD_RESET_URL: "http://localhost:5173/reset" }).ok, true);
-    const insecure = loadConfig({ ...production, DATABASE_URL: "postgresql://u:p@db.example.com/x?sslmode=require", PASSWORD_RESET_URL: "http://app.example.com/reset" });
+    const insecure = loadConfig({ ...production, DATABASE_URL: "postgresql://nobody:nobody@db.example.com/x?sslmode=require", PASSWORD_RESET_URL: "http://app.example.com/reset" });
     assert.equal(insecure.ok, false);
     assert.match(insecure.stderr, /PASSWORD_RESET_URL must use https in production/);
-    assert.ok(loadConfig({ ...production, DATABASE_URL: "postgresql://u:p@db.example.com/x?sslmode=require", PASSWORD_RESET_URL: "https://app.example.com/reset" }).ok);
+    assert.ok(loadConfig({ ...production, DATABASE_URL: "postgresql://nobody:nobody@db.example.com/x?sslmode=require", PASSWORD_RESET_URL: "https://app.example.com/reset" }).ok);
   });
 
   test("the link lifetime is a positive number of minutes, at most one day", () => {

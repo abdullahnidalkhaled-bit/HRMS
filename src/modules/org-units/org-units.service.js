@@ -45,8 +45,12 @@ async function withHierarchyLock(operation) {
 // per-user data to leak. Every hierarchy change clears it; other application instances see a change after at most
 // ORG_TREE_CACHE_SECONDS. Managers and employees are never served from this cache.
 let treeCache = { expiresAt: 0, tree: null };
+// Counts invalidations. A read that STARTED before a hierarchy change committed may finish after the cache was cleared;
+// without this counter it would put its stale tree back into the cache for the whole TTL.
+let treeGeneration = 0;
 
 function invalidateTreeCache() {
+  treeGeneration += 1;
   treeCache = { expiresAt: 0, tree: null };
 }
 
@@ -110,13 +114,14 @@ function nest(rows) {
 async function getTree(actor) {
   if (actor.role === "ADMIN") {
     if (treeCache.tree && treeCache.expiresAt > Date.now()) return treeCache.tree;
+    const generation = treeGeneration;
     const tree = nest(
       await prisma.orgUnit.findMany({
         select: { id: true, name: true, parentId: true },
         orderBy: { name: "asc" },
       }),
     );
-    if (orgTreeCacheSeconds > 0) treeCache = { expiresAt: Date.now() + orgTreeCacheSeconds * 1000, tree };
+    if (orgTreeCacheSeconds > 0 && generation === treeGeneration) treeCache = { expiresAt: Date.now() + orgTreeCacheSeconds * 1000, tree };
     return tree;
   }
 
@@ -225,4 +230,4 @@ async function deleteUnit(id) {
   });
 }
 
-module.exports = { createUnit, getTree, getUnit, updateUnit, deleteUnit, invalidateTreeCache };
+module.exports = { createUnit, getTree, getUnit, updateUnit, deleteUnit, invalidateTreeCache, HIERARCHY_LOCK };

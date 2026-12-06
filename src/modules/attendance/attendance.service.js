@@ -46,8 +46,8 @@ const notCheckedIn = () => new AppError(409, "NOT_CHECKED_IN", "You have no open
 // function hr_work_date (migration attendance_user_indexes_and_work_date) and COMPANY_TIMEZONE.
 async function insertSession(db, userId) {
   const rows = await db.$queryRaw`
-    INSERT INTO "Attendance" ("id", "userId", "checkInAt", "workDate")
-    VALUES (gen_random_uuid()::text, ${userId}, ${NOW}, "hr_work_date"(${NOW}, ${companyTimezone}))
+    INSERT INTO "Attendance" ("id", "userId", "checkInAt", "workDate", "createdAt")
+    VALUES (gen_random_uuid()::text, ${userId}, ${NOW}, "hr_work_date"(${NOW}, ${companyTimezone}), ${NOW})
     RETURNING ${COLUMNS}`;
   return rows[0];
 }

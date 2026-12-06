@@ -53,6 +53,9 @@ function createLoginRateLimit({ kv, config, secret, log = console }) {
     windowMs: config.failureWindowSeconds * 1000,
     limit: config.failureLimit,
     skipSuccessfulRequests: true, // express-rate-limit gives the hit back once the response is a success
+    // A 5xx (e.g. 503 SERVICE_BUSY while hashing is saturated) is the server's failure, not the user's wrong password:
+    // it must not use up the budget of failed attempts, or an overload would lock legitimate users out.
+    requestWasSuccessful: (req, res) => res.statusCode < 400 || res.statusCode >= 500,
     standardHeaders: false, // no RateLimit-* headers: do not publish how many attempts are left
     legacyHeaders: false,
     keyGenerator: failureKey,

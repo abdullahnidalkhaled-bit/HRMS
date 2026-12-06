@@ -3,13 +3,16 @@ const assert = require("node:assert/strict");
 const path = require("node:path");
 const h = require("../support/db");
 
-const lifecycle = require(path.join(h.ROOT ?? path.resolve(__dirname, "..", ".."), "src/utils/lifecycle"));
+// The project's .env is loaded by @prisma/client whenever it is required; what these tests assume is therefore defined first.
+const HERMETIC = { env: { LOG_LEVEL: "silent", COMPANY_TIMEZONE: "UTC" } };
+
+const lifecycle = require(path.resolve(__dirname, "..", "..", "src/utils/lifecycle"));
 
 // OPS-3 on the real app with a real PostgreSQL: the liveness and readiness probes. (Production-only behavior - the HTTPS
 // enforcement that must not apply to the probes, the 426 answer - needs NODE_ENV=production and is in
 // health.server.unit.test.js.)
 describe("health probes", () => {
-  before(h.start);
+  before(() => h.start(HERMETIC));
   after(h.stop);
   afterEach(() => {
     lifecycle.shuttingDown = false;

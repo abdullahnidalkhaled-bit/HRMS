@@ -8,6 +8,10 @@
 const path = require("node:path");
 
 const ROOT = path.resolve(__dirname, "..");
+// @prisma/client loads ".env" from the working directory when it is first required: measure from an empty directory,
+// so the numbers do not depend on the developer's own settings (log level, time zone...).
+process.chdir(require("node:fs").mkdtempSync(path.join(require("node:os").tmpdir(), "hr-measure-")));
+Object.assign(process.env, { LOG_LEVEL: "silent", COMPANY_TIMEZONE: "UTC" }); // defined first: the project's .env fills in only what is not defined
 const prismaPackage = require(path.join(ROOT, "node_modules", "@prisma", "client"));
 const statements = [];
 class CountingClient extends prismaPackage.PrismaClient {

@@ -65,7 +65,21 @@ for (const [name, help, read] of [
   });
 }
 
-const routeLabel = (req) => (req.route ? `${req.baseUrl}${req.route.path}` : "unmatched");
+// The routers are mounted in app.js under these prefixes (a test keeps both lists in step). Express forgets the prefix
+// (req.baseUrl) when an error leaves a router - every 401, 403 and 404 raised inside one - so the label is rebuilt from
+// the URL: the prefix plus the matched route's own path. A request that fails before a route inside a mounted router
+// matched (authentication is router-wide) is labeled "<prefix>/*", everything else that matched nothing "unmatched".
+const MOUNTS = ["/api/auth", "/api/users", "/api/org-units", "/api/attendance"];
+
+function routeLabel(req) {
+  const path = req.originalUrl.split("?")[0];
+  const mount = MOUNTS.find((prefix) => path === prefix || path.startsWith(`${prefix}/`));
+  if (req.route) {
+    const own = req.route.path === "/" ? "" : req.route.path;
+    return `${req.baseUrl || mount || ""}${own}` || "/";
+  }
+  return mount ? `${mount}/*` : "unmatched";
+}
 
 function metricsMiddleware(req, res, next) {
   const stop = duration.startTimer();
@@ -78,4 +92,4 @@ function metricsMiddleware(req, res, next) {
   next();
 }
 
-module.exports = { registry, metricsMiddleware, routeLabel };
+module.exports = { registry, metricsMiddleware, routeLabel, MOUNTS };

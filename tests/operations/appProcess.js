@@ -20,11 +20,23 @@ process.on("exit", () => fs.rmSync(EMPTY_CWD, { recursive: true, force: true }))
 const APP_VARIABLES =
   /^(JWT_|PASSWORD_|LOG_|METRICS_|COMPANY_|ORG_|DATABASE_|MIGRATE_|REDIS_|RATE_|TRUST_|LOGIN_|ATTENDANCE_|MAIL_|KEEP_|SHUTDOWN_|HSTS_|HEADER_|REQUEST_|PUBLIC_|CORS_|TOKEN_|SEED_|PORT$|NODE_ENV$)/;
 
+// @prisma/client loads the project's ".env" whenever it is required - wherever the process runs - but only fills in
+// variables that are NOT defined yet. Defining every documented variable (as blank = "use the default") keeps a developer's
+// real .env out of these tests.
+const DOCUMENTED = [
+  ...new Set(
+    [...fs.readFileSync(path.join(ROOT, ".env.example"), "utf8").matchAll(/^#?([A-Z][A-Z0-9_]*)=/gm)].map((match) => match[1]),
+  ),
+];
+
 function childEnv(vars = {}) {
   const env = { ...process.env };
   for (const name of Object.keys(env)) if (APP_VARIABLES.test(name)) delete env[name];
   return {
     ...env,
+    ...Object.fromEntries(DOCUMENTED.map((name) => [name, ""])),
+    NODE_ENV: "development",
+    MAIL_TRANSPORT: "none", // a blank value is not accepted for this one
     JWT_SECRET: "o".repeat(48),
     // unreachable on purpose unless a test passes a real database: the probes must answer without one
     DATABASE_URL: "postgresql://nobody:nobody@127.0.0.1:1/none?sslmode=require",

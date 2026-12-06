@@ -15,8 +15,9 @@
 
 \if :{?app_pw}
 \else
+  -- An ERROR (not \quit, which ends psql with exit code 0) so that ON_ERROR_STOP makes psql fail and a deploy script notices.
   \echo 'app_pw is required: psql -v app_pw="$(openssl rand -base64 32)" -f prisma/db-roles.sql'
-  \quit 1
+  DO $$ BEGIN RAISE EXCEPTION 'app_pw is required: pass the application role password with psql -v app_pw=...'; END $$;
 \endif
 \if :{?app_role}
 \else
