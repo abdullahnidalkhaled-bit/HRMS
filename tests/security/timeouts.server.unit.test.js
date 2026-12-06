@@ -80,15 +80,19 @@ describe("HTTP server timeouts (src/server.js)", () => {
   test("the HTTPS redirect in production is unchanged", async () => {
     const server = await startServer({ NODE_ENV: "production", PUBLIC_HOST: "hr.example.com", RATE_LIMIT_STORE: "memory" });
     try {
-      const plain = await fetch(`${server.url}/health`, { redirect: "manual" });
+      // a plain-HTTP page load is redirected to the public host (the API is refused with 426: tests/operations)
+      const plain = await fetch(`${server.url}/docs?a=1`, { redirect: "manual" });
       assert.strictEqual(plain.status, 308);
-      assert.strictEqual(plain.headers.get("location"), "https://hr.example.com/health");
+      assert.strictEqual(plain.headers.get("location"), "https://hr.example.com/docs?a=1");
 
-      const behindProxy = await fetch(`${server.url}/health`, {
+      const behindProxy = await fetch(`${server.url}/docs`, {
         redirect: "manual",
         headers: { "x-forwarded-proto": "https" },
       });
-      assert.strictEqual(behindProxy.status, 200);
+      assert.strictEqual(behindProxy.status, 404, "an https request is past the redirect (this route does not exist)");
+
+      // the probes of the load balancer are answered over plain HTTP, they are never redirected
+      assert.strictEqual((await fetch(`${server.url}/health`, { redirect: "manual" })).status, 200);
     } finally {
       await server.stop();
     }

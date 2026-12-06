@@ -13,9 +13,22 @@ function forge(payload, { secret, header = { alg: "HS256", typ: "JWT" }, algorit
   return `${data}.${signature ?? sign(data, secret, algorithm)}`;
 }
 
-// A correct payload for `sub`, valid for `ttlSeconds` (negative = already expired).
-const claims = (sub, ttlSeconds = 3600) => ({ sub, iat: nowSeconds() - 5, exp: nowSeconds() + ttlSeconds });
+// Issuer and audience of the test environment (the development defaults of src/config/env.js).
+const ISSUER = "hrms";
+const AUDIENCE = "hrms-api";
+
+// A correct payload for `sub`, valid for `ttlSeconds` (negative = already expired). `tokenVersion` must match the
+// user's tokenVersion in the database; `overrides` replaces or (with undefined) removes a claim.
+const claims = (sub, ttlSeconds = 3600, { tokenVersion = 0, ...overrides } = {}) => ({
+  sub,
+  tv: tokenVersion,
+  iss: ISSUER,
+  aud: AUDIENCE,
+  iat: nowSeconds() - 5,
+  exp: nowSeconds() + ttlSeconds,
+  ...overrides,
+});
 
 const decode = (token) => JSON.parse(Buffer.from(token.split(".")[1], "base64url").toString());
 
-module.exports = { b64, sign, forge, claims, decode, nowSeconds };
+module.exports = { b64, sign, forge, claims, decode, nowSeconds, ISSUER, AUDIENCE };

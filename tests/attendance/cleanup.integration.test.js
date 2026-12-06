@@ -55,12 +55,18 @@ describe("scheduled cleanup of forgotten sessions", () => {
     assert.equal(await h.ctx.prisma.attendance.count(), 5, "no record was created or removed");
   });
 
-  test("the cutoff follows the clock it is given (a session becomes forgotten with time)", async () => {
+  test("the cutoff is the DATABASE clock (a session becomes forgotten with time)", async () => {
     const s = await seedMix();
-    const inThreeDays = new Date(Date.now() + 72 * h.HOUR);
-    const result = await h.ctx.service.closeStaleSessions(inThreeDays);
-    assert.equal(result.closed, 3, "the two forgotten ones and the one open for 2 h that is 74 h old by then");
-    assert.equal((await one(s.recent.id)).checkOutAt.getTime(), s.recent.checkInAt.getTime() + 8 * h.HOUR);
+    const first = await h.ctx.service.closeStaleSessions();
+    assert.equal(first.closed, 2, "the one open for 2 h is not forgotten yet");
+
+    // 72 hours pass: the clock is PostgreSQL's, so time is moved by moving the check-in back
+    await h.ctx.prisma.$executeRaw`UPDATE "Attendance" SET "checkInAt" = "checkInAt" - interval '72 hours' WHERE "id" = ${s.recent.id}`;
+    const later = await h.ctx.service.closeStaleSessions();
+    assert.equal(later.closed, 1, "the one that is now 74 h old");
+    const row = await one(s.recent.id);
+    assert.equal(row.autoClosed, true);
+    assert.equal(row.checkOutAt.getTime(), row.checkInAt.getTime() + 8 * h.HOUR);
   });
 
   test("the real entry point (node src/jobs/closeStaleAttendance.js) logs a summary and is safe to run twice", async () => {

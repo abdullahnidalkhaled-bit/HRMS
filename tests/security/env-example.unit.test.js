@@ -30,7 +30,7 @@ function variablesUsedByTheCode() {
     const code = fs.readFileSync(file, "utf8");
     for (const m of code.matchAll(/process\.env\.([A-Z][A-Z0-9_]*)/g)) names.add(m[1]);
     for (const m of code.matchAll(/process\.env\[\s*"([A-Z][A-Z0-9_]*)"\s*\]/g)) names.add(m[1]);
-    for (const m of code.matchAll(/parse(?:PositiveInt|Ms|Boolean)\(\s*"([A-Z][A-Z0-9_]*)"/g)) names.add(m[1]);
+    for (const m of code.matchAll(/(?:parse[A-Za-z]*|requiredInProduction)\(\s*"([A-Z][A-Z0-9_]*)"/g)) names.add(m[1]);
     for (const m of code.matchAll(/const \{([^}]*)\} = process\.env/g)) {
       for (const part of m[1].split(",")) {
         const name = part.replace(/\/\/.*$/gm, "").trim();

@@ -56,6 +56,9 @@ const listUsersQuerySchema = z.object({
 });
 
 module.exports = {
+  // the same rules for every way a password or an e-mail address enters the system (API, password reset, seed)
+  passwordPolicy: password,
+  emailField: email,
   idParams,
   createUserSchema,
   updateUserSchema,

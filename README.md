@@ -39,15 +39,20 @@ needs `PUBLIC_HOST`, a real `JWT_SECRET` and a rate-limit store (see [Rate limit
 ```bash
 createdb -U postgres hr_system                                  # once, as the PostgreSQL superuser
 npx prisma migrate deploy                                       # the tables, indexes and constraints (as MIGRATE_DATABASE_URL)
-psql -U postgres -d hr_system -f prisma/db-roles.sql            # the restricted hr_app role (put your password in the file first,
-                                                                #  and the same one in DATABASE_URL)
+psql "$MIGRATE_DATABASE_URL" -v ON_ERROR_STOP=1 \
+     -v app_pw="$(openssl rand -base64 32)" -f prisma/db-roles.sql   # the restricted hr_app role; the password is generated
+                                                                #  here, never stored in a file: put the same one in DATABASE_URL
 node prisma/seed.js                                             # the first ADMIN, from SEED_ADMIN_EMAIL / SEED_ADMIN_PASSWORD
 ```
+
+The seed applies the same rules as creating a user through the API: the e-mail is trimmed and lower-cased and the
+password must meet the password policy (8 to 128 characters, at least one letter and one digit); a weak or
+missing password stops it with an explanation. It never prints the password.
 
 **Start it.**
 
 ```bash
-npm start                  # node src/server.js: http://localhost:3000, health check: GET /health
+npm start                  # node src/server.js: http://localhost:3000, probes: GET /health/live and GET /health/ready
 ```
 
 Then use the [Postman collection](#postman) to try the API.
@@ -87,9 +92,13 @@ MANAGER, ADMIN), `users/` (privilege escalation), `org-units/` (hierarchy, cycle
 `security/` (JWT, timeouts, rate limits, `.env.example`), `integration/` (database constraints and migrations, project
 files), `support/` (helpers). Files ending in `.unit.test.js` need no database, `.integration.test.js` do.
 
-Two tests are marked `todo` on purpose: they describe known gaps that are not fixed yet (audit finding SEC-2: a signed
-token without `exp` is accepted, and tokens are not revoked on a password change). They are listed in the output but do
-not fail the run; when the gap is fixed they start passing.
+No test is marked `todo` or skipped: the two known gaps that used to be listed (audit finding SEC-2: a token without
+`exp` was accepted, tokens were not revoked on a password change) are fixed and tested.
+
+**Needs `psql`.** The test of `prisma/db-roles.sql` (it creates a temporary role, checks its privileges and removes it)
+runs the real script with the `psql` client. It looks for `psql` in the `PSQL` environment variable, then in `PATH`, and
+**fails with instructions** if it finds neither (on Windows it is in `C:\Program Files\PostgreSQL\<version>\bin`). It needs a
+test database user that may create roles (the throw-away PostgreSQL of `npm run db:test:up` and a CI service container do).
 
 ## Postman
 
@@ -144,22 +153,118 @@ Two PostgreSQL users are used:
 
 - `postgres` (owner) runs migrations only, via `MIGRATE_DATABASE_URL` (Prisma `directUrl`).
 - `hr_app` is what the running app connects with (`DATABASE_URL`). It can read and write data only:
-  no `DROP`/`ALTER`, and no `DELETE` on `User` or `Attendance` (users are deactivated, not deleted), and only `SELECT` + `INSERT` on `AuditLog` (an append-only trail).
+  no `DROP`/`ALTER`/`CREATE`, no `DELETE` on `User` or `Attendance` (users are deactivated, not deleted), and only
+  `SELECT` + `INSERT` on `AuditLog` (an append-only trail; a trigger refuses `UPDATE`/`DELETE` for everybody else too).
 
-Setup: run the migrations first, then run `prisma/db-roles.sql` once as `postgres`.
-After adding a new table in a later migration, grant `hr_app` access to it.
+Setup: run the migrations first, then `prisma/db-roles.sql` as the owner. **The password is not in the file**; it is passed
+on the command line, so it is never committed:
+
+```bash
+psql "$MIGRATE_DATABASE_URL" -v ON_ERROR_STOP=1 -v app_pw="$(openssl rand -base64 32)" -f prisma/db-roles.sql
+# optional: -v app_role=hr_app   -v db_name=hr_system
+```
+
+The script is safe to run again (that is how the password is rotated: run it with a new `app_pw`, then change `DATABASE_URL`).
+It also:
+
+- revokes `CREATE` on the `public` schema from everybody (`PUBLIC`), so no role can create objects there;
+- sets limits on the role: `statement_timeout = 5s`, `lock_timeout = 3s`, `idle_in_transaction_session_timeout = 10s`;
+- sets **default privileges** so that tables created by later migrations get `SELECT, INSERT, UPDATE` for `hr_app`
+  automatically (grant `DELETE`, or restrict a table, explicitly in the migration that creates it), while `AuditLog` stays append-only;
+- gives it no access to `_prisma_migrations` and no superuser, create-role or create-database rights.
+
+**Connection settings** (in the `DATABASE_URL` query string): `sslmode=require` is **required in production** (the server
+refuses to start without it unless `DATABASE_ALLOW_NO_TLS=true`, a visible decision for a database on the same host or a
+private network). Size `connection_limit` as `(PostgreSQL max_connections - reserved) / application instances` and set
+`pool_timeout`; see `.env.example`.
 
 ## Authentication and authorization (hand-written)
 
-- **Passwords:** `crypto.scrypt` with a random 16-byte salt per password, compared with `timingSafeEqual`.
+- **Passwords:** `crypto.scrypt` with a random 16-byte salt per password, compared with `timingSafeEqual`
+  (details in [Password hashing](#password-hashing)).
 - **Tokens:** HS256 JWT implemented with `crypto.createHmac` (`src/utils/token.js`).
-  Only our own header is accepted (blocks `alg: none`), signature is compared in constant time, `exp` is enforced.
-- **Authentication middleware:** verifies the token, then loads the user from the database on every request,
-  so deactivation and role changes take effect immediately.
+  Only our own header is accepted (blocks `alg: none`), the signature is compared in constant time, and the claims are
+  validated strictly (see [Tokens and revocation](#tokens-and-revocation)).
+- **Authentication middleware:** verifies the token, then loads the user from the database on every request
+  (one query, no cache), so deactivation, role changes and revocation take effect on the very next request.
 - **Authorization:** role based (`ADMIN`, `MANAGER`, `EMPLOYEE`) via `authorize(...roles)`, plus resource-level
   checks in services (an employee only sees themselves, a manager only users inside their unit tree).
 - **Login:** one generic error for wrong email or wrong password, a dummy hash is verified for unknown emails
   to keep response time similar, and login is rate limited in three layers (see [Rate limiting](#rate-limiting)).
+
+### Tokens and revocation
+
+A token carries `sub` (user id), `tv` (the user's **token version**), `iss`/`aud` (`JWT_ISSUER`/`JWT_AUDIENCE`: a token
+of another environment is refused), `iat` and `exp`. A token without an integer `exp`, with a wrong issuer or audience,
+or with an unexpected header is never valid.
+
+Revocation: every request compares `tv` with `User.tokenVersion` in the database. The version is incremented **in the same
+transaction** as the change that must end old sessions: a password change or reset, a role change, a deactivation, and
+`POST /api/auth/logout`. All tokens of that user stop working at once (401 on the next request); other users are not
+affected, and reactivating an account does not bring old tokens back. Logging out therefore ends the user's sessions on every device.
+
+Key rotation (no downtime): put the **old** secret in `JWT_PREVIOUS_SECRETS`, the new one in `JWT_SECRET`, deploy.
+New tokens use the new secret; tokens signed with a listed old secret still verify (and are still subject to `tv` and `exp`)
+until they expire. Remove the old secret after `TOKEN_TTL_SECONDS`. The signature is compared against every key in
+constant time. To end all sessions at once instead, replace `JWT_SECRET` without listing the old one.
+
+### Password hashing
+
+Hashes look like `scrypt$N$r$p$<salt hex>$<hash hex>`, so the cost can be raised later without breaking old hashes.
+Passwords are Unicode-normalized (NFKC) before hashing, so the same visible password typed on two keyboards matches.
+
+- **Old hashes** (`<salt>:<hash>`, from before this format) still verify, and are replaced by a new-format hash after the user
+  logs in successfully; a hash whose parameters are below the current cost is upgraded the same way. A malformed or
+  tampered stored hash makes the check return "wrong password" (it never throws, never allocates memory it was told to).
+- **Cost:** `PASSWORD_SCRYPT_LOG2_N` (default 16: 64 MiB, a few hundred milliseconds). Choose the value for **your** server with
+  `npm run bench:password`.
+- **Overload protection:** scrypt runs on the libuv thread pool (4 threads shared with file and DNS work). At most
+  `PASSWORD_HASH_CONCURRENCY` hashes run at once and at most `PASSWORD_HASH_QUEUE_LIMIT` wait; a request beyond that
+  receives **503 `SERVICE_BUSY`** with `Retry-After` immediately instead of queuing without limit. The rate limiters
+  (see [Rate limiting](#rate-limiting)) are the first line of defence; this is the second.
+
+### Password reset
+
+1. `POST /api/auth/forgot-password` `{ "email" }` always answers **202** with the same body, whether the e-mail exists, is
+   inactive, or is unknown, and always takes at least `PASSWORD_RESET_MIN_RESPONSE_MS`, so neither the response nor its
+   duration reveals whether an account exists. For a real, active account a random 256-bit token is created; **only its hash is
+   stored** (so a database leak does not leak usable links); an older unused token of the same account is invalidated.
+2. The link `PASSWORD_RESET_URL?token=…` is handed to the mail boundary `src/utils/mailer.js`. The token is **never returned
+   by the API and never logged** (except by the development-only `MAIL_TRANSPORT=console`, which is refused in production).
+3. `POST /api/auth/reset-password` `{ "token", "password" }` accepts a token **once**, for `PASSWORD_RESET_TTL_MINUTES`
+   (default 30; measured on the application server's clock, so keep your servers on NTP). Any invalid, expired or already
+   used token gets the same 400 `INVALID_RESET_TOKEN`.
+   The new password must meet the password policy; success revokes **all** tokens of the user. Two simultaneous requests with
+   the same token: exactly one succeeds.
+
+Both endpoints have their own rate limits (`PASSWORD_RESET_LIMIT` per `PASSWORD_RESET_WINDOW_SECONDS`).
+
+**There is no mail provider in this project.** With the default `MAIL_TRANSPORT=none` nothing is sent, so nobody receives a
+link until you connect one. Connect it once at startup, for example in `src/server.js`:
+
+```js
+require("./utils/mailer").setTransport(async ({ to, subject, text }) => {
+  await yourProvider.send({ to, subject, text }); // SES, SendGrid, SMTP...
+});
+```
+
+**Administrator-set passwords.** When an ADMIN changes another user's password, that user's tokens are revoked and
+`mustChangePassword` becomes true: after logging in, every endpoint except `GET /api/auth/me`, `POST /api/auth/logout`
+and `PATCH /api/users/<own id>` (where they set their own password) answers 403 `PASSWORD_CHANGE_REQUIRED` until they
+choose their own password. A password a user chooses themselves (or sets through a reset link) is final.
+
+**Last administrator.** The system refuses (409 `LAST_ADMIN`) to deactivate or demote the last active ADMIN. The count and the change
+happen under a PostgreSQL advisory lock, so two administrators removing each other at the same moment cannot leave the
+system without one.
+
+### Audit log
+
+`AuditLog` records who changed what: user creation, role/status/organization changes, password changes and resets, session
+revocation, organization-unit creation/rename/move/deletion, attendance corrections. A row is written **in the same
+transaction** as the change: if either fails, neither exists. Each row has the actor, the affected user, the entity, the
+action, `before`/`after` (only allow-listed fields; passwords, hashes and tokens are never stored), a reason where one is
+required, and the `requestId` of the HTTP request (the `x-request-id` response header and the log lines carry the same id).
+The table is append-only: `hr_app` has no `UPDATE`/`DELETE`/`TRUNCATE`, and a trigger refuses them for every other role.
 
 ## Rate limiting
 
@@ -231,6 +336,48 @@ Make sure the count is right, because a wrong value is a security bug in both di
 2. With a hop count, the app port must only be reachable from the proxy (firewall / private network). Otherwise a client that connects directly is treated as the proxy and its header is believed. A list of proxy addresses removes this requirement.
 3. Check what the app sees: log `req.ip` for one request from a known machine and compare.
 
+## Operations: probes, HTTPS, shutdown, logs, metrics
+
+**Health probes** (plain HTTP, no authentication, no rate limit, answered *before* the HTTPS enforcement because load
+balancers probe over plain HTTP):
+
+| Probe | Answers | Use it as |
+|---|---|---|
+| `GET /health/live` (and the older `GET /health`) | 200 `{"status":"ok"}` while the process runs | liveness: restart the container if it fails |
+| `GET /health/ready` | 200 `{"status":"ready"}`; **503** if PostgreSQL does not answer within 3 s, or while the process is shutting down | readiness: take the instance out of rotation if it fails |
+
+**HTTPS (production).** TLS ends at the reverse proxy; the app trusts `X-Forwarded-Proto` only as far as `TRUST_PROXY` says.
+A request that arrives over plain HTTP has already sent its credentials in the clear, so the API **refuses** it with
+**426 `HTTPS_REQUIRED`** (a redirect would make the client send them again); only page loads (`GET`/`HEAD` outside `/api`)
+are redirected (308) to `https://PUBLIC_HOST`. Production sends `Strict-Transport-Security` (`max-age` =
+`HSTS_MAX_AGE_SECONDS`, default 180 days, `includeSubDomains`; no `preload`: preloading is a decision to make deliberately for the whole domain).
+Development sends no HSTS header.
+
+**Graceful shutdown** (`SIGTERM`, `SIGINT`): the server stops accepting connections, `/health/ready` starts answering 503,
+requests in flight finish, idle keep-alive connections are closed, Prisma is disconnected once, and the process exits **0**.
+If that takes longer than `SHUTDOWN_TIMEOUT` (default 15 s; keep it below your orchestrator's grace period) the remaining
+connections are cut and it exits **1**. An uncaught exception or unhandled rejection also starts a shutdown (exit 1) after
+logging it: a process in an unknown state does not keep serving. `KEEP_ALIVE_TIMEOUT` (default 65 s) must be **longer** than
+the idle timeout of the load balancer in front (an AWS ALB uses 60 s), or the balancer reuses a connection Node has just closed
+and users see sporadic 502s. On Windows real signals cannot be delivered to a Node process, so the shutdown code is tested
+through an injectable signal source rather than by sending signals.
+
+**Logs** are JSON, one object per line, on stdout (`LOG_LEVEL`; silent in tests). Each request logs the method, the route
+*pattern* (`/api/users/:id`, never the real URL), status, duration in ms, the request id, and the authenticated user id.
+Query strings, headers and bodies are not logged; `authorization`, `cookie`, `password`, `token` and similar fields are redacted
+as a second layer. Errors are logged by type, code and stack frames only: **a Prisma error message contains the query and
+its arguments (e-mail addresses, names) and is never written to the log or the response.**
+
+**Request ids.** Every response carries `x-request-id`. A well-formed id sent by a gateway (8 to 128 characters of
+`A-Za-z0-9._-`) is kept, otherwise one is generated. The same id is in every log line of the request and in the audit rows it
+writes, so a user's "request id: …" leads to everything that happened.
+
+**Metrics.** `GET /metrics` (Prometheus text format) does not exist (404) unless `METRICS_TOKEN` is set, and then answers only
+a caller that sends `Authorization: Bearer <METRICS_TOKEN>` (401 otherwise). Keep it on an internal network: over plain HTTP
+the token is not encrypted. It exposes the default Node.js process metrics, `http_requests_total`,
+`http_request_duration_seconds` and `http_errors_total` (labels: method, route pattern, status), `hr_database_up`,
+`hr_shutting_down` and the password-hashing gauges (`hr_password_hash_active|queued|rejected`).
+
 ## Forgotten check-outs and attendance corrections
 
 An employee who forgets to check out must not be locked out of attendance, and the system must not invent a 60 hour working day when they finally do.
@@ -244,9 +391,16 @@ An employee who forgets to check out must not be locked out of attendance, and t
 
 Both are whole hours between 1 and 720; anything else stops the startup.
 
-- **Check-in** (`POST /api/attendance/check-in`): one transaction. A session that is open but younger than the threshold still answers `409 ALREADY_CHECKED_IN`. A forgotten one is closed (`checkOutAt` = check-in + 8 h, `autoClosed = true`, the original `checkInAt` untouched) and the new session is opened. If anything fails, nothing changes. Simultaneous check-ins of one employee are decided by the partial unique index: one wins, the others get `409`.
+- **Check-in** (`POST /api/attendance/check-in`): the normal case is a single `INSERT`; the partial unique index (one open session per employee) is the guard, so simultaneous check-ins of one employee are decided by the database: one wins, the others get `409 ALREADY_CHECKED_IN`. Only when the index refuses is the open session examined: one younger than the threshold stays a `409`; a forgotten one is closed (`checkOutAt` = check-in + 8 h, `autoClosed = true`, the original `checkInAt` untouched) and the new session is opened, in one transaction, so if anything fails nothing changes.
 - **Check-out** (`POST /api/attendance/check-out`) on a forgotten session closes it the same way (`autoClosed = true`) instead of recording days of work.
 - Responses and lists now show `autoClosed` (closed by the system) and `correctedAt` (touched by an admin). A normal check-out has both empty/false. The database also refuses an `autoClosed` session without a check-out.
+
+### Time zone and clock
+
+- **One clock: PostgreSQL's.** `checkInAt`, `checkOutAt` and the moment of a correction come from the database (`now()`), never from the Node.js process, so several app instances (or an instance whose clock was stepped) cannot produce a check-out earlier than its check-in, and the cutoffs of the forgotten-session rules use the same clock. The columns are `timestamp without time zone` holding **UTC**; the conversion is explicit (`now() AT TIME ZONE 'UTC'`), so it does not depend on the time zone setting of the database server or session. Keep the application servers on NTP anyway (token and reset-link expiry still use the application clock).
+- **`workDate` is the calendar day in the company's time zone**, `COMPANY_TIMEZONE` (IANA name such as `Asia/Riyadh` or `America/New_York`; default `UTC`; an invalid name stops the startup). A check-in at 22:30 UTC belongs to the **next** day for `Asia/Riyadh` (UTC+3). Daylight saving time is handled by PostgreSQL's time zone database (`hr_work_date(timestamp, tz)`), so a 23-hour or 25-hour day is the right day. The server's own time zone is never used.
+- **Changing `COMPANY_TIMEZONE` affects new sessions only.** Existing `workDate` values are history and are **not rewritten**; a report that spans the change sees both rules. It is a company-wide setting: per-employee or per-unit time zones are not implemented.
+- The `from`/`to` filters of the list endpoints compare with `workDate` (a plain date, `YYYY-MM-DD`).
 
 ### Admin correction: `PATCH /api/attendance/:id` (ADMIN only)
 
@@ -280,22 +434,50 @@ Closes every forgotten session nobody has checked in over, with the same rule as
 - It is safe to run twice or next to live traffic: each update is conditional ("still open"), a transaction-level advisory lock lets one run work at a time, and a failure rolls the whole run back (the next run repeats it).
 - The job is housekeeping. Correctness does not depend on it, because a forgotten session never blocks a check-in anyway.
 
-### Deploying the schema change
+## Deploying schema changes
 
 ```bash
-npx prisma migrate deploy      # as the owner: adds Attendance.autoClosed, Attendance.correctedAt, the AuditLog table
+npx prisma migrate deploy      # as the owner (MIGRATE_DATABASE_URL)
 ```
 
-Existing rows get `autoClosed = false` and `correctedAt = NULL`. The migration also grants `hr_app` `SELECT, INSERT` on `AuditLog` when that role exists (`prisma/db-roles.sql` has the same line for fresh setups).
+Migrations are only ever **added**; an applied migration file is never edited. What the later ones do:
+
+| Migration | Changes |
+|---|---|
+| `…105430_attendance_auto_close_and_audit_log` | `Attendance.autoClosed`, `Attendance.correctedAt`, the `AuditLog` table |
+| `…121036_security_tokens_audit_and_password_reset` | `User.tokenVersion` (token revocation), `User.mustChangePassword`, the `PasswordResetToken` table, `AuditLog.requestId`, the append-only trigger and privileges of `AuditLog` |
+| `…121119_orgunit_name_uniqueness_ci` | case-insensitive unique names of organization units (see below) |
+| `…121332_attendance_user_indexes_and_work_date` | the attendance and user indexes (including `pg_trgm` search indexes) and the SQL function `hr_work_date` |
+
+**Before deploying `…orgunit_name_uniqueness_ci`.** It makes sibling names unique ignoring case ("Sales" and "sales" under
+the same parent are the same name). If such duplicates already exist the migration **stops with the list of them and
+changes nothing**: nothing is renamed or deleted automatically. Rename the duplicates, then run `migrate deploy` again.
+A migration that stopped is recorded as failed, and Prisma refuses to continue until you run
+`npx prisma migrate resolve --rolled-back <migration folder name>` (this only fixes the bookkeeping).
+
+**Every token issued before the deploy stops working** (tokens now carry a version and an issuer): users log in again.
+Existing password hashes keep working and are upgraded to the new format at the user's next login.
+
+`npm run check:migrations` is a static safety check for the migration files (destructive statements, changes to applied
+migrations, the protected `Attendance_one_open_per_user` index and `CHECK` constraints); CI runs it on every pull request.
+To compare a database with `schema.prisma`:
+`npx prisma migrate diff --from-url "$MIGRATE_DATABASE_URL" --to-schema-datamodel prisma/schema.prisma --script`.
+Its only expected output is `DROP INDEX "User_email_trgm"` and `DROP INDEX "User_name_trgm"`: Prisma cannot describe
+`pg_trgm` indexes, so they exist only in the migration SQL (the same is true of the partial indexes, which Prisma ignores).
 
 ## Endpoints
 
-All routes except `POST /api/auth/login` and `GET /health` require `Authorization: Bearer <token>`.
+All routes except the public ones below require `Authorization: Bearer <token>`. Public: `POST /api/auth/login`,
+`POST /api/auth/forgot-password`, `POST /api/auth/reset-password`, the probes `GET /health`, `GET /health/live`,
+`GET /health/ready`, and `GET /metrics` (which has its own bearer token and exists only when `METRICS_TOKEN` is set).
 
 | Method | Path | Who | Purpose |
 |---|---|---|---|
-| POST | /api/auth/login | public | Sign in, returns token |
+| POST | /api/auth/login | public | Sign in, returns token and `user` (includes `mustChangePassword`) |
 | GET | /api/auth/me | any | Current user |
+| POST | /api/auth/logout | any | Revokes **all** tokens of the user (204) |
+| POST | /api/auth/forgot-password | public | Sends a reset link; always answers 202, whether or not the e-mail exists |
+| POST | /api/auth/reset-password | public | Sets a new password with the token of the link; revokes all tokens |
 | POST | /api/users | ADMIN | Create user |
 | GET | /api/users | ADMIN, MANAGER (own tree) | List, filters: `orgUnitId, role, isActive, search, page, limit` |
 | GET | /api/users/:id | self, MANAGER (own tree), ADMIN | Get one |
@@ -315,27 +497,44 @@ All routes except `POST /api/auth/login` and `GET /health` require `Authorizatio
 ## Database design
 
 - `User` -> optional `OrgUnit`; `OrgUnit` -> optional parent (self relation); `Attendance` -> `User`.
-- UUID primary keys; unique email; unique `(parentId, name)` for sibling names.
+- UUID primary keys; unique email; sibling organization units cannot share a name **ignoring case** (two partial unique
+  indexes on `lower(name)`: one per parent, one for root units, so `NULL` parents are covered too).
 - All relations use `onDelete: Restrict`, so the database itself refuses to delete units with children or users,
   and users with attendance history. Users are deactivated, not deleted.
 - Raw SQL added to the migration:
   - `UNIQUE INDEX ... ON "Attendance"("userId") WHERE "checkOutAt" IS NULL` -> only one open check-in per user,
     even under concurrent requests.
-  - `CHECK ("checkOutAt" IS NULL OR "checkOutAt" >= "checkInAt")`.
+  - `CHECK ("checkOutAt" IS NULL OR "checkOutAt" >= "checkInAt")`, and `CHECK` that an auto-closed session has a check-out.
+  - The case-insensitive organization-unit name indexes, the `pg_trgm` GIN indexes for the user search, the append-only
+    trigger of `AuditLog` and the SQL function `hr_work_date`. Prisma cannot describe these; `schema.prisma` has comments
+    pointing to the migrations, and `npm run check:migrations` refuses a migration that drops the protected ones.
+- Indexes added for the real queries: `Attendance(userId, workDate)`, `Attendance(userId, checkInAt DESC)`,
+  `Attendance(checkInAt DESC)`, `User(createdAt DESC)`, `AuditLog(requestId)`, and trigram indexes on `User(name)` and
+  `User(email)` for the `search` filter (`ILIKE '%…%'`).
+- **Hierarchy changes are serialized.** Creating, moving and deleting organization units takes one transaction-level
+  advisory lock, so two administrators cannot each make a move that is valid alone and together creates a cycle.
 
 ## Edge cases handled
 
 - **Users:** duplicate email (409), unknown org unit (400), non-admins cannot change role, email, status or unit,
-  admin cannot change own role or deactivate self, changing own password requires the current one,
-  inactive users cannot log in and their tokens stop working.
-- **Org units:** no self-parent, no cycles (recursive CTE over the subtree), duplicate sibling names
-  (also for root units), delete blocked while the unit has children or users.
+  admin cannot change own role or deactivate self, the last active admin cannot be removed (409 `LAST_ADMIN`, race-safe),
+  changing own password requires the current one, inactive users cannot log in and their tokens stop working, and a
+  role change, a password change or a deactivation revokes the user's tokens at once.
+- **Org units:** no self-parent, no cycles (recursive CTE over the subtree, serialized by an advisory lock so concurrent
+  moves cannot create one), duplicate sibling names ignoring case (also for root units), delete blocked while the unit has
+  children or users. `GET /api/org-units/tree` is computed **per role**: an EMPLOYEE gets only their own unit, a MANAGER
+  only their subtree (a recursive query with `UNION`, which also terminates on bad data), an ADMIN the whole tree, cached for
+  `ORG_TREE_CACHE_SECONDS` (default 30; cleared on this instance by any hierarchy change; other instances see a change after at most
+  that many seconds). The cache holds only the administrator's view and is never used for other roles.
 - **Attendance:** no second check-in while one is open, no check-out without check-in, race conditions covered
-  by the partial unique index and a conditional update, date filters validated (real calendar dates, `from <= to`).
+  by the partial unique index and a conditional update (check-in is one `INSERT`, check-out one `UPDATE … RETURNING`),
+  timestamps from the database clock, `workDate` in the company time zone, date filters validated (real calendar dates, `from <= to`).
 
 ## Security measures
 
-`helmet`, CORS, 10 kb body limit, layered rate limits (login: per IP, per IP + email, per account), strict zod validation on every input
+`helmet` (+ HSTS in production), HTTPS-only API in production (426), CORS, 10 kb body limit, layered rate limits (login: per IP, per IP + email, per account; password recovery has its own limits),
+revocable, issuer/audience-bound tokens with key rotation, versioned scrypt hashes with bounded concurrency, an append-only audit trail with
+request ids, least-privilege database roles with TLS, structured logs that never contain secrets or personal data, strict zod validation on every input
 (unknown fields are rejected, which prevents mass assignment), UUID validation on path params,
 Prisma parameterized queries (the one raw query uses a tagged template, so it is parameterized too),
 password hashes never selected in responses, internal errors never leaked (single error format
@@ -343,10 +542,13 @@ password hashes never selected in responses, internal errors never leaked (singl
 
 ## Assumptions and known limitations
 
-- Work date and timestamps are UTC.
-- HTTPS is not terminated by the app. In production it must run behind a TLS-terminating reverse proxy (e.g. Caddy or Nginx) with `NODE_ENV=production` and `PUBLIC_HOST` set; the app then trusts the proxy (`TRUST_PROXY`, see [Trusted proxies](#trusted-proxies)) and redirects any plain HTTP request to HTTPS.
+- Timestamps are stored as UTC in `timestamp without time zone` columns (a move to `timestamptz` is a separate, deliberate migration that was not combined with the clock fix). `workDate` follows the company time zone (`COMPANY_TIMEZONE`); there is one time zone per installation.
+- HTTPS is not terminated by the app. In production it must run behind a TLS-terminating reverse proxy (e.g. Caddy or Nginx) with `NODE_ENV=production`, `PUBLIC_HOST`, `JWT_ISSUER` and `JWT_AUDIENCE` set; the app then trusts the proxy (`TRUST_PROXY`, see [Trusted proxies](#trusted-proxies)), answers the API over plain HTTP with 426 and redirects page loads to HTTPS (see [Operations](#operations-probes-https-shutdown-logs-metrics)).
 - In production the rate limit counters need a shared store (`REDIS_URL`), or an explicit `RATE_LIMIT_STORE=memory` that is only correct for a single instance (see [Shared store](#shared-store)).
 - The forgotten-session rules are the audit's example numbers (16 h / 8 h), not a company policy: confirm them (and whether night shifts or per-unit hours are needed). Only the check-out can be corrected; correcting a check-in, reopening a session or an audit of the automatic closures are not implemented.
-- Tokens are not revocable individually (short TTL, plus the per-request user check covers deactivation).
-- Two concurrent moves of org units could theoretically create a cycle; a serializable transaction would be the next step.
-- Tests: see [Testing](#testing). They cover the authorization matrix, privilege escalation, the organization hierarchy, attendance concurrency, JWT attacks, the server timeouts and the rate limiting. Not covered: the password-reset flow (it does not exist), the `hr_app` privileges (the tests run as the database owner), and Redis against a real Redis server (the shared store is tested against a stand-in; point `TEST_REDIS_URL` at a Redis to run the same contract tests on it).
+- Tokens are revoked per **user** (all tokens at once), not individually: there is no "log out this device only".
+- **Password reset needs a mail provider.** None is configured (`MAIL_TRANSPORT=none`), so no reset mail is sent until `setTransport` is connected (see [Password reset](#password-reset)).
+- The administrator organization tree is cached per instance for up to `ORG_TREE_CACHE_SECONDS`: in a multi-instance deployment another instance can show a stale tree for that long. Set it to `0` to disable the cache.
+- Metrics and the password-hashing gauges are per process; aggregate them in your monitoring system.
+- The reset-token expiry and JWT expiry use the application clock (NTP), unlike attendance, which uses the database clock.
+- Tests: see [Testing](#testing). Redis is covered only against a stand-in (point `TEST_REDIS_URL` at a Redis to run the same contract tests on it). Node 22 and 24 are exercised by CI only; development and the local verification used Node 26.

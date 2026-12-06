@@ -1,8 +1,10 @@
+const { Prisma } = require("@prisma/client");
 const prisma = require("../../config/db");
+const { attendance: policy, companyTimezone } = require("../../config/env");
 const AppError = require("../../utils/AppError");
+const audit = require("../../utils/audit");
 const { getVisibleUnitIds } = require("../../utils/orgTree");
 const { toPrisma, buildMeta } = require("../../utils/pagination");
-const { isStale, staleBefore, autoCheckOutAt } = require("./attendance.policy");
 
 const ATTENDANCE_SELECT = {
   id: true,
@@ -14,84 +16,94 @@ const ATTENDANCE_SELECT = {
   correctedAt: true, // set when an ADMIN corrected the session (details: AuditLog)
 };
 
-// Work date is the UTC calendar day of the check-in.
-const startOfUtcDay = (date) =>
-  new Date(
-    Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate()),
-  );
+// ---- ONE clock: PostgreSQL (BIZ-3) ----------------------------------------------------------------
+// Check-in and check-out times are produced by the database, never by this Node.js process. With several application
+// instances (or a clock that was stepped) two Node.js clocks can disagree by seconds; a check-out earlier than its
+// check-in then violates the CHECK constraint. The database clock is the same for everybody.
+//
+// The columns are "timestamp without time zone" holding UTC, so the database time is converted to UTC explicitly:
+// (now() AT TIME ZONE 'UTC') does not depend on the time zone setting of the session.
+//   now()             = start of the current transaction (a single statement outside a transaction)
+//   clock_timestamp() = the real time of the call
+const NOW = Prisma.sql`(now() AT TIME ZONE 'UTC')`;
+const COLUMNS = Prisma.sql`"id", "userId", "workDate", "checkInAt", "checkOutAt", "autoClosed", "correctedAt"`;
 
-// Closes a forgotten session on behalf of the system. The update is conditional ("still open"), so when
-// the cleanup job, another check-in or an admin got there first it matches nothing and changes nothing.
-// The original checkInAt is never touched.
-async function closeAutomatically(db, session, now) {
-  const { count } = await db.attendance.updateMany({
-    where: { id: session.id, checkOutAt: null },
-    data: { checkOutAt: autoCheckOutAt(session.checkInAt, now), autoClosed: true },
-  });
-  return count === 1;
+// The rules for a session that was left open (BIZ-1). Numbers come from the configuration (milliseconds).
+//   stale:   it has been open at least STALE_AFTER hours; it no longer blocks a new check-in
+//   closing: check-in + AUTO_CLOSE_AFTER hours, never before the check-in and never after the moment of closing
+const STALE_MS = Prisma.sql`${policy.staleAfterMs}::double precision`;
+const AUTO_MS = Prisma.sql`${policy.autoCloseAfterMs}::double precision`;
+const IS_STALE = Prisma.sql`"checkInAt" <= ${NOW} - (${STALE_MS} * interval '1 millisecond')`;
+const AUTO_CHECK_OUT = Prisma.sql`GREATEST("checkInAt", LEAST("checkInAt" + (${AUTO_MS} * interval '1 millisecond'), ${NOW}))`;
+
+// Raw statements report a unique violation as P2010 with the SQLSTATE in meta (the Prisma API reports P2002).
+const isUniqueViolation = (err) => err.code === "P2002" || (err.code === "P2010" && String(err.meta?.code) === "23505");
+
+const alreadyCheckedIn = (details) => new AppError(409, "ALREADY_CHECKED_IN", "You are already checked in", details);
+const notCheckedIn = () => new AppError(409, "NOT_CHECKED_IN", "You have no open check-in");
+
+// The day an attendance session belongs to is the calendar day in the COMPANY's time zone (BIZ-2): see the SQL
+// function hr_work_date (migration attendance_user_indexes_and_work_date) and COMPANY_TIMEZONE.
+async function insertSession(db, userId) {
+  const rows = await db.$queryRaw`
+    INSERT INTO "Attendance" ("id", "userId", "checkInAt", "workDate")
+    VALUES (gen_random_uuid()::text, ${userId}, ${NOW}, "hr_work_date"(${NOW}, ${companyTimezone}))
+    RETURNING ${COLUMNS}`;
+  return rows[0];
 }
 
-// One transaction: a forgotten session is closed and the new one is opened, or nothing changes.
-// Concurrent check-ins of the same employee are decided by the partial unique index (one open session
-// per user): the loser gets P2002, its transaction rolls back, and it is answered with 409.
-async function checkIn(userId, now = new Date()) {
-  try {
-    return await prisma.$transaction(async (tx) => {
-      const open = await tx.attendance.findFirst({ where: { userId, checkOutAt: null } });
-      if (open) {
-        if (!isStale(open.checkInAt, now)) {
-          throw new AppError(
-            409,
-            "ALREADY_CHECKED_IN",
-            "You are already checked in",
-            { checkInAt: open.checkInAt },
-          );
-        }
-        await closeAutomatically(tx, open, now);
-      }
+// ONE statement that deals with the open session that refused an INSERT: it closes the session when it was forgotten
+// (conditional on "still open": whoever gets there first - this request, the cleanup job, an admin - closes it, the
+// others find nothing to do) and reports how many it closed and the check-in of the open session it saw. Both parts
+// read the same snapshot, so `checkInAt` is the open session even when this very statement just closed it.
+function closeForgotten(db, userId) {
+  return db.$queryRaw`
+    WITH closed AS (
+      UPDATE "Attendance"
+         SET "checkOutAt" = ${AUTO_CHECK_OUT}, "autoClosed" = true
+       WHERE "userId" = ${userId} AND "checkOutAt" IS NULL AND ${IS_STALE}
+      RETURNING "id"
+    )
+    SELECT (SELECT count(*) FROM closed)::int AS "closed",
+           (SELECT "checkInAt" FROM "Attendance" WHERE "userId" = ${userId} AND "checkOutAt" IS NULL) AS "checkInAt"`;
+}
 
-      return tx.attendance.create({
-        data: { userId, checkInAt: now, workDate: startOfUtcDay(now) },
-        select: ATTENDANCE_SELECT,
-      });
-    });
+// The normal case is ONE statement: the INSERT. The partial unique index (one open session per employee) is the
+// only guard needed, and it is concurrency-proof. Only when it refuses (an open session exists) do we look closer,
+// with one more statement: a forgotten session is closed and the INSERT is repeated; a session still in use is a 409.
+// Closing the old session and opening the new one do not need to be one transaction: closing a forgotten session is
+// correct on its own (the cleanup job does exactly that), and if another request opens a session first, the repeated
+// INSERT is refused by the same index.
+async function checkIn(userId) {
+  try {
+    return await insertSession(prisma, userId);
   } catch (err) {
-    if (err.code === "P2002")
-      throw new AppError(
-        409,
-        "ALREADY_CHECKED_IN",
-        "You are already checked in",
-      );
+    if (!isUniqueViolation(err)) throw err;
+  }
+
+  const [open] = await closeForgotten(prisma, userId);
+  if (open.closed === 0 && open.checkInAt) throw alreadyCheckedIn({ checkInAt: open.checkInAt });
+
+  try {
+    return await insertSession(prisma, userId); // the old session was closed (or closed meanwhile by someone else)
+  } catch (err) {
+    // two simultaneous check-ins: the other one won the index
+    if (isUniqueViolation(err)) throw alreadyCheckedIn();
     throw err;
   }
 }
 
-async function checkOut(userId, now = new Date()) {
-  const notCheckedIn = () =>
-    new AppError(409, "NOT_CHECKED_IN", "You have no open check-in");
-
-  const open = await prisma.attendance.findFirst({
-    where: { userId, checkOutAt: null },
-  });
-  if (!open) throw notCheckedIn();
-
-  // A forgotten session is closed by the system, not stretched to "now" (that would record days of work).
-  const forgotten = isStale(open.checkInAt, now);
-  const data = forgotten
-    ? { checkOutAt: autoCheckOutAt(open.checkInAt, now), autoClosed: true }
-    : { checkOutAt: now };
-
-  // Conditional update: a concurrent second check-out matches zero rows.
-  const { count } = await prisma.attendance.updateMany({
-    where: { id: open.id, checkOutAt: null },
-    data,
-  });
-  if (count === 0) throw notCheckedIn();
-
-  return prisma.attendance.findUnique({
-    where: { id: open.id },
-    select: ATTENDANCE_SELECT,
-  });
+// ONE conditional statement: closes this employee's open session and returns it. A forgotten session is closed by
+// the system (autoClosed) instead of being stretched to "now", which would record days of work.
+async function checkOut(userId) {
+  const rows = await prisma.$queryRaw`
+    UPDATE "Attendance"
+       SET "checkOutAt" = CASE WHEN ${IS_STALE} THEN ${AUTO_CHECK_OUT} ELSE GREATEST("checkInAt", ${NOW}) END,
+           "autoClosed" = (${IS_STALE})
+     WHERE "userId" = ${userId} AND "checkOutAt" IS NULL
+    RETURNING ${COLUMNS}`;
+  if (rows.length === 0) throw notCheckedIn();
+  return rows[0];
 }
 
 const snapshot = (row) => ({
@@ -104,13 +116,20 @@ const snapshot = (row) => ({
 const invalidInterval = (message, details) =>
   new AppError(400, "INVALID_ATTENDANCE_INTERVAL", message, details);
 
+// The database's wall clock, as a UTC Date.
+async function databaseClock(db) {
+  const [{ now }] = await db.$queryRaw`SELECT (clock_timestamp() AT TIME ZONE 'UTC') AS "now"`;
+  return now;
+}
+
 // ADMIN correction of a session's check-out (also how an admin closes a session that is still open).
 // The update and its audit record are one transaction: either both exist or neither does.
 // The update is a compare-and-swap on the values that were read, so two admins (or an admin and the
 // employee, or the cleanup job) changing the same record cannot overwrite each other unnoticed:
 // the one that lost gets 409 and has to look at the record again.
-async function correctAttendance(actor, id, { checkOutAt, reason }, now = new Date()) {
+async function correctAttendance(actor, id, { checkOutAt, reason }) {
   return prisma.$transaction(async (tx) => {
+    const now = await databaseClock(tx);
     const current = await tx.attendance.findUnique({ where: { id }, select: ATTENDANCE_SELECT });
     if (!current) throw new AppError(404, "NOT_FOUND", "Attendance record not found");
 
@@ -156,58 +175,54 @@ async function correctAttendance(actor, id, { checkOutAt, reason }, now = new Da
     }
 
     const updated = await tx.attendance.findUnique({ where: { id }, select: ATTENDANCE_SELECT });
-    // The audit time is taken AFTER the update succeeded: a correction that had to wait for another admin's
-    // row lock is therefore always logged later than the one it waited for, whatever time the requests started.
-    const loggedAt = new Date();
-    await tx.auditLog.create({
-      data: {
-        actorId: actor.id,
-        subjectUserId: current.userId,
-        action: "ATTENDANCE_CORRECTED",
-        entity: "Attendance",
-        entityId: id,
-        before: snapshot(current),
-        after: snapshot(updated),
-        reason,
-        createdAt: loggedAt,
-      },
+    // The audit time is read from the database clock AFTER the update succeeded: a correction that had to wait for
+    // another admin's row lock is therefore always logged later than the one it waited for.
+    await audit.record(tx, {
+      action: "ATTENDANCE_CORRECTED",
+      entity: "Attendance",
+      entityId: id,
+      subjectUserId: current.userId,
+      before: snapshot(current),
+      after: snapshot(updated),
+      reason,
+      at: await databaseClock(tx),
     });
     return updated;
   });
 }
 
-// Housekeeping for the scheduled job (src/jobs/closeStaleAttendance.js): closes every forgotten session
-// that nobody has checked in over yet. Safe to repeat and to run next to check-ins and corrections:
+// Housekeeping for the scheduled job (src/jobs/closeStaleAttendance.js): closes every forgotten session that nobody
+// has checked in over yet. Safe to repeat and to run next to check-ins and corrections:
 //  - every update is conditional ("still open"), so a session is closed at most once;
-//  - a transaction-level advisory lock lets only one run work at a time (the others report locked).
+//  - rows another transaction is working on right now are skipped (SKIP LOCKED): that transaction deals with them;
+//  - a transaction-level advisory lock lets only one run work at a time (the others report locked);
+//  - the work is done in batches, so no single statement runs long (the application role has a statement timeout).
 const CLEANUP_LOCK_KEY = 71_540_201;
 const BATCH_SIZE = 500;
 
-async function closeStaleSessions(now = new Date()) {
+async function closeStaleSessions() {
   return prisma.$transaction(
     async (tx) => {
       const [{ locked }] = await tx.$queryRaw`SELECT pg_try_advisory_xact_lock(${CLEANUP_LOCK_KEY}) AS locked`;
       if (!locked) return { locked: false, found: 0, closed: 0, skipped: 0 };
 
-      const summary = { locked: true, found: 0, closed: 0, skipped: 0 };
-      let lastId = "";
+      let closed = 0;
       for (;;) {
-        const batch = await tx.attendance.findMany({
-          where: { checkOutAt: null, checkInAt: { lte: staleBefore(now) }, id: { gt: lastId } },
-          orderBy: { id: "asc" },
-          take: BATCH_SIZE,
-          select: { id: true, checkInAt: true },
-        });
-        if (batch.length === 0) break;
-
-        for (const session of batch) {
-          summary.found += 1;
-          if (await closeAutomatically(tx, session, now)) summary.closed += 1;
-          else summary.skipped += 1; // somebody else closed it between the read and the update
-        }
-        lastId = batch.at(-1).id;
+        const batch = await tx.$queryRaw`
+          WITH due AS (
+            SELECT "id" FROM "Attendance"
+             WHERE "checkOutAt" IS NULL AND ${IS_STALE}
+             ORDER BY "id" LIMIT ${BATCH_SIZE}
+               FOR UPDATE SKIP LOCKED
+          )
+          UPDATE "Attendance" a
+             SET "checkOutAt" = ${AUTO_CHECK_OUT}, "autoClosed" = true
+            FROM due WHERE a."id" = due."id"
+          RETURNING a."id"`;
+        closed += batch.length;
+        if (batch.length < BATCH_SIZE) break;
       }
-      return summary;
+      return { locked: true, found: closed, closed, skipped: 0 };
     },
     { timeout: 5 * 60 * 1000, maxWait: 10 * 1000 },
   );
@@ -220,8 +235,9 @@ function dateCondition({ from, to }) {
   return Object.keys(workDate).length ? { workDate } : {};
 }
 
+// The page and its total do not need to come from one snapshot: two independent reads, in parallel.
 async function findPage(where, query, include) {
-  const [data, total] = await prisma.$transaction([
+  const [data, total] = await Promise.all([
     prisma.attendance.findMany({
       where,
       select: { ...ATTENDANCE_SELECT, ...include },

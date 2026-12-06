@@ -24,26 +24,35 @@ model OrgUnit {
   createdAt DateTime  @default(now())
   updatedAt DateTime  @updatedAt
 
-  @@unique([parentId, name])
+  // Name uniqueness is NOT declared here: it needs partial, case-insensitive indexes that Prisma cannot express.
+  // They are "OrgUnit_root_name_ci" and "OrgUnit_sibling_name_ci" (migration orgunit_name_uniqueness_ci).
   @@index([parentId])
 }
 
 model User {
-  id              String       @id @default(uuid())
-  name            String
-  email           String       @unique
-  passwordHash    String
-  role            Role         @default(EMPLOYEE)
-  isActive        Boolean      @default(true)
-  orgUnitId       String?
-  orgUnit         OrgUnit?     @relation(fields: [orgUnitId], references: [id], onDelete: Restrict)
-  attendances     Attendance[]
-  auditsAsActor   AuditLog[]   @relation("AuditActor")
-  auditsAsSubject AuditLog[]   @relation("AuditSubject")
-  createdAt       DateTime     @default(now())
-  updatedAt       DateTime     @updatedAt
+  id                  String               @id @default(uuid())
+  name                String
+  email               String               @unique
+  passwordHash        String
+  role                Role                 @default(EMPLOYEE)
+  isActive            Boolean              @default(true)
+  orgUnitId           String?
+  orgUnit             OrgUnit?             @relation(fields: [orgUnitId], references: [id], onDelete: Restrict)
+  attendances         Attendance[]
+  auditsAsActor       AuditLog[]           @relation("AuditActor")
+  auditsAsSubject     AuditLog[]           @relation("AuditSubject")
+  passwordResetTokens PasswordResetToken[]
+  // Raised by every security-sensitive change (password change or reset, role change, deactivation, logout).
+  // A token carries the version it was issued with, so raising it revokes every older token at once.
+  tokenVersion        Int                  @default(0)
+  // Set when an administrator chose the password: the user must replace it before doing anything else.
+  mustChangePassword  Boolean              @default(false)
+  createdAt           DateTime             @default(now())
+  updatedAt           DateTime             @updatedAt
+  // Trigram indexes on name and email (for the ILIKE search) are in the migration: Prisma cannot express them.
 
   @@index([orgUnitId])
+  @@index([createdAt(sort: Desc)]) // GET /api/users is sorted by createdAt desc
 }
 
 model Attendance {
@@ -56,8 +65,12 @@ model Attendance {
   autoClosed  Boolean   @default(false) // closed by the system because the employee forgot to check out
   correctedAt DateTime? // set when an ADMIN corrected the session; the details are in AuditLog
   createdAt   DateTime  @default(now())
+  // "Attendance_one_open_per_user" (unique, partial: only open sessions) is created by SQL in the init migration. Prisma
+  // cannot express a partial index, so it is NOT listed here; scripts/check-migrations.js and the tests protect it.
 
-  @@index([userId, workDate])
+  @@index([userId, workDate]) // date-range filters of one employee
+  @@index([userId, checkInAt(sort: Desc)]) // GET /api/attendance/me: one employee, newest first
+  @@index([checkInAt(sort: Desc)]) // team and admin lists: newest first across employees
 }
 
 // Append-only trail of changes that matter (written inside the same transaction as the change).
@@ -74,11 +87,27 @@ model AuditLog {
   before        Json?
   after         Json?
   reason        String?
+  requestId     String? // the x-request-id of the HTTP request that caused it (correlates with the application logs)
   createdAt     DateTime @default(now())
 
+  @@index([requestId])
   @@index([entity, entityId])
   @@index([subjectUserId, createdAt])
   @@index([actorId, createdAt])
+}
+
+// One row per "forgot password" request. Only the SHA-256 of the token is stored: a database leak does not leak
+// usable reset links. A token works once (usedAt) and only until expiresAt.
+model PasswordResetToken {
+  id        String    @id @default(uuid())
+  userId    String
+  user      User      @relation(fields: [userId], references: [id], onDelete: Restrict)
+  tokenHash String    @unique
+  expiresAt DateTime
+  usedAt    DateTime?
+  createdAt DateTime  @default(now())
+
+  @@index([userId])
 }
 
 // Add this manually in the generated migration.sql (Prisma can't express it):

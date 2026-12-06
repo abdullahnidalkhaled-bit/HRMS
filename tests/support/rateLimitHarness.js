@@ -13,6 +13,7 @@ Object.assign(process.env, {
   JWT_SECRET: "t".repeat(48),
   RATE_LIMIT_STORE: "memory",
   DATABASE_URL: "postgresql://nobody:nobody@127.0.0.1:1/none_test", // never connected to: the database module is replaced below
+  PASSWORD_SCRYPT_LOG2_N: "12",
 });
 
 const express = require(path.join(ROOT, "node_modules", "express"));
@@ -48,7 +49,7 @@ const LOGIN_CONFIG = {
 async function seedUsers(emails) {
   const passwordHash = await hashPassword(PASSWORD);
   for (const email of emails) {
-    users.set(email, { id: email, name: email, email, role: "EMPLOYEE", isActive: true, passwordHash });
+    users.set(email, { id: email, name: email, email, role: "EMPLOYEE", isActive: true, passwordHash, tokenVersion: 0, mustChangePassword: false });
   }
 }
 

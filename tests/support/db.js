@@ -78,7 +78,7 @@ function assertReachable(url) {
   });
 }
 
-async function prepare() {
+async function prepare(options = {}) {
   const base = resolveBaseUrl();
   await assertReachable(base);
 
@@ -101,9 +101,15 @@ async function prepare() {
     RATE_LIMIT_STORE: "memory",
     RATE_LIMIT_IP_PER_MINUTE: "100000", // the tests are not about throttling (tests/security covers that)
     RATE_LIMIT_USER_PER_MINUTE: "100000",
+    // Real scrypt at the production cost takes 200 ms per hash: the integration tests use a cheap cost so that creating
+    // a few users does not take seconds. The default cost, the format and the limits are tested by tests/security/password.*.
+    PASSWORD_SCRYPT_LOG2_N: "12",
     DATABASE_URL: url.href,
     MIGRATE_DATABASE_URL: url.href,
+    ...options.env,
   });
+  ctx.databaseUrl = url.href;
+  ctx.baseDatabaseUrl = base.href;
 
   // The real migrations, applied to the empty schema. This is also what proves they work from scratch.
   const migrate = spawnSync(process.execPath, [path.join(ROOT, "node_modules/prisma/build/index.js"), "migrate", "deploy"], {
@@ -132,9 +138,9 @@ async function prepare() {
 
 // If preparing fails half way (migration error, client not generated...), the schema that was already created is
 // removed, so a broken setup cannot leave debris in the test database.
-async function start() {
+async function start(options) {
   try {
-    await prepare();
+    await prepare(options);
   } catch (err) {
     await dropSchemaQuietly();
     throw err;
@@ -183,7 +189,7 @@ async function createUser(role = "EMPLOYEE", orgUnitId = null, { password, isAct
       isActive,
     },
   });
-  return { ...user, password, token: ctx.createToken(user.id) };
+  return { ...user, password, token: ctx.createToken(user) };
 }
 
 const startOfUtcDay = (d) => new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate()));
@@ -219,6 +225,11 @@ async function call(token, method, route, body) {
   return { status: res.status, body: res.body };
 }
 
+// A token for the user as the database knows them NOW (after a password change, a role change... the version moved on).
+async function freshToken(user) {
+  return ctx.createToken(await ctx.prisma.user.findUnique({ where: { id: user.id } }));
+}
+
 const rows = (userId) => ctx.prisma.attendance.findMany({ where: { userId }, orderBy: { checkInAt: "asc" } });
 
 // Everything the API can change, as one string: compare before/after to prove a refused request changed nothing.
@@ -240,6 +251,7 @@ module.exports = {
   stop,
   reset,
   createUser,
+  freshToken,
   seedSession,
   req,
   call,

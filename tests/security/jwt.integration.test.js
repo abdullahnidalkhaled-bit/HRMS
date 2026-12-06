@@ -119,11 +119,10 @@ describe("JWT security", () => {
       const admin = await h.createUser("ADMIN");
       await expectRejected(forge(claims(admin.id, -10), { secret: h.JWT_SECRET }), "expired 10 s ago");
       await expectRejected(forge(claims(admin.id, -86400), { secret: h.JWT_SECRET }), "expired a day ago");
-      await expectRejected(forge({ sub: admin.id, iat: nowSeconds() - 5, exp: nowSeconds() }, { secret: h.JWT_SECRET }), "exp == now");
+      await expectRejected(forge(claims(admin.id, 0), { secret: h.JWT_SECRET }), "exp == now");
     });
 
     test("a correctly signed token with an invalid or unknown subject is rejected", async () => {
-      const exp = nowSeconds() + 600;
       const ghost = "3f8d9c1e-5b7a-4e2f-9a6b-1c2d3e4f5a6b";
       for (const [label, sub] of [
         ["missing", undefined],
@@ -136,23 +135,27 @@ describe("JWT security", () => {
         ["SQL in the id", "' OR '1'='1"],
         ["a very long id", "x".repeat(10_000)],
       ]) {
-        await expectRejected(forge({ sub, iat: nowSeconds(), exp }, { secret: h.JWT_SECRET }), `sub ${label}`);
+        // every other claim is correct, so the subject is the only reason to refuse the token
+        await expectRejected(forge(claims(ghost, 600, { sub }), { secret: h.JWT_SECRET }), `sub ${label}`);
       }
     });
 
-    // KNOWN GAPS (audit finding SEC-2). They are listed as TODO so they stay visible without turning the suite red;
-    // when the gap is closed these start passing and the todo marker can be removed.
-    test("a signed token WITHOUT a numeric expiry should be refused", { todo: "SEC-2: verifyToken accepts a token without exp" }, async () => {
+    // SEC-2 (the gaps that used to be listed here as TODO are closed; the full matrix is tests/security/token-claims.*)
+    test("a signed token WITHOUT a numeric expiry is refused", async () => {
       const admin = await h.createUser("ADMIN");
-      await expectRejected(forge({ sub: admin.id, iat: nowSeconds() }, { secret: h.JWT_SECRET }), "no exp");
-      await expectRejected(forge({ sub: admin.id, iat: nowSeconds(), exp: "never" }, { secret: h.JWT_SECRET }), "exp is text");
+      await expectRejected(forge(claims(admin.id, 600, { exp: undefined }), { secret: h.JWT_SECRET }), "no exp");
+      await expectRejected(forge(claims(admin.id, 600, { exp: "never" }), { secret: h.JWT_SECRET }), "exp is text");
     });
 
-    test("old tokens should stop working after a password change", { todo: "SEC-2: tokens are not revoked on password change" }, async () => {
+    test("old tokens stop working after a password change, and a new login works", async () => {
       const user = await h.createUser("EMPLOYEE", null, { password: "Passw0rd-1" });
       const patch = await h.req(user, "patch", `/api/users/${user.id}`, { password: "Another-pass-1", currentPassword: "Passw0rd-1" });
       assert.equal(patch.status, 200);
       assert.equal((await h.call(user.token, "get", "/api/auth/me")).status, 401);
+
+      const login = await h.req(null, "post", "/api/auth/login", { email: user.email, password: "Another-pass-1" });
+      assert.equal(login.status, 200);
+      assert.equal((await h.call(login.body.token, "get", "/api/auth/me")).status, 200);
     });
   });
 
@@ -170,9 +173,10 @@ describe("JWT security", () => {
       assert.equal((await h.req(admin, "delete", `/api/users/${user.id}`)).status, 200);
       await expectRejected(user.token, "deactivated through DELETE /api/users/:id");
 
-      // and it can be undone: the same token works again once the account is active
+      // reactivating the account does NOT resurrect the old token (the token version moved on): a new token is needed
       assert.equal((await h.req(admin, "patch", `/api/users/${user.id}`, { isActive: true })).status, 200);
-      assert.equal((await h.call(user.token, "get", "/api/auth/me")).status, 200);
+      await expectRejected(user.token, "the token issued before the deactivation");
+      assert.equal((await h.call(await h.freshToken(user), "get", "/api/auth/me")).status, 200);
     });
 
     test("a token of a user that no longer exists is rejected", async () => {

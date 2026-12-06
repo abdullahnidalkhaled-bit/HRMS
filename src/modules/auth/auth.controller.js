@@ -10,4 +10,20 @@ const login = asyncHandler(async (req, res) => {
 
 const me = (req, res) => res.json({ user: req.user });
 
-module.exports = { login, me };
+const logout = asyncHandler(async (req, res) => {
+  await authService.logout(req.user.id);
+  res.status(204).send();
+});
+
+// The same answer whether or not the address belongs to an account (no account enumeration).
+const forgotPassword = asyncHandler(async (req, res) => {
+  await authService.requestPasswordReset(req.body.email);
+  res.status(202).json({ message: "If the e-mail address belongs to an account, a reset link has been sent." });
+});
+
+const resetPassword = asyncHandler(async (req, res) => {
+  await authService.resetPassword(req.body.token, req.body.password);
+  res.json({ message: "Your password was changed. Log in with the new password." });
+});
+
+module.exports = { login, me, logout, forgotPassword, resetPassword };

@@ -41,6 +41,26 @@ const APP_VARS = [
   "LOGIN_RATE_LIMIT_FAIL_OPEN",
   "ATTENDANCE_STALE_AFTER_HOURS",
   "ATTENDANCE_AUTO_CLOSE_AFTER_HOURS",
+  "JWT_ISSUER",
+  "JWT_AUDIENCE",
+  "JWT_PREVIOUS_SECRETS",
+  "PASSWORD_SCRYPT_LOG2_N",
+  "PASSWORD_HASH_CONCURRENCY",
+  "PASSWORD_HASH_QUEUE_LIMIT",
+  "PASSWORD_RESET_TTL_MINUTES",
+  "PASSWORD_RESET_URL",
+  "PASSWORD_RESET_MIN_RESPONSE_MS",
+  "PASSWORD_RESET_LIMIT",
+  "PASSWORD_RESET_WINDOW_SECONDS",
+  "MAIL_TRANSPORT",
+  "KEEP_ALIVE_TIMEOUT",
+  "SHUTDOWN_TIMEOUT",
+  "HSTS_MAX_AGE_SECONDS",
+  "LOG_LEVEL",
+  "METRICS_TOKEN",
+  "COMPANY_TIMEZONE",
+  "ORG_TREE_CACHE_SECONDS",
+  "DATABASE_ALLOW_NO_TLS",
 ];
 
 function childEnv(vars = {}) {
@@ -49,7 +69,11 @@ function childEnv(vars = {}) {
   return {
     ...env,
     JWT_SECRET: "t".repeat(48),
-    DATABASE_URL: "postgresql://nobody:nobody@127.0.0.1:1/none", // never connected to in these tests
+    // never connected to in these tests; sslmode and the issuer/audience satisfy the production-only checks
+    DATABASE_URL: "postgresql://nobody:nobody@127.0.0.1:1/none?sslmode=require",
+    JWT_ISSUER: "hrms-test",
+    JWT_AUDIENCE: "hrms-api-test",
+    PASSWORD_SCRYPT_LOG2_N: "12",
     ...vars,
   };
 }

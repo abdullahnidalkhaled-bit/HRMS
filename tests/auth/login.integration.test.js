@@ -17,7 +17,8 @@ describe("authentication: login", () => {
 
     assert.equal(res.status, 200);
     assert.equal(typeof res.body.token, "string");
-    assert.deepEqual(Object.keys(res.body.user).sort(), ["email", "id", "name", "role"]);
+    assert.deepEqual(Object.keys(res.body.user).sort(), ["email", "id", "mustChangePassword", "name", "role"]);
+    assert.equal(res.body.user.mustChangePassword, false);
     assert.equal(res.body.user.id, user.id);
     assert.ok(!JSON.stringify(res.body).includes("passwordHash"), "the password hash is never returned");
   });
@@ -28,7 +29,7 @@ describe("authentication: login", () => {
 
     const me = await h.call(body.token, "get", "/api/auth/me");
     assert.equal(me.status, 200);
-    assert.deepEqual(me.body.user, { id: user.id, role: "MANAGER", orgUnitId: null, isActive: true });
+    assert.deepEqual(me.body.user, { id: user.id, role: "MANAGER", orgUnitId: null, isActive: true, mustChangePassword: false });
   });
 
   test("the email is trimmed and case-insensitive", async () => {

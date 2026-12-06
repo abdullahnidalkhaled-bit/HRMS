@@ -40,9 +40,10 @@ describe("rate limits in the real server", () => {
     const server = await startServer({ RATE_LIMIT_IP_PER_MINUTE: "4", LOGIN_IP_LIMIT: "100" });
     try {
       for (let i = 0; i < 12; i++) assert.strictEqual(await postLogin(server), 400);
-      const health = [];
-      for (let i = 0; i < 5; i++) health.push((await fetch(`${server.url}/health`)).status);
-      assert.deepStrictEqual(health, [200, 200, 200, 200, 429]);
+      // an API route that does not exist still counts for the global limit (the health probes do not: tests/operations)
+      const api = [];
+      for (let i = 0; i < 5; i++) api.push((await fetch(`${server.url}/api/nope`)).status);
+      assert.deepStrictEqual(api, [404, 404, 404, 404, 429]);
     } finally {
       await server.stop();
     }

@@ -160,15 +160,19 @@ describe("users: privilege escalation", () => {
       assert.deepEqual(permissions(await stored(w.admin)), original);
     });
 
-    test("can change another user's role, and it takes effect on the very next request with the OLD token", async () => {
+    test("can change another user's role: the OLD token is revoked at once, a new token has the new rights", async () => {
       assert.equal((await h.req(w.employee, "get", "/api/users")).status, 403, "an employee cannot list users");
 
       assert.equal((await patch(w.admin, w.employee, { role: "MANAGER" })).status, 200);
       assert.equal((await stored(w.employee)).role, "MANAGER");
-      assert.equal((await h.req(w.employee, "get", "/api/users")).status, 200, "promoted: same token, new rights");
+      assert.equal((await h.req(w.employee, "get", "/api/users")).status, 401, "the token of the old role is revoked");
+      const promoted = { ...w.employee, token: await h.freshToken(w.employee) };
+      assert.equal((await h.req(promoted, "get", "/api/users")).status, 200, "promoted: new token, new rights");
 
       assert.equal((await patch(w.admin, w.employee, { role: "EMPLOYEE" })).status, 200);
-      assert.equal((await h.req(w.employee, "get", "/api/users")).status, 403, "demoted: the rights are gone at once");
+      assert.equal((await h.req(promoted, "get", "/api/users")).status, 401, "demoted: the manager token is gone at once");
+      const demoted = { ...w.employee, token: await h.freshToken(w.employee) };
+      assert.equal((await h.req(demoted, "get", "/api/users")).status, 403, "demoted: the new token has no manager rights");
     });
 
     test("cannot touch a user that does not exist", async () => {

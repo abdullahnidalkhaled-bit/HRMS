@@ -115,8 +115,9 @@ describe("Postman collection and environment", () => {
 
   // The routes that really exist, read from the route files and from app.js.
   function implementedRoutes() {
-    const routes = new Set(["GET /health"]);
+    const routes = new Set();
     const app = read("src/app.js");
+    for (const m of app.matchAll(/^app\.get\(\s*['"](\/[^'"]*)['"]/gm)) routes.add(`GET ${m[1]}`); // /health, /health/live, /health/ready, /metrics
     for (const m of app.matchAll(/app\.use\(\s*['"](\/api\/[a-z-]+)['"],\s*require\(['"]\.\/modules\/([a-z-]+)\//g)) {
       const file = read(`src/modules/${m[2]}/${m[2]}.routes.js`);
       for (const r of file.matchAll(/router\.(get|post|put|patch|delete)\(\s*["']([^"']*)["']/g)) {

@@ -1,6 +1,8 @@
 const prisma = require("../../config/db");
+const { orgTreeCacheSeconds } = require("../../config/env");
 const AppError = require("../../utils/AppError");
-const { getSubtreeIds, getVisibleUnitIds } = require("../../utils/orgTree");
+const audit = require("../../utils/audit");
+const { getSubtreeIds, getSubtreeRows, getVisibleUnitIds } = require("../../utils/orgTree");
 
 const UNIT_SELECT = {
   id: true,
@@ -10,8 +12,46 @@ const UNIT_SELECT = {
   updatedAt: true,
 };
 
-async function assertParentExists(parentId) {
-  const parent = await prisma.orgUnit.findUnique({
+// ---- locking (DB-2) -----------------------------------------------------------------------------
+// "Is the new parent inside my own subtree?" followed by "move me" is a check-then-act: two admins moving A under B
+// and B under A at the same moment would both pass the check and create a cycle. Every operation that can change
+// the hierarchy therefore runs in a transaction that first takes ONE transaction-scoped advisory lock: they
+// execute one after the other, and each one sees the result of the previous one. The lock is released by the commit
+// or the rollback, so a failed operation can neither leave a partial change nor a stuck lock.
+const HIERARCHY_LOCK = 71_540_210;
+
+async function withHierarchyLock(operation) {
+  try {
+    return await prisma.$transaction(
+      async (tx) => {
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(${HIERARCHY_LOCK})`;
+        return operation(tx);
+      },
+      { timeout: 10_000, maxWait: 10_000 },
+    );
+  } catch (err) {
+    // The unique indexes ("OrgUnit_root_name_ci", "OrgUnit_sibling_name_ci") are the final guard of name uniqueness.
+    if (err.code === "P2002") {
+      throw new AppError(409, "DUPLICATE_NAME", "A sibling unit with this name already exists");
+    }
+    throw err;
+  } finally {
+    invalidateTreeCache();
+  }
+}
+
+// ---- the admin's full tree is cached for a short time (PERF-1) -------------------------------------
+// Only the complete tree, which only an ADMIN receives, is cached: it is identical for every admin, so there is no
+// per-user data to leak. Every hierarchy change clears it; other application instances see a change after at most
+// ORG_TREE_CACHE_SECONDS. Managers and employees are never served from this cache.
+let treeCache = { expiresAt: 0, tree: null };
+
+function invalidateTreeCache() {
+  treeCache = { expiresAt: 0, tree: null };
+}
+
+async function assertParentExists(db, parentId) {
+  const parent = await db.orgUnit.findUnique({
     where: { id: parentId },
     select: { id: true },
   });
@@ -19,9 +59,9 @@ async function assertParentExists(parentId) {
     throw new AppError(400, "INVALID_PARENT", "Parent unit does not exist");
 }
 
-// The DB unique index cannot cover root units (NULL parent), so siblings are checked here.
-async function assertNameFree(parentId, name, excludeId) {
-  const duplicate = await prisma.orgUnit.findFirst({
+// The unique indexes cannot give a friendly answer in all cases; this check is for the message, the index is the guard.
+async function assertNameFree(db, parentId, name, excludeId) {
+  const duplicate = await db.orgUnit.findFirst({
     where: {
       parentId,
       name: { equals: name, mode: "insensitive" },
@@ -39,32 +79,56 @@ async function assertNameFree(parentId, name, excludeId) {
 
 async function createUnit({ name, parentId }) {
   const parent = parentId ?? null;
-  if (parent) await assertParentExists(parent);
-  await assertNameFree(parent, name);
-  return prisma.orgUnit.create({
-    data: { name, parentId: parent },
-    select: UNIT_SELECT,
+  return withHierarchyLock(async (tx) => {
+    if (parent) await assertParentExists(tx, parent);
+    await assertNameFree(tx, parent, name);
+    const unit = await tx.orgUnit.create({
+      data: { name, parentId: parent },
+      select: UNIT_SELECT,
+    });
+    await audit.record(tx, { action: "ORG_UNIT_CREATED", entity: "OrgUnit", entityId: unit.id, after: unit });
+    return unit;
   });
 }
 
-async function getTree(actor) {
-  const rows = await prisma.orgUnit.findMany({
-    select: { id: true, name: true, parentId: true },
-    orderBy: { name: "asc" },
-  });
-
-  const nodes = new Map(rows.map((row) => [row.id, { ...row, children: [] }]));
+// Builds the nested tree from flat rows. A row whose parent is not among the rows is a root.
+function nest(rows) {
+  const nodes = new Map(rows.map((row) => [row.id, { id: row.id, name: row.name, parentId: row.parentId, children: [] }]));
   const roots = [];
   for (const node of nodes.values()) {
     const parent = node.parentId && nodes.get(node.parentId);
     if (parent) parent.children.push(node);
     else roots.push(node);
   }
+  return roots;
+}
 
-  if (actor.role === "ADMIN") return roots;
-  const own = actor.orgUnitId && nodes.get(actor.orgUnitId);
-  if (!own) return [];
-  return actor.role === "MANAGER" ? [own] : [{ ...own, children: [] }];
+// Each role gets its data with its own query, so nobody pays for (or receives) rows they may not see:
+//   ADMIN    the whole table (cached for a few seconds)
+//   MANAGER  only their own subtree (recursive CTE)
+//   EMPLOYEE only their own unit (one row)
+async function getTree(actor) {
+  if (actor.role === "ADMIN") {
+    if (treeCache.tree && treeCache.expiresAt > Date.now()) return treeCache.tree;
+    const tree = nest(
+      await prisma.orgUnit.findMany({
+        select: { id: true, name: true, parentId: true },
+        orderBy: { name: "asc" },
+      }),
+    );
+    if (orgTreeCacheSeconds > 0) treeCache = { expiresAt: Date.now() + orgTreeCacheSeconds * 1000, tree };
+    return tree;
+  }
+
+  if (!actor.orgUnitId) return [];
+
+  if (actor.role === "MANAGER") return nest(await getSubtreeRows(actor.orgUnitId));
+
+  const own = await prisma.orgUnit.findUnique({
+    where: { id: actor.orgUnitId },
+    select: { id: true, name: true, parentId: true },
+  });
+  return own ? [{ ...own, children: [] }] : [];
 }
 
 async function getUnit(actor, id) {
@@ -91,64 +155,74 @@ async function getUnit(actor, id) {
 }
 
 async function updateUnit(id, data) {
-  const unit = await prisma.orgUnit.findUnique({
-    where: { id },
-    select: UNIT_SELECT,
-  });
-  if (!unit)
-    throw new AppError(404, "NOT_FOUND", "Organizational unit not found");
+  return withHierarchyLock(async (tx) => {
+    // Everything below is read AFTER the lock was taken, through `tx`, so it cannot be stale.
+    const unit = await tx.orgUnit.findUnique({ where: { id }, select: UNIT_SELECT });
+    if (!unit)
+      throw new AppError(404, "NOT_FOUND", "Organizational unit not found");
 
-  const newName = data.name ?? unit.name;
-  const newParentId = "parentId" in data ? data.parentId : unit.parentId;
+    const newName = data.name ?? unit.name;
+    const newParentId = "parentId" in data ? data.parentId : unit.parentId;
 
-  if ("parentId" in data && newParentId !== null) {
-    if (newParentId === id) {
-      throw new AppError(
-        400,
-        "INVALID_HIERARCHY",
-        "A unit cannot be its own parent",
-      );
+    if ("parentId" in data && newParentId !== null) {
+      if (newParentId === id) {
+        throw new AppError(
+          400,
+          "INVALID_HIERARCHY",
+          "A unit cannot be its own parent",
+        );
+      }
+      await assertParentExists(tx, newParentId);
+      // Cycle guard: the new parent must not be this unit or one of its descendants.
+      const subtree = await getSubtreeIds(id, tx);
+      if (subtree.includes(newParentId)) {
+        throw new AppError(
+          400,
+          "INVALID_HIERARCHY",
+          "A unit cannot be moved under its own descendant",
+        );
+      }
     }
-    await assertParentExists(newParentId);
-    // Cycle guard: the new parent must not be this unit or one of its descendants.
-    const subtree = await getSubtreeIds(id);
-    if (subtree.includes(newParentId)) {
-      throw new AppError(
-        400,
-        "INVALID_HIERARCHY",
-        "A unit cannot be moved under its own descendant",
-      );
-    }
-  }
 
-  await assertNameFree(newParentId, newName, id);
-  return prisma.orgUnit.update({
-    where: { id },
-    data: { name: newName, parentId: newParentId },
-    select: UNIT_SELECT,
+    await assertNameFree(tx, newParentId, newName, id);
+    const updated = await tx.orgUnit.update({
+      where: { id },
+      data: { name: newName, parentId: newParentId },
+      select: UNIT_SELECT,
+    });
+
+    const moved = updated.parentId !== unit.parentId;
+    const renamed = updated.name !== unit.name;
+    for (const action of [moved && "ORG_UNIT_MOVED", renamed && "ORG_UNIT_RENAMED"].filter(Boolean)) {
+      await audit.record(tx, { action, entity: "OrgUnit", entityId: id, before: unit, after: updated });
+    }
+    return updated;
   });
 }
 
 async function deleteUnit(id) {
-  const unit = await prisma.orgUnit.findUnique({
-    where: { id },
-    select: { id: true, _count: { select: { children: true, users: true } } },
-  });
-  if (!unit)
-    throw new AppError(404, "NOT_FOUND", "Organizational unit not found");
+  await withHierarchyLock(async (tx) => {
+    const unit = await tx.orgUnit.findUnique({
+      where: { id },
+      select: { ...UNIT_SELECT, _count: { select: { children: true, users: true } } },
+    });
+    if (!unit)
+      throw new AppError(404, "NOT_FOUND", "Organizational unit not found");
 
-  if (unit._count.children > 0 || unit._count.users > 0) {
-    throw new AppError(
-      409,
-      "UNIT_NOT_EMPTY",
-      "Unit still has child units or users",
-      {
-        children: unit._count.children,
-        users: unit._count.users,
-      },
-    );
-  }
-  await prisma.orgUnit.delete({ where: { id } }); // FK Restrict is the last line of defense
+    if (unit._count.children > 0 || unit._count.users > 0) {
+      throw new AppError(
+        409,
+        "UNIT_NOT_EMPTY",
+        "Unit still has child units or users",
+        {
+          children: unit._count.children,
+          users: unit._count.users,
+        },
+      );
+    }
+    await tx.orgUnit.delete({ where: { id } }); // FK Restrict is the last line of defense
+    await audit.record(tx, { action: "ORG_UNIT_DELETED", entity: "OrgUnit", entityId: id, before: unit });
+  });
 }
 
-module.exports = { createUnit, getTree, getUnit, updateUnit, deleteUnit };
+module.exports = { createUnit, getTree, getUnit, updateUnit, deleteUnit, invalidateTreeCache };

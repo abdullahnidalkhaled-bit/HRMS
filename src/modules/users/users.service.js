@@ -1,5 +1,6 @@
 const prisma = require("../../config/db");
 const AppError = require("../../utils/AppError");
+const audit = require("../../utils/audit");
 const { hashPassword, verifyPassword } = require("../../utils/password");
 const { getVisibleUnitIds } = require("../../utils/orgTree");
 const { toPrisma, buildMeta } = require("../../utils/pagination");
@@ -12,11 +13,38 @@ const USER_SELECT = {
   role: true,
   isActive: true,
   orgUnitId: true,
+  mustChangePassword: true,
   createdAt: true,
   updatedAt: true,
 };
 
 const ADMIN_ONLY_FIELDS = ["email", "role", "isActive", "orgUnitId"];
+
+// ---- the last administrator (SEC-6) -------------------------------------------------------------------
+// "Is there another active admin?" followed by "remove this one" is a check-then-act: two admins deactivating each
+// other at the same moment would both see the other one as "another admin" and both succeed, leaving none. Every
+// change that can remove an administrator (role change, deactivation) takes ONE transaction-scoped advisory lock
+// first, then re-reads the world through the transaction: the second request sees what the first one did.
+const ADMIN_LOCK = 71_540_203;
+
+const lockAdmins = (tx) => tx.$executeRaw`SELECT pg_advisory_xact_lock(${ADMIN_LOCK})`;
+
+const removesActiveAdmin = (target, data) =>
+  target.role === "ADMIN" &&
+  target.isActive &&
+  ((data.role !== undefined && data.role !== "ADMIN") || data.isActive === false);
+
+async function assertAnotherActiveAdmin(tx, actorId, target) {
+  // The admin who sends this request may have been deactivated while the request was waiting for the lock.
+  const actor = await tx.user.findUnique({ where: { id: actorId }, select: { role: true, isActive: true } });
+  if (!actor || !actor.isActive || actor.role !== "ADMIN") {
+    throw new AppError(401, "UNAUTHENTICATED", "Invalid or expired token");
+  }
+  const others = await tx.user.count({ where: { role: "ADMIN", isActive: true, id: { not: target.id } } });
+  if (others === 0) {
+    throw new AppError(409, "LAST_ADMIN", "At least one active administrator must remain");
+  }
+}
 
 async function assertOrgUnitExists(orgUnitId) {
   if (!orgUnitId) return;
@@ -45,10 +73,14 @@ async function canView(actor, target) {
 async function createUser(data) {
   await assertOrgUnitExists(data.orgUnitId);
   const { password, ...rest } = data;
-  return prisma.user.create({
-    data: { ...rest, passwordHash: await hashPassword(password) },
-    select: USER_SELECT,
-  }); // duplicate email -> Prisma P2002 -> 409 in errorHandler
+  const passwordHash = await hashPassword(password); // slow: done BEFORE the transaction is opened
+
+  // duplicate email -> Prisma P2002 -> 409 in errorHandler
+  return prisma.$transaction(async (tx) => {
+    const user = await tx.user.create({ data: { ...rest, passwordHash }, select: USER_SELECT });
+    await audit.record(tx, { action: "USER_CREATED", entity: "User", entityId: user.id, subjectUserId: user.id, after: user });
+    return user;
+  });
 }
 
 async function listUsers(actor, query) {
@@ -71,8 +103,9 @@ async function listUsers(actor, query) {
     });
   }
 
+  // The page and its total do not need to come from one snapshot: two independent reads, in parallel.
   const where = { AND: conditions };
-  const [data, total] = await prisma.$transaction([
+  const [data, total] = await Promise.all([
     prisma.user.findMany({
       where,
       select: USER_SELECT,
@@ -98,6 +131,20 @@ async function getUser(actor, id) {
       "You are not allowed to view this user",
     );
   return user;
+}
+
+// Every distinct sensitive thing a change does gets its own audit row (all written in the transaction of the change).
+function auditActions(target, update, isSelf) {
+  const actions = [];
+  if (update.name !== undefined && update.name !== target.name) actions.push("USER_RENAMED");
+  if (update.email !== undefined && update.email !== target.email) actions.push("USER_EMAIL_CHANGED");
+  if (update.role !== undefined && update.role !== target.role) actions.push("USER_ROLE_CHANGED");
+  if (update.isActive !== undefined && update.isActive !== target.isActive) {
+    actions.push(update.isActive ? "USER_ACTIVATED" : "USER_DEACTIVATED");
+  }
+  if (update.orgUnitId !== undefined && update.orgUnitId !== target.orgUnitId) actions.push("USER_ORG_UNIT_CHANGED");
+  if (update.passwordHash !== undefined) actions.push(isSelf ? "USER_PASSWORD_CHANGED" : "USER_PASSWORD_RESET_BY_ADMIN");
+  return actions;
 }
 
 async function updateUser(actor, id, data) {
@@ -156,17 +203,50 @@ async function updateUser(actor, id, data) {
           "Current password is missing or incorrect",
         );
     }
-    update.passwordHash = await hashPassword(data.password);
+    update.passwordHash = await hashPassword(data.password); // slow: before the transaction
+    // A password chosen by an administrator must be replaced by its owner; one chosen by its owner is final.
+    update.mustChangePassword = !isSelf;
   }
 
   if (Object.keys(update).length === 0) {
     throw new AppError(400, "VALIDATION_ERROR", "Nothing to update");
   }
 
-  return prisma.user.update({
-    where: { id },
-    data: update,
-    select: USER_SELECT,
+  return applyUserChange(actor, id, update, isSelf);
+}
+
+// One transaction: lock (when an admin might disappear), re-read, verify, update, revoke tokens, audit.
+async function applyUserChange(actor, id, update, isSelf) {
+  const mayRemoveAdmin = update.role !== undefined || update.isActive === false;
+
+  return prisma.$transaction(async (tx) => {
+    if (mayRemoveAdmin) await lockAdmins(tx);
+
+    const target = await tx.user.findUnique({ where: { id }, select: USER_SELECT });
+    if (!target) throw new AppError(404, "NOT_FOUND", "User not found");
+    if (removesActiveAdmin(target, update)) await assertAnotherActiveAdmin(tx, actor.id, target);
+
+    // Tokens issued before a password change, a role change or a deactivation must stop working at once.
+    const revokesSessions =
+      update.passwordHash !== undefined ||
+      (update.role !== undefined && update.role !== target.role) ||
+      (update.isActive === false && target.isActive);
+    const data = { ...update, ...(revokesSessions ? { tokenVersion: { increment: 1 } } : {}) };
+    const { passwordHash, ...visibleChanges } = update;
+
+    const updated = await tx.user.update({ where: { id }, data, select: USER_SELECT });
+
+    for (const action of auditActions(target, update, isSelf)) {
+      await audit.record(tx, {
+        action,
+        entity: "User",
+        entityId: id,
+        subjectUserId: id,
+        before: target,
+        after: { ...updated, ...visibleChanges, passwordChanged: passwordHash !== undefined || undefined, sessionsRevoked: revokesSessions || undefined },
+      });
+    }
+    return updated;
   });
 }
 
@@ -178,11 +258,9 @@ async function deactivateUser(actor, id) {
       "INVALID_OPERATION",
       "You cannot deactivate yourself",
     );
-  return prisma.user.update({
-    where: { id },
-    data: { isActive: false },
-    select: USER_SELECT,
-  }); // P2025 -> 404
+  const exists = await prisma.user.findUnique({ where: { id }, select: { id: true } });
+  if (!exists) throw new AppError(404, "NOT_FOUND", "User not found");
+  return applyUserChange(actor, id, { isActive: false }, false);
 }
 
 module.exports = { createUser, listUsers, getUser, updateUser, deactivateUser };
