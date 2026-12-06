@@ -32,6 +32,9 @@ describe("deliverables exist", () => {
     assert.ok(!/no test specified/.test(pkg.scripts.test), "the placeholder test script is gone");
     assert.match(pkg.engines.node, />=\s*22/);
     assert.ok(pkg.devDependencies.supertest, "supertest is declared");
+    // npm runs the install script of @prisma/client BEFORE the prisma CLI exists, which leaves an ungenerated client
+    assert.equal(pkg.scripts.postinstall, "prisma generate", "npm ci must leave a generated Prisma client");
+    assert.ok(pkg.dependencies.prisma, "the prisma CLI is needed in production too (prisma migrate deploy)");
   });
 
   test(".gitignore keeps real env files out and the template in", () => {

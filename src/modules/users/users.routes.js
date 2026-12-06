@@ -15,7 +15,7 @@ router.use(authenticate, userLimiter);
 
 router.post(
   "/",
-  authorize("ADMIN", "MANAGER", "EMPLOYEE"),
+  authorize("ADMIN"),
   validate(createUserSchema),
   controller.create,
 );

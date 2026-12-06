@@ -97,6 +97,35 @@ describe("attendance: check-in / check-out", () => {
       assert.equal(sessions.filter((s) => s.checkOutAt === null).length, 1, "exactly one open session");
     });
 
+    test("the race only the unique index can decide: both requests pass the 'already checked in?' look, one loses at the INSERT", async () => {
+      const ada = await h.createUser();
+      const { prisma } = h.ctx;
+      // Slow every INSERT into Attendance, so the second request has certainly looked (and found nothing) before
+      // the first one has written. Without this the loser may take the cheaper path (the look finds the session).
+      await prisma.$executeRawUnsafe(
+        `CREATE FUNCTION test_slow_insert() RETURNS trigger AS $$ BEGIN PERFORM pg_sleep(0.4); RETURN NEW; END $$ LANGUAGE plpgsql`,
+      );
+      await prisma.$executeRawUnsafe(`CREATE TRIGGER test_slow_insert BEFORE INSERT ON "Attendance" FOR EACH ROW EXECUTE FUNCTION test_slow_insert()`);
+      let first;
+      let second;
+      try {
+        first = checkIn(ada).then((res) => res); // supertest is lazy: .then() is what actually sends the request
+        await new Promise((resolve) => setTimeout(resolve, 150));
+        second = await checkIn(ada);
+        first = await first;
+      } finally {
+        await prisma.$executeRawUnsafe(`DROP TRIGGER test_slow_insert ON "Attendance"`);
+        await prisma.$executeRawUnsafe(`DROP FUNCTION test_slow_insert()`);
+      }
+
+      assert.equal(first.status, 201);
+      assert.equal(second.status, 409);
+      assert.equal(second.body.error.code, "ALREADY_CHECKED_IN", "the database conflict is reported as the business error, not as a generic CONFLICT");
+      const sessions = await h.rows(ada.id);
+      assert.equal(sessions.length, 1);
+      assert.equal(sessions[0].id, first.body.id);
+    });
+
     test("fifteen simultaneous check-ins, repeated: the result is always the same", async () => {
       for (let round = 0; round < 3; round++) {
         await h.reset();

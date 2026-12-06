@@ -78,7 +78,7 @@ function assertReachable(url) {
   });
 }
 
-async function start() {
+async function prepare() {
   const base = resolveBaseUrl();
   await assertReachable(base);
 
@@ -130,8 +130,38 @@ async function start() {
   ctx.api = require("supertest")(require(path.join(ROOT, "src/app")));
 }
 
+// If preparing fails half way (migration error, client not generated...), the schema that was already created is
+// removed, so a broken setup cannot leave debris in the test database.
+async function start() {
+  try {
+    await prepare();
+  } catch (err) {
+    await dropSchemaQuietly();
+    throw err;
+  }
+}
+
+async function dropSchemaQuietly() {
+  if (!ctx.schema) return;
+  try {
+    if (ctx.prisma) {
+      await ctx.prisma.$executeRawUnsafe(`DROP SCHEMA IF EXISTS "${ctx.schema}" CASCADE`);
+      await ctx.prisma.$disconnect();
+      return;
+    }
+    // The Prisma client could not even be loaded: the Prisma CLI can still run the statement.
+    spawnSync(
+      process.execPath,
+      [path.join(ROOT, "node_modules/prisma/build/index.js"), "db", "execute", "--stdin", "--schema", path.join(ROOT, "prisma", "schema.prisma")],
+      { cwd: ROOT, env: process.env, input: `DROP SCHEMA IF EXISTS "${ctx.schema}" CASCADE;`, encoding: "utf8" },
+    );
+  } catch {
+    // best effort: the original error is the one that matters
+  }
+}
+
 async function stop() {
-  if (!ctx.prisma) return;
+  if (!ctx.prisma) return dropSchemaQuietly();
   await ctx.prisma.$executeRawUnsafe(`DROP SCHEMA IF EXISTS "${ctx.schema}" CASCADE`);
   await ctx.prisma.$disconnect();
 }
