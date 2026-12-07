@@ -53,7 +53,7 @@ describe("password recovery rate limits (SEC-6)", () => {
 
     const refused = await forgot(client, user.email);
     assert.equal(refused.status, 429);
-    assert.deepEqual(refused.body, { error: { code: "TOO_MANY_REQUESTS", message: "Too many requests, try again later" } });
+    assert.deepEqual(refused.body, { error: { code: "TOO_MANY_REQUESTS", message: "Too many requests, try again later", requestId: refused.headers["x-request-id"] } });
     assert.ok(Number(refused.headers["retry-after"]) >= 1);
   });
 

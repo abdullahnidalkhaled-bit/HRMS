@@ -149,6 +149,11 @@ describe("rate limit store wiring (src/config/rateLimit.js)", () => {
     assert.notStrictEqual(outcome, "resolved");
     assert.ok(ms < 3000, `failed after ${ms}ms`);
     assert.match(stdout, /STILL ALIVE/);
-    assert.match(stderr, /\[rate-limit\] redis connection: connect ECONNREFUSED/);
+    // the connection error is logged as type / code / frames, never as the driver's message (which names the host and port)
+    const lines = stdout.split("\n").filter((line) => line.startsWith("{")).map((line) => JSON.parse(line));
+    const logged = lines.find((line) => line.msg === "[rate-limit] redis connection error");
+    assert.ok(logged, "the connection error is logged");
+    assert.equal(logged.err.code, "ECONNREFUSED");
+    assert.ok(!stdout.includes("connect ECONNREFUSED"), "the message of the driver error is not logged");
   });
 });

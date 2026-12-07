@@ -24,7 +24,7 @@ const flaky = (kv, shouldFail) =>
       const value = target[prop];
       if (typeof value !== "function" || prop === "close") return value;
       return (...args) =>
-        shouldFail(String(prop), String(args[0])) ? Promise.reject(new Error(DOWN)) : value.apply(target, args);
+        shouldFail(String(prop), String(args[0])) ? Promise.reject(Object.assign(new Error(DOWN), { code: "ECONNREFUSED" })) : value.apply(target, args);
     },
   });
 
@@ -332,12 +332,13 @@ describe("login rate limiting (routes -> validation -> three layers -> controlle
     for (const [layer, fails] of LAYERS) {
       test(`12. fail closed (default): ${layer} down -> 503, generic body, nothing leaked, logged`, async () => {
         const logged = [];
-        const app = await bed.startApp({ kv: flaky(bed.memoryKv(), fails), log: { error: (m) => logged.push(m) } });
+        const app = await bed.startApp({ kv: flaky(bed.memoryKv(), fails), log: { error: (fields, message) => logged.push({ ...fields, message }) } });
         const res = await app.login(ADA, PASSWORD);
         assert.equal(res.status, 503);
         assert.deepEqual(res.body, { error: { code: "SERVICE_UNAVAILABLE", message: "Service temporarily unavailable" } });
         assert.ok(!JSON.stringify(res.body).includes("ECONNREFUSED"));
-        assert.ok(logged.some((m) => m.includes(DOWN)), "the cause is logged for operators");
+        assert.ok(logged.some((entry) => entry.err?.code === "ECONNREFUSED"), "the cause (type and code) is logged for operators");
+        assert.ok(!JSON.stringify(logged).includes("10.0.0.5"), "but never the message of the driver error: it names an internal host and port");
       });
 
       test(`12. fail open (LOGIN_RATE_LIMIT_FAIL_OPEN=true): ${layer} down -> login still works`, async () => {
@@ -354,9 +355,10 @@ describe("login rate limiting (routes -> validation -> three layers -> controlle
     test("12. a store failure while clearing counters after a successful login does not fail the login", async () => {
       const logged = [];
       const kv = flaky(bed.memoryKv(), (op) => op === "del" || op === "set");
-      const app = await bed.startApp({ kv, log: { error: (m) => logged.push(m) } });
+      const app = await bed.startApp({ kv, log: { error: (fields, message) => logged.push({ ...fields, message }) } });
       assert.equal((await app.login(ADA, PASSWORD)).status, 200);
-      assert.ok(logged.some((m) => m.includes("could not reset login counters")));
+      assert.ok(logged.some((entry) => entry.message.includes("could not reset login counters")));
+      assert.ok(!JSON.stringify(logged).includes("10.0.0.5"), "no driver message in the log");
     });
   });
 });

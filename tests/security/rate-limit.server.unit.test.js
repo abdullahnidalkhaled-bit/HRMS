@@ -55,7 +55,7 @@ describe("rate limits in the real server", () => {
       await postLogin(server);
       const res = await fetch(`${server.url}/api/auth/login`, { method: "POST", headers: { "content-type": "application/json" }, body: "{}" });
       assert.strictEqual(res.status, 429);
-      assert.deepStrictEqual(await res.json(), { error: { code: "TOO_MANY_REQUESTS", message: "Too many attempts, try again later" } });
+      assert.deepStrictEqual(await res.json(), { error: { code: "TOO_MANY_REQUESTS", message: "Too many attempts, try again later", requestId: res.headers.get("x-request-id") } });
       assert.ok(Number(res.headers.get("retry-after")) >= 1);
     } finally {
       await server.stop();

@@ -1,14 +1,15 @@
 const crypto = require("crypto");
 const rateLimit = require("express-rate-limit");
+const { logger } = require("../config/logger");
 const AppError = require("../utils/AppError");
 const asyncHandler = require("../utils/asyncHandler");
+const { limiterLogger, tooManyRequests } = require("../utils/rateLimitResponse");
 const { KvRateLimitStore } = require("../utils/rateLimitStore");
+const { describeError } = require("../utils/safeError");
 
 const { ipKeyGenerator } = rateLimit;
 
-const TOO_MANY = {
-  error: { code: "TOO_MANY_REQUESTS", message: "Too many attempts, try again later" },
-};
+const TOO_MANY_MESSAGE = "Too many attempts, try again later";
 
 // The three layers that protect POST /api/auth/login. Route order (see auth.routes.js):
 //
@@ -26,7 +27,7 @@ const TOO_MANY = {
 //
 // All three answer an unknown email exactly like a known one: the counters key on the submitted
 // string and nothing in the 429 reveals whether the account exists or how many attempts are left.
-function createLoginRateLimit({ kv, config, secret, log = console }) {
+function createLoginRateLimit({ kv, config, secret, log = logger }) {
   const failOpen = config.failOpen;
 
   // Keys never contain a raw email: it is hashed (HMAC) before it reaches the store.
@@ -42,7 +43,8 @@ function createLoginRateLimit({ kv, config, secret, log = console }) {
     limit: config.ipLimit,
     standardHeaders: true,
     legacyHeaders: false,
-    message: TOO_MANY,
+    handler: tooManyRequests(TOO_MANY_MESSAGE),
+    logger: limiterLogger(log),
     keyGenerator: (req) => ipKeyGenerator(req.ip ?? "unknown"),
     store: store("rl:login:ip:"),
     passOnStoreError: failOpen,
@@ -59,11 +61,8 @@ function createLoginRateLimit({ kv, config, secret, log = console }) {
     standardHeaders: false, // no RateLimit-* headers: do not publish how many attempts are left
     legacyHeaders: false,
     keyGenerator: failureKey,
-    handler: (req, res) => {
-      const seconds = Math.ceil((req.rateLimit.resetTime.getTime() - Date.now()) / 1000);
-      res.set("Retry-After", String(Math.max(1, seconds)));
-      res.status(429).json(TOO_MANY);
-    },
+    handler: tooManyRequests(TOO_MANY_MESSAGE),
+    logger: limiterLogger(log),
     store: store("rl:login:fail:"),
     passOnStoreError: failOpen,
   });
@@ -105,13 +104,13 @@ function createLoginRateLimit({ kv, config, secret, log = console }) {
     try {
       decision = await admit(account, ip);
     } catch (err) {
-      log.error(`[rate-limit] account throttle store error: ${err.message}`);
+      // the cause is logged as type / code / frames (never the message: a driver names its host and port); the client gets a generic 503
+      log.error({ err: describeError(err) }, "[rate-limit] account throttle store error");
       if (!failOpen) throw new AppError(503, "SERVICE_UNAVAILABLE", "Service temporarily unavailable");
     }
 
     if (!decision.allowed) {
-      res.set("Retry-After", String(decision.retryAfter));
-      throw new AppError(429, "TOO_MANY_REQUESTS", TOO_MANY.error.message);
+      throw new AppError(429, "TOO_MANY_REQUESTS", TOO_MANY_MESSAGE, undefined, { retryAfterSeconds: decision.retryAfter });
     }
 
     // The controller calls this once the password has been verified, before it responds.
@@ -125,7 +124,7 @@ function createLoginRateLimit({ kv, config, secret, log = console }) {
           ]);
         } catch (err) {
           // The login itself succeeded; failing it because a counter could not be cleared would be wrong.
-          log.error(`[rate-limit] could not reset login counters: ${err.message}`);
+          log.error({ err: describeError(err) }, "[rate-limit] could not reset login counters");
         }
       },
     };

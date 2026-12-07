@@ -1,5 +1,7 @@
 const { isProduction, rateLimit: config } = require("./env");
 const { createMemoryKv, createRedisKv } = require("../utils/rateLimitStore");
+const { describeError } = require("../utils/safeError");
+const { logger } = require("./logger");
 
 // The one store behind every rate limiter of this process (see README, "Rate limiting").
 function createKv() {
@@ -11,7 +13,7 @@ function createKv() {
       maxRetriesPerRequest: 1,
     });
     // Without a listener an ioredis connection error would crash the process.
-    client.on("error", (err) => console.error(`[rate-limit] redis connection: ${err.message}`));
+    client.on("error", (err) => logger.error({ err: describeError(err) }, "[rate-limit] redis connection error"));
     return createRedisKv(client);
   }
 

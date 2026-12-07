@@ -1,4 +1,6 @@
+const { logger } = require("../config/logger");
 const AppError = require("./AppError");
+const { describeError } = require("./safeError");
 
 // A tiny key/value layer with expiry. Everything the rate limiters need goes through it, so the
 // same logic runs on a per-process Map (development, tests, a single instance) or on Redis
@@ -138,7 +140,7 @@ function createRedisKv(client) {
 // Adapter so express-rate-limit can count in the KV layer. localKeys is false: the counters live
 // outside this process, and every limiter must use its own prefix.
 class KvRateLimitStore {
-  constructor({ kv, prefix, log = console }) {
+  constructor({ kv, prefix, log = logger }) {
     this.kv = kv;
     this.prefix = prefix;
     this.log = log;
@@ -167,7 +169,7 @@ class KvRateLimitStore {
     try {
       return await operation();
     } catch (err) {
-      this.log.error(`[rate-limit] store error (${this.prefix}): ${err.message}`);
+      this.log.error({ err: describeError(err), prefix: this.prefix }, "[rate-limit] store error");
       throw new AppError(503, "SERVICE_UNAVAILABLE", "Service temporarily unavailable");
     }
   }

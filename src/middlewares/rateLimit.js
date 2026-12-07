@@ -1,4 +1,6 @@
 const rateLimit = require("express-rate-limit");
+const { logger } = require("../config/logger");
+const { limiterLogger, tooManyRequests } = require("../utils/rateLimitResponse");
 const { KvRateLimitStore } = require("../utils/rateLimitStore");
 
 const { ipKeyGenerator } = rateLimit;
@@ -9,13 +11,14 @@ const { ipKeyGenerator } = rateLimit;
 //                colleagues behind one office NAT do not share a budget
 // If the store is unreachable these two let requests through (and log it): an outage of the
 // counters must not take the whole API down. Login fails closed instead, see loginRateLimit.js.
-function createGeneralRateLimit({ kv, config, log = console }) {
+function createGeneralRateLimit({ kv, config, log = logger }) {
   const common = {
     windowMs: 60 * 1000,
     standardHeaders: true,
     legacyHeaders: false,
     passOnStoreError: true,
-    message: { error: { code: "TOO_MANY_REQUESTS", message: "Too many requests, try again later" } },
+    handler: tooManyRequests("Too many requests, try again later"),
+    logger: limiterLogger(log),
   };
 
   const ipLimiter = rateLimit({
