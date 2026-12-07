@@ -9,10 +9,9 @@ a hierarchy of organizational units, and attendance tracking.
 
 | Tool | Version | Used for |
 |---|---|---|
-| Node.js | 22 or newer (`engines` in `package.json`; CI runs 22 and 24, development was done on 26) | the app and the tests (`node:test`) |
+| Node.js | 22 or newer (`engines` in `package.json`; development was done on 26) | the app and the tests (`node:test`) |
 | npm | the one that comes with Node | `npm ci` installs exactly what `package-lock.json` says |
 | PostgreSQL | 18 (the version the migrations and tests were verified with) | the database, in development and in the tests |
-| Docker | optional | only to start the throw-away test database (`docker-compose.test.yml`); any PostgreSQL works instead |
 
 ## Installation
 
@@ -67,16 +66,8 @@ Then use the [Postman collection](#postman) to try the API.
 | `npm run check:syntax` | parses every JavaScript file (there is no ESLint in this project) | nothing |
 | `npm run audit:prod` | `npm audit --omit=dev` | network |
 
-**The test database.** Integration tests never skip: with no reachable PostgreSQL they FAIL with instructions.
-
-```bash
-npm run db:test:up         # Docker: a disposable PostgreSQL 18 on 127.0.0.1:54329; the restricted role hr_test (password and database: hr_test)
-                           #   and the superuser postgres (password hr_test) for the few tests that need it, see below
-npm test
-npm run db:test:down       # remove it
-```
-
-Without Docker, point the tests at any PostgreSQL you can throw away:
+**The test database.** Integration tests never skip: with no reachable PostgreSQL they FAIL with instructions. Point the
+tests at any PostgreSQL you can throw away:
 
 ```bash
 TEST_DATABASE_URL=postgresql://postgres:secret@127.0.0.1:5432/hr_test npm test
@@ -117,11 +108,8 @@ use one test database) is **never elevated** for this: these tests use a second 
 Why a superuser: the test creates and drops its databases and roles, reads the stored password hash (`pg_authid`), and plays the
 migration owner that runs `db-roles.sql`, which PostgreSQL 16 and later only lets a superuser run (even `ALTER ROLE ... NOSUPERUSER`
 is refused otherwise). The administrator is **not** used to check application permissions: every "may it / may it not" assertion runs
-as the temporary application role, which logs in with its own password. Without any of these variables the tests use the Docker
-instance of `npm run db:test:up`, which has exactly these two roles: the superuser `postgres` (the administrator) and a **restricted**
-`hr_test` (owner of its one database, no administrative attribute; `docker/postgres-test/01-roles.sql`). CI does the same and fails
-the job if the administrator is not a superuser or the ordinary role is not restricted, so the suite never runs everything as a
-superuser by accident. Both URLs must point to the same server (the helper refuses otherwise).
+as the temporary application role, which logs in with its own password. Both URLs must point to the same server (the helper
+refuses otherwise).
 
 **Windows, Git Bash** (replace the passwords; use the PostgreSQL you can throw away, not your development database):
 
@@ -143,7 +131,7 @@ roles it creates have generated names (`hr_tmp_..._<pid>_<random>`) that are che
 created is dropped (in `after` hooks, also when the setup fails halfway); every identifier is quoted; `psql` is started with an argument
 array (no shell, so `C:\Program Files\...` works) and passwords reach it through `PGPASSWORD`, not the command line. A missing
 `TEST_ADMIN_DATABASE_URL`, a `psql` that cannot be found or an administrator that is not a superuser **fails with instructions**; these
-tests never skip silently. `psql` is looked up in `PSQL`, then on the `PATH` (the ubuntu runners of GitHub Actions have it).
+tests never skip silently. `psql` is looked up in `PSQL`, then on the `PATH`.
 
 ## Postman
 
@@ -165,13 +153,6 @@ The roles: ADMIN is the seeded account; MANAGER and EMPLOYEE are created by the 
 run again and again: every run uses its own names and e-mail addresses. From a terminal:
 `npx newman run postman/hr-system.postman_collection.json -e postman/hr-system.postman_environment.json`.
 
-## CI
-
-`.github/workflows/ci.yml` runs on every pull request and on pushes to `main` and `develop`, with Node 22 and 24 and a
-PostgreSQL 18 service container. The steps, in order, and any failing step fails the run:
-`npm ci` -> `prisma validate` and `generate` -> `prisma migrate deploy` -> `npm test` -> `npm run check:syntax` ->
-`npm audit --omit=dev`. Results are in the **Actions** tab of the repository and as the check on each pull request.
-No repository secret is needed: the CI database credentials are throw-away values of the service container.
 
 ## Project structure
 
@@ -180,7 +161,6 @@ prisma/            schema, migrations, seed, db-roles.sql
 tests/             automated tests (see "Testing")
 postman/           Postman collection and environment
 scripts/           check-syntax.js
-.github/workflows/ CI
 src/
   config/          env validation, Prisma client
   middlewares/     authenticate, authorize, validate, errorHandler
@@ -504,7 +484,7 @@ A migration that stopped is recorded as failed, and Prisma refuses to continue u
 Existing password hashes keep working and are upgraded to the new format at the user's next login.
 
 `npm run check:migrations` is a static safety check for the migration files (destructive statements, changes to applied
-migrations, the protected `Attendance_one_open_per_user` index and `CHECK` constraints); CI runs it on every pull request.
+migrations, the protected `Attendance_one_open_per_user` index and `CHECK` constraints).
 To compare a database with `schema.prisma`:
 `npx prisma migrate diff --from-url "$MIGRATE_DATABASE_URL" --to-schema-datamodel prisma/schema.prisma --script`.
 Its only expected output is `DROP INDEX "User_email_trgm"` and `DROP INDEX "User_name_trgm"`: Prisma cannot describe
