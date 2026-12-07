@@ -197,7 +197,12 @@ describe("signal and fatal error handlers (installSignalHandlers)", () => {
     assert.deepEqual(exits, [1], "never exit 0 after an error: the orchestrator must see the failure");
     assert.equal(state.disconnects, 1);
     const entry = logs.find((l) => l.level === "fatal");
-    assert.deepEqual(entry.fields, { type: "TypeError", code: "E_BOOM" });
+    // describeError(err): the type, the code and the stack frames (where it came from), under `err`; never the message
+    assert.deepEqual(Object.keys(entry.fields), ["err"]);
+    assert.equal(entry.fields.err.type, "TypeError");
+    assert.equal(entry.fields.err.code, "E_BOOM");
+    assert.ok(Array.isArray(entry.fields.err.frames) && entry.fields.err.frames.length > 0, "the frames say where it came from");
+    assert.equal(entry.fields.err.message, undefined);
     assert.ok(!JSON.stringify(logs).includes("ada@example.com"));
   });
 
@@ -208,6 +213,7 @@ describe("signal and fatal error handlers (installSignalHandlers)", () => {
       await wait(50);
       assert.deepEqual(exits, [1]);
       assert.ok(!JSON.stringify(logs).includes("ada@example.com"));
+      assert.ok(logs.some((l) => l.level === "fatal" && typeof l.fields.err.type === "string"), "the type of whatever was thrown is logged");
       lifecycle.shuttingDown = false;
     }
   });

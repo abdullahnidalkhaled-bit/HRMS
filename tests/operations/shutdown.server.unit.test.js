@@ -106,7 +106,9 @@ describe("shutdown through the real server (src/server.js)", () => {
       const entry = app.logs.find((l) => /uncaught exception/.test(l.msg));
       assert.ok(entry, "logged at fatal level");
       assert.equal(entry.level, 60);
-      assert.equal(entry.type, "Error");
+      assert.equal(entry.err.type, "Error");
+      assert.ok(entry.err.frames.length > 0, "the stack frames are logged (where it came from)");
+      assert.equal(entry.err.message, undefined);
       assert.ok(!app.stdout.includes("ada@example.com") && !app.stderr.includes("ada@example.com"), "the message (it may hold personal data) is not logged");
     } finally {
       await app.stop();

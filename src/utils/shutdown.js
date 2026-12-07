@@ -1,4 +1,5 @@
 const lifecycle = require("./lifecycle");
+const { describeError } = require("./safeError");
 
 // Graceful shutdown (OPS-2).
 //
@@ -83,11 +84,12 @@ function installSignalHandlers(proc, shutdown, logger) {
   proc.on("SIGTERM", () => shutdown.begin("SIGTERM"));
   proc.on("SIGINT", () => shutdown.begin("SIGINT"));
   proc.on("uncaughtException", (err) => {
-    logger.fatal({ type: err?.constructor?.name, code: err?.code }, "uncaught exception: shutting down");
+    // type, code and stack frames of the error (where it came from), never its message: describeError is the one place that decides
+    logger.fatal({ err: describeError(err) }, "uncaught exception: shutting down");
     shutdown.begin("uncaughtException", { exitCode: 1, fatal: true });
   });
   proc.on("unhandledRejection", (reason) => {
-    logger.fatal({ type: reason?.constructor?.name, code: reason?.code }, "unhandled promise rejection: shutting down");
+    logger.fatal({ err: describeError(reason) }, "unhandled promise rejection: shutting down");
     shutdown.begin("unhandledRejection", { exitCode: 1, fatal: true });
   });
 }
