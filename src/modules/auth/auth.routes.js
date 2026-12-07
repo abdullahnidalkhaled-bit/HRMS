@@ -43,4 +43,3 @@ function createAuthRouter(
 }
 
 module.exports = createAuthRouter();
-module.exports.createAuthRouter = createAuthRouter; // tests build routers with their own store and limits

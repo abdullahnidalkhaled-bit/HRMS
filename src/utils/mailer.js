@@ -23,9 +23,6 @@ let transport = defaultTransport(passwordReset.mailTransport);
 const setTransport = (fn) => {
   transport = fn;
 };
-const resetTransport = () => {
-  transport = defaultTransport(passwordReset.mailTransport);
-};
 
 function resetLink(token) {
   const base = passwordReset.baseUrl;
@@ -47,4 +44,4 @@ async function sendPasswordReset({ to, name, token }) {
   await transport({ to, subject: "Reset your HR password", text });
 }
 
-module.exports = { sendPasswordReset, setTransport, resetTransport };
+module.exports = { sendPasswordReset, setTransport };

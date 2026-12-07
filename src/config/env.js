@@ -273,7 +273,7 @@ const serverSettings = {
 const LOG_LEVELS = ["fatal", "error", "warn", "info", "debug", "trace", "silent"];
 function parseLogLevel() {
   const raw = (process.env.LOG_LEVEL ?? "").trim();
-  if (raw === "") return NODE_ENV === "test" ? "silent" : "info";
+  if (raw === "") return "info";
   if (!LOG_LEVELS.includes(raw)) throw new Error(`LOG_LEVEL must be one of ${LOG_LEVELS.join(", ")}, got "${raw}"`);
   return raw;
 }

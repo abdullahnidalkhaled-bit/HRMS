@@ -19,7 +19,7 @@ const unavailable = () => new AppError(503, "SERVICE_UNAVAILABLE", "Service temp
 const DATABASE_UNREACHABLE = new Set(["P1001", "P1002", "P1008", "P1017"]);
 
 // Prisma errors are recognized by their `code` (a string like "P2002") or their `name`, never only by `instanceof`: the
-// same error arrives from a second copy of the client, from a transaction wrapper or from a test double.
+// same error arrives from a second copy of the client or from a transaction wrapper.
 function fromPrisma(err) {
   switch (err.code) {
     case "P2002": // unique constraint

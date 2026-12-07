@@ -9,9 +9,9 @@ a hierarchy of organizational units, and attendance tracking.
 
 | Tool | Version | Used for |
 |---|---|---|
-| Node.js | 22 or newer (`engines` in `package.json`; development was done on 26) | the app and the tests (`node:test`) |
+| Node.js | 22 or newer (`engines` in `package.json`; development was done on 26) | the app |
 | npm | the one that comes with Node | `npm ci` installs exactly what `package-lock.json` says |
-| PostgreSQL | 18 (the version the migrations and tests were verified with) | the database, in development and in the tests |
+| PostgreSQL | 18 (the version the migrations were verified with) | the database |
 
 ## Installation
 
@@ -56,83 +56,6 @@ npm start                  # node src/server.js: http://localhost:3000, probes: 
 
 Then use the [Postman collection](#postman) to try the API.
 
-## Testing
-
-| Command | What it runs | Needs |
-|---|---|---|
-| `npm test` | everything below | PostgreSQL (see next) |
-| `npm run test:unit` | tests that need no database: configuration parsing and validation, token and password-hash logic, rate-limit logic, server timeouts and shutdown, the migration checker, `.env.example` / Postman / README / CI consistency | nothing |
-| `npm run test:integration` | the real app on a real PostgreSQL: login, the authorization matrix, privilege escalation, the organization tree, attendance (check-in/out, concurrency, forgotten sessions, admin corrections, the cleanup job), JWT attacks, constraints | PostgreSQL |
-| `npm run check:syntax` | parses every JavaScript file (there is no ESLint in this project) | nothing |
-| `npm run audit:prod` | `npm audit --omit=dev` | network |
-
-**The test database.** Integration tests never skip: with no reachable PostgreSQL they FAIL with instructions. Point the
-tests at any PostgreSQL you can throw away:
-
-```bash
-TEST_DATABASE_URL=postgresql://postgres:secret@127.0.0.1:5432/hr_test npm test
-```
-
-Safety rules (the tests apply migrations and empty tables): the database name must end with `_test`, the host must
-be local (`ALLOW_REMOTE_TEST_DB=true` overrides this for a remote throw-away database), and `.env` is never read by the
-tests, so they cannot touch your development database. Every test file works in its **own PostgreSQL schema**, created
-by the real migrations and dropped afterwards, so files run in parallel without touching each other's data.
-`TEST_DATABASE_URL` and `ALLOW_REMOTE_TEST_DB` are shell variables, not `.env` entries.
-
-**Layout** (`tests/`): `auth/` (login, hashing and overload, password reset, forced password change), `authorization/`
-(the matrix: every route x anonymous, EMPLOYEE, MANAGER, ADMIN), `users/` (privilege escalation, last administrator, seed),
-`org-units/` (hierarchy, cycles, moves, role-specific tree and its cache), `attendance/` (check-in/out, forgotten sessions,
-corrections, the database clock, company time zone and DST), `audit/` (same-transaction audit rows, redaction, append-only),
-`database/` (migrations on a clean database and on an upgrade, protected indexes and constraints, case-insensitive unit
-names, hierarchy lock, indexes, `db-roles.sql`, the migration checker), `operations/` (shutdown, probes, HTTPS, logging,
-request ids, metrics), `performance/` (statements per request), `security/` (JWT claims and revocation, password hashing,
-configuration, timeouts, rate limits, `.env.example`), `integration/` (project files), `support/` (helpers). Files ending in `.unit.test.js` need no database, `.integration.test.js` do.
-
-No test is marked `todo` or skipped: the two known gaps that used to be listed (audit finding SEC-2: a token without
-`exp` was accepted, tokens were not revoked on a password change) are fixed and tested.
-
-### Tests that need administrative rights (`db-roles`, append-only audit trail)
-
-Two test files must create **databases and roles**: `tests/database/db-roles.integration.test.js` runs the real
-`prisma/db-roles.sql` against a temporary database and checks what the application role it creates may and may not do, and
-`tests/audit/append-only.integration.test.js` creates two temporary roles. The ordinary `TEST_DATABASE_URL` role (which may only
-use one test database) is **never elevated** for this: these tests use a second connection.
-
-| Variable | Required | What |
-|---|---|---|
-| `TEST_DATABASE_URL` | for every integration test | the ordinary, restricted test connection (a database named `*_test`) |
-| `TEST_ADMIN_DATABASE_URL` | for these two files | a **superuser** of a **disposable** PostgreSQL, on the same server as `TEST_DATABASE_URL`. Database: `postgres`, `template1` or `*_test` |
-| `PSQL` | if `psql` is not on the `PATH` | the full path of the `psql` client |
-| `ALLOW_REMOTE_TEST_DB` | only for a remote throw-away server | `true` |
-
-Why a superuser: the test creates and drops its databases and roles, reads the stored password hash (`pg_authid`), and plays the
-migration owner that runs `db-roles.sql`, which PostgreSQL 16 and later only lets a superuser run (even `ALTER ROLE ... NOSUPERUSER`
-is refused otherwise). The administrator is **not** used to check application permissions: every "may it / may it not" assertion runs
-as the temporary application role, which logs in with its own password. Both URLs must point to the same server (the helper
-refuses otherwise).
-
-**Windows, Git Bash** (replace the passwords; use the PostgreSQL you can throw away, not your development database):
-
-```bash
-export PSQL='/c/Program Files/PostgreSQL/18/bin/psql.exe'
-export TEST_DATABASE_URL='postgresql://hr_test:<hr_test password>@127.0.0.1:5432/hr_test'
-export TEST_ADMIN_DATABASE_URL='postgresql://postgres:<postgres password>@127.0.0.1:5432/postgres'
-npm test                                                  # everything
-node --test tests/database/db-roles.integration.test.js   # only the role script (47 tests)
-```
-
-If the restricted role does not exist yet (run once as the superuser, with your own password):
-`CREATE ROLE hr_test LOGIN PASSWORD '...'; CREATE DATABASE hr_test OWNER hr_test;`
-
-**Safety.** Before anything is created the helper (`tests/support/admin.js`) refuses an unsafe target: a non-local host (unless
-`ALLOW_REMOTE_TEST_DB=true`), a database containing `hr_system`, anything that looks like production, the very database named by
-`DATABASE_URL` / `MIGRATE_DATABASE_URL`, and any database that is neither a maintenance database nor named `*_test`. Databases and
-roles it creates have generated names (`hr_tmp_..._<pid>_<random>`) that are checked again before every `DROP`; only what the run itself
-created is dropped (in `after` hooks, also when the setup fails halfway); every identifier is quoted; `psql` is started with an argument
-array (no shell, so `C:\Program Files\...` works) and passwords reach it through `PGPASSWORD`, not the command line. A missing
-`TEST_ADMIN_DATABASE_URL`, a `psql` that cannot be found or an administrator that is not a superuser **fails with instructions**; these
-tests never skip silently. `psql` is looked up in `PSQL`, then on the `PATH`.
-
 ## Postman
 
 Files: `postman/hr-system.postman_collection.json` (80 requests, each with tests) and `postman/hr-system.postman_environment.json`.
@@ -158,9 +81,8 @@ run again and again: every run uses its own names and e-mail addresses. From a t
 
 ```
 prisma/            schema, migrations, seed, db-roles.sql
-tests/             automated tests (see "Testing")
 postman/           Postman collection and environment
-scripts/           check-syntax.js
+scripts/           benchmark-password.js
 src/
   config/          env validation, Prisma client
   middlewares/     authenticate, authorize, validate, errorHandler
@@ -387,7 +309,7 @@ the idle timeout of the load balancer in front (an AWS ALB uses 60 s), or the ba
 and users see sporadic 502s. On Windows real signals cannot be delivered to a Node process, so the shutdown code is tested
 through an injectable signal source rather than by sending signals.
 
-**Logs** are JSON, one object per line, on stdout (`LOG_LEVEL`; silent in tests). Each request logs the method, the route
+**Logs** are JSON, one object per line, on stdout (`LOG_LEVEL`). Each request logs the method, the route
 *pattern* (`/api/users/:id`, never the real URL), status, duration in ms, the request id, and the authenticated user id.
 Query strings, headers and bodies are not logged; `authorization`, `cookie`, `password`, `token` and similar fields are redacted
 as a second layer. Errors are logged by type, code and stack frames only: **a Prisma error message contains the query and
@@ -483,8 +405,6 @@ A migration that stopped is recorded as failed, and Prisma refuses to continue u
 **Every token issued before the deploy stops working** (tokens now carry a version and an issuer): users log in again.
 Existing password hashes keep working and are upgraded to the new format at the user's next login.
 
-`npm run check:migrations` is a static safety check for the migration files (destructive statements, changes to applied
-migrations, the protected `Attendance_one_open_per_user` index and `CHECK` constraints).
 To compare a database with `schema.prisma`:
 `npx prisma migrate diff --from-url "$MIGRATE_DATABASE_URL" --to-schema-datamodel prisma/schema.prisma --script`.
 Its only expected output is `DROP INDEX "User_email_trgm"` and `DROP INDEX "User_name_trgm"`: Prisma cannot describe
@@ -532,7 +452,7 @@ All routes except the public ones below require `Authorization: Bearer <token>`.
   - `CHECK ("checkOutAt" IS NULL OR "checkOutAt" >= "checkInAt")`, and `CHECK` that an auto-closed session has a check-out.
   - The case-insensitive organization-unit name indexes, the `pg_trgm` GIN indexes for the user search, the append-only
     trigger of `AuditLog` and the SQL function `hr_work_date`. Prisma cannot describe these; `schema.prisma` has comments
-    pointing to the migrations, and `npm run check:migrations` refuses a migration that drops the protected ones.
+    pointing to the migrations.
 - Indexes added for the real queries: `Attendance(userId, workDate)`, `Attendance(userId, checkInAt DESC)`,
   `Attendance(checkInAt DESC)`, `User(createdAt DESC)`, `AuditLog(requestId)`, and trigram indexes on `User(name)` and
   `User(email)` for the `search` filter (`ILIKE '%…%'`).
@@ -576,4 +496,4 @@ password hashes never selected in responses, internal errors never leaked (singl
 - The administrator organization tree is cached per instance for up to `ORG_TREE_CACHE_SECONDS`: in a multi-instance deployment another instance can show a stale tree for that long. Set it to `0` to disable the cache.
 - Metrics and the password-hashing gauges are per process; aggregate them in your monitoring system.
 - The reset-token expiry and JWT expiry use the application clock (NTP), unlike attendance, which uses the database clock.
-- Tests: see [Testing](#testing). Redis is covered only against a stand-in (point `TEST_REDIS_URL` at a Redis to run the same contract tests on it). Node 22 and 24 are exercised by CI only; development and the local verification used Node 26.
+
