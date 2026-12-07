@@ -10,7 +10,6 @@ const {
   NODE_ENV,
   PUBLIC_HOST,
   CORS_ORIGINS,
-  REDIS_URL,
   DATABASE_URL,
 } = process.env;
 
@@ -97,36 +96,6 @@ function parseTrustProxy(fallback) {
   return entries.join(",");
 }
 
-// ---- Rate limit storage ---------------------------------------------------------------------
-// Counters must be shared by every instance, so production needs Redis (REDIS_URL). Per-process
-// memory is only used when it is chosen explicitly (RATE_LIMIT_STORE=memory, single instance).
-function parseRateLimitStore() {
-  const chosen = (process.env.RATE_LIMIT_STORE ?? "").trim();
-  if (chosen !== "" && chosen !== "memory" && chosen !== "redis") {
-    throw new Error(`RATE_LIMIT_STORE must be "redis" or "memory", got "${chosen}"`);
-  }
-
-  const store = chosen || (REDIS_URL ? "redis" : isProduction ? "" : "memory");
-  if (store === "") {
-    throw new Error(
-      "Rate limiting needs a shared store in production: set REDIS_URL (recommended), " +
-        "or RATE_LIMIT_STORE=memory to accept per-process counters (safe for a single instance only)",
-    );
-  }
-  if (store === "redis") {
-    let protocol;
-    try {
-      protocol = new URL(REDIS_URL).protocol;
-    } catch {
-      protocol = null;
-    }
-    if (protocol !== "redis:" && protocol !== "rediss:") {
-      throw new Error("REDIS_URL must be a redis:// or rediss:// URL when the Redis rate limit store is used");
-    }
-  }
-  return store;
-}
-
 const loginRateLimit = {
   // Layer 1: every login request per IP. Generous on purpose, an office shares one address.
   ipLimit: parsePositiveInt("LOGIN_IP_LIMIT", 120),
@@ -142,8 +111,6 @@ const loginRateLimit = {
   // An address that logged in successfully is not subject to layer 3 for this long, so an
   // attacker cannot lock a legitimate employee out of their usual network.
   trustedIpDays: parsePositiveInt("LOGIN_TRUSTED_IP_DAYS", 30),
-  // What to do when the store is unreachable: false = refuse logins with 503 (secure default).
-  failOpen: parseBoolean("LOGIN_RATE_LIMIT_FAIL_OPEN", false),
 };
 
 if (loginRateLimit.accountBackoffBaseSeconds > loginRateLimit.accountBackoffMaxSeconds) {
@@ -320,8 +287,6 @@ module.exports = {
   },
   trustProxy: parseTrustProxy(isProduction ? 1 : false),
   rateLimit: {
-    store: parseRateLimitStore(),
-    redisUrl: REDIS_URL,
     // Coarse flood guard per address for the rest of the API (login has its own layers).
     ipPerMinute: parsePositiveInt("RATE_LIMIT_IP_PER_MINUTE", 1000),
     // Precise limit per authenticated user, so colleagues behind one NAT do not share a budget.

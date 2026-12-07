@@ -31,7 +31,7 @@ whether it is required). The required ones are:
 | `JWT_SECRET` | at least 32 random characters: `node -e "console.log(require('crypto').randomBytes(48).toString('hex'))"` |
 
 A missing or invalid required value stops the server at startup with a message that names it. Production also
-needs `PUBLIC_HOST`, a real `JWT_SECRET` and a rate-limit store (see [Rate limiting](#rate-limiting)).
+needs `PUBLIC_HOST` and a real `JWT_SECRET`.
 
 **Create the database.**
 
@@ -233,6 +233,8 @@ The table is append-only: `hr_app` has no `UPDATE`/`DELETE`/`TRUNCATE`, and a tr
 
 **Rest of the API.** A coarse per-IP guard (`RATE_LIMIT_IP_PER_MINUTE`, default 1000, login excluded) runs before authentication and a per-user limit (`RATE_LIMIT_USER_PER_MINUTE`, default 300) right after it, so colleagues behind one office address do not share one budget.
 
+The counters live in the memory of the process, so they are forgotten when it restarts.
+
 ### Configuration
 
 All optional. Numbers accept underscores (`1_000`); an invalid value stops the startup.
@@ -244,25 +246,8 @@ All optional. Numbers accept underscores (`1_000`); an invalid value stops the s
 | `LOGIN_ACCOUNT_THRESHOLD` | 10 | layer 3: attempts before the first cooldown |
 | `LOGIN_ACCOUNT_BACKOFF_BASE_SECONDS` / `..._MAX_SECONDS` | 30 / 900 | layer 3: first and longest cooldown |
 | `LOGIN_TRUSTED_IP_DAYS` | 30 | how long a successful login exempts an address from layer 3 |
-| `LOGIN_RATE_LIMIT_FAIL_OPEN` | `false` | what login does when the store is down (see below) |
 | `RATE_LIMIT_IP_PER_MINUTE` / `RATE_LIMIT_USER_PER_MINUTE` | 1000 / 300 | rest of the API |
-| `RATE_LIMIT_STORE` | `redis` if `REDIS_URL` is set, else `memory` (not allowed unset in production) | where counters live |
-| `REDIS_URL` | - | `redis://` or `rediss://` URL (keep it in the environment, never in git) |
 | `TRUST_PROXY` | `1` in production, `false` otherwise | see below |
-
-### Shared store
-
-Counters must be shared by every instance, otherwise an attacker gets `N x limit` attempts by spreading requests over `N` instances, and every restart forgets everything.
-
-- **Production:** set `REDIS_URL` (Redis 6.0 or newer; use `rediss://` over a network). The app **refuses to start** in production when neither `REDIS_URL` nor an explicit `RATE_LIMIT_STORE=memory` is set: there is no silent fallback.
-- `RATE_LIMIT_STORE=memory` keeps counters inside the process. It is the default outside production and is fine for one instance, but it logs a warning in production because it is **not** shared and resets on restart.
-- Expiry is handled with TTLs on every key, so nothing accumulates. Compound updates run in `MULTI/EXEC`, so they are atomic across instances.
-
-**When the store is unreachable** (Redis down, timeout after 1 s, at most one retry):
-
-- *Login fails closed* by default: it answers `503 SERVICE_UNAVAILABLE` (generic body, the cause only goes to the log). Brute-force protection is never silently switched off. Already issued tokens keep working. Set `LOGIN_RATE_LIMIT_FAIL_OPEN=true` if availability matters more than protection during an outage.
-- The general limits (IP guard, per user) *fail open*: they log and let the request through, so a counter outage does not take the whole API down.
-- A failure while clearing counters after a successful login is only logged; the login still succeeds.
 
 ### Trusted proxies
 
@@ -489,7 +474,6 @@ password hashes never selected in responses, internal errors never leaked (singl
 
 - Timestamps are stored as UTC in `timestamp without time zone` columns (a move to `timestamptz` is a separate, deliberate migration that was not combined with the clock fix). `workDate` follows the company time zone (`COMPANY_TIMEZONE`); there is one time zone per installation.
 - HTTPS is not terminated by the app. In production it must run behind a TLS-terminating reverse proxy (e.g. Caddy or Nginx) with `NODE_ENV=production`, `PUBLIC_HOST`, `JWT_ISSUER` and `JWT_AUDIENCE` set; the app then trusts the proxy (`TRUST_PROXY`, see [Trusted proxies](#trusted-proxies)), answers the API over plain HTTP with 426 and redirects page loads to HTTPS (see [Operations](#operations-probes-https-shutdown-logs-metrics)).
-- In production the rate limit counters need a shared store (`REDIS_URL`), or an explicit `RATE_LIMIT_STORE=memory` that is only correct for a single instance (see [Shared store](#shared-store)).
 - The forgotten-session rules are the audit's example numbers (16 h / 8 h), not a company policy: confirm them (and whether night shifts or per-unit hours are needed). Only the check-out can be corrected; correcting a check-in, reopening a session or an audit of the automatic closures are not implemented.
 - Tokens are revoked per **user** (all tokens at once), not individually: there is no "log out this device only".
 - **Password reset needs a mail provider.** None is configured (`MAIL_TRANSPORT=none`), so no reset mail is sent until `setTransport` is connected (see [Password reset](#password-reset)).

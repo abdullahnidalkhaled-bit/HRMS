@@ -1,7 +1,6 @@
 const crypto = require("crypto");
 const rateLimit = require("express-rate-limit");
-const { logger } = require("../config/logger");
-const { limiterLogger, tooManyRequests } = require("../utils/rateLimitResponse");
+const { tooManyRequests } = require("../utils/rateLimitResponse");
 const { KvRateLimitStore } = require("../utils/rateLimitStore");
 
 const { ipKeyGenerator } = rateLimit;
@@ -13,8 +12,8 @@ const TOO_MANY_MESSAGE = "Too many requests, try again later";
 //   emailForgot "forgot password" requests for one e-mail address from one address (also counted for addresses
 //               that do not exist, so the limiter itself reveals nothing)
 //   ipReset     reset attempts of one address (guessing a token is hopeless at 256 bits, this is about load)
-// The same store, fail-closed policy and 429 format as the login limiters.
-function createRecoveryRateLimit({ kv, config, secret, log = logger }) {
+// The same store and 429 format as the login limiters.
+function createRecoveryRateLimit({ kv, config, secret }) {
   const fingerprint = (value) => crypto.createHmac("sha256", secret).update(`recovery-rate-limit\0${value}`).digest("base64url");
   const clientIp = (req) => ipKeyGenerator(req.ip ?? "unknown");
   const limiter = (prefix, limit, keyGenerator) =>
@@ -25,8 +24,7 @@ function createRecoveryRateLimit({ kv, config, secret, log = logger }) {
       legacyHeaders: false,
       keyGenerator,
       handler: tooManyRequests(TOO_MANY_MESSAGE),
-      logger: limiterLogger(log),
-      store: new KvRateLimitStore({ kv, prefix, log }),
+      store: new KvRateLimitStore({ kv, prefix }),
     });
 
   return {

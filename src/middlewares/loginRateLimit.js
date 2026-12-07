@@ -1,11 +1,9 @@
 const crypto = require("crypto");
 const rateLimit = require("express-rate-limit");
-const { logger } = require("../config/logger");
 const AppError = require("../utils/AppError");
 const asyncHandler = require("../utils/asyncHandler");
-const { limiterLogger, tooManyRequests } = require("../utils/rateLimitResponse");
+const { tooManyRequests } = require("../utils/rateLimitResponse");
 const { KvRateLimitStore } = require("../utils/rateLimitStore");
-const { describeError } = require("../utils/safeError");
 
 const { ipKeyGenerator } = rateLimit;
 
@@ -27,15 +25,13 @@ const TOO_MANY_MESSAGE = "Too many attempts, try again later";
 //
 // All three answer an unknown email exactly like a known one: the counters key on the submitted
 // string and nothing in the 429 reveals whether the account exists or how many attempts are left.
-function createLoginRateLimit({ kv, config, secret, log = logger }) {
-  const failOpen = config.failOpen;
-
+function createLoginRateLimit({ kv, config, secret }) {
   // Keys never contain a raw email: it is hashed (HMAC) before it reaches the store.
   const fingerprint = (value) =>
     crypto.createHmac("sha256", secret).update(`login-rate-limit\0${value}`).digest("base64url");
   const clientIp = (req) => ipKeyGenerator(req.ip ?? "unknown");
   const failureKey = (req) => `${clientIp(req)}|${fingerprint(req.body.email)}`;
-  const store = (prefix) => new KvRateLimitStore({ kv, prefix, log });
+  const store = (prefix) => new KvRateLimitStore({ kv, prefix });
 
   // ---- 1. per IP -------------------------------------------------------------------------
   const ipLimiter = rateLimit({
@@ -44,10 +40,8 @@ function createLoginRateLimit({ kv, config, secret, log = logger }) {
     standardHeaders: true,
     legacyHeaders: false,
     handler: tooManyRequests(TOO_MANY_MESSAGE),
-    logger: limiterLogger(log),
     keyGenerator: (req) => ipKeyGenerator(req.ip ?? "unknown"),
     store: store("rl:login:ip:"),
-    passOnStoreError: failOpen,
   });
 
   // ---- 2. failed attempts per IP + email -------------------------------------------------
@@ -62,9 +56,7 @@ function createLoginRateLimit({ kv, config, secret, log = logger }) {
     legacyHeaders: false,
     keyGenerator: failureKey,
     handler: tooManyRequests(TOO_MANY_MESSAGE),
-    logger: limiterLogger(log),
     store: store("rl:login:fail:"),
-    passOnStoreError: failOpen,
   });
 
   // ---- 3. per account, across addresses --------------------------------------------------
@@ -100,15 +92,7 @@ function createLoginRateLimit({ kv, config, secret, log = logger }) {
     const account = fingerprint(req.body.email);
     const ip = clientIp(req);
 
-    let decision = { allowed: true };
-    try {
-      decision = await admit(account, ip);
-    } catch (err) {
-      // the cause is logged as type / code / frames (never the message: a driver names its host and port); the client gets a generic 503
-      log.error({ err: describeError(err) }, "[rate-limit] account throttle store error");
-      if (!failOpen) throw new AppError(503, "SERVICE_UNAVAILABLE", "Service temporarily unavailable");
-    }
-
+    const decision = await admit(account, ip);
     if (!decision.allowed) {
       throw new AppError(429, "TOO_MANY_REQUESTS", TOO_MANY_MESSAGE, undefined, { retryAfterSeconds: decision.retryAfter });
     }
@@ -116,16 +100,11 @@ function createLoginRateLimit({ kv, config, secret, log = logger }) {
     // The controller calls this once the password has been verified, before it responds.
     req.loginThrottle = {
       succeeded: async () => {
-        try {
-          await Promise.all([
-            kv.del(attemptsKey(account), blockKey(account)),
-            kv.set(trustedKey(account, ip), "1", trustedTtl),
-            failureLimiter.resetKey(failureKey(req)),
-          ]);
-        } catch (err) {
-          // The login itself succeeded; failing it because a counter could not be cleared would be wrong.
-          log.error({ err: describeError(err) }, "[rate-limit] could not reset login counters");
-        }
+        await Promise.all([
+          kv.del(attemptsKey(account), blockKey(account)),
+          kv.set(trustedKey(account, ip), "1", trustedTtl),
+          failureLimiter.resetKey(failureKey(req)),
+        ]);
       },
     };
     next();
