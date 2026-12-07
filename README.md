@@ -114,7 +114,7 @@ transaction** as the change that must end old sessions: a password change or res
 `POST /api/auth/logout`. All tokens of that user stop working at once (401 on the next request); other users are not
 affected, and reactivating an account does not bring old tokens back. Logging out therefore ends the user's sessions on every device.
 
-Key rotation (no downtime): put the **old** secret in `JWT_PREVIOUS_SECRETS`, the new one in `JWT_SECRET`, deploy.
+Key rotation (no downtime): put the **old** secret in `JWT_PREVIOUS_SECRETS`, the new one in `JWT_SECRET` and restart the app.
 New tokens use the new secret; tokens signed with a listed old secret still verify (and are still subject to `tv` and `exp`)
 until they expire. Remove the old secret after `TOKEN_TTL_SECONDS`. The signature is compared against every key in
 constant time. To end all sessions at once instead, replace `JWT_SECRET` without listing the old one.
@@ -278,29 +278,20 @@ Closes every forgotten session nobody has checked in over, with the same rule as
 - It is safe to run twice or next to live traffic: each update is conditional ("still open"), a transaction-level advisory lock lets one run work at a time, and a failure rolls the whole run back (the next run repeats it).
 - The job is housekeeping. Correctness does not depend on it, because a forgotten session never blocks a check-in anyway.
 
-## Deploying schema changes
+## Database migrations
 
 ```bash
-npx prisma migrate deploy      # as the owner (MIGRATE_DATABASE_URL)
+npx prisma migrate dev         # while you change schema.prisma: creates and applies a new migration
+npx prisma migrate deploy      # applies the existing migrations to a database (as MIGRATE_DATABASE_URL)
 ```
 
-Migrations are only ever **added**; an applied migration file is never edited. What the later ones do:
+Migrations are only ever **added**; an applied migration file is never edited.
 
-| Migration | Changes |
-|---|---|
-| `…105430_attendance_auto_close_and_audit_log` | `Attendance.autoClosed`, `Attendance.correctedAt`, the `AuditLog` table |
-| `…121036_security_tokens_audit_and_password_reset` | `User.tokenVersion` (token revocation), `User.mustChangePassword`, the `PasswordResetToken` table, `AuditLog.requestId`, the append-only trigger and privileges of `AuditLog` |
-| `…121119_orgunit_name_uniqueness_ci` | case-insensitive unique names of organization units (see below) |
-| `…121332_attendance_user_indexes_and_work_date` | the attendance and user indexes (including `pg_trgm` search indexes) and the SQL function `hr_work_date` |
-
-**Before deploying `…orgunit_name_uniqueness_ci`.** It makes sibling names unique ignoring case ("Sales" and "sales" under
-the same parent are the same name). If such duplicates already exist the migration **stops with the list of them and
-changes nothing**: nothing is renamed or deleted automatically. Rename the duplicates, then run `migrate deploy` again.
-A migration that stopped is recorded as failed, and Prisma refuses to continue until you run
-`npx prisma migrate resolve --rolled-back <migration folder name>` (this only fixes the bookkeeping).
-
-**Every token issued before the deploy stops working** (tokens now carry a version and an issuer): users log in again.
-Existing password hashes keep working and are upgraded to the new format at the user's next login.
+`…orgunit_name_uniqueness_ci` makes sibling organization-unit names unique ignoring case ("Sales" and "sales" under the
+same parent are the same name). If such duplicates already exist the migration **stops with the list of them and changes
+nothing**: nothing is renamed or deleted automatically. Rename the duplicates, run
+`npx prisma migrate resolve --rolled-back <migration folder name>` (Prisma records a stopped migration as failed and
+refuses to continue until then; this only fixes the bookkeeping), and run `migrate deploy` again.
 
 To compare a database with `schema.prisma`:
 `npx prisma migrate diff --from-url "$MIGRATE_DATABASE_URL" --to-schema-datamodel prisma/schema.prisma --script`.

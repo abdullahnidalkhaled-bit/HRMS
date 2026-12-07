@@ -2,7 +2,7 @@ const { passwordReset } = require("../config/env");
 const { logger } = require("../config/logger");
 
 // The boundary to whatever sends e-mail. The project has no mail provider yet, so the application only talks to
-// this one function, and what happens behind it is a deployment decision:
+// this one function, and what happens behind it is still to be decided:
 //
 //   MAIL_TRANSPORT=none      (default) nothing is sent; a warning without any secret is logged. Password reset
 //                            then works only if an operator hands the link over, which is the safe default.
