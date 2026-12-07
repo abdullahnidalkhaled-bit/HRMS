@@ -51,14 +51,14 @@ missing password stops it with an explanation. It never prints the password.
 **Start it.**
 
 ```bash
-npm start                  # node src/server.js: http://localhost:3000, probes: GET /health/live and GET /health/ready
+npm start                  # node src/server.js: http://localhost:3000
 ```
 
 Then use the [Postman collection](#postman) to try the API.
 
 ## Postman
 
-Files: `postman/hr-system.postman_collection.json` (80 requests, each with tests) and `postman/hr-system.postman_environment.json`.
+Files: `postman/hr-system.postman_collection.json` (85 requests, each with tests) and `postman/hr-system.postman_environment.json`.
 
 1. In Postman: **Import** both files.
 2. Select the environment **HRMS (local)** (top right).
@@ -268,15 +268,7 @@ Make sure the count is right, because a wrong value is a security bug in both di
 2. With a hop count, the app port must only be reachable from the proxy (firewall / private network). Otherwise a client that connects directly is treated as the proxy and its header is believed. A list of proxy addresses removes this requirement.
 3. Check what the app sees: log `req.ip` for one request from a known machine and compare.
 
-## Operations: probes, HTTPS, shutdown, logs, metrics
-
-**Health probes** (plain HTTP, no authentication, no rate limit, answered *before* the HTTPS enforcement because load
-balancers probe over plain HTTP):
-
-| Probe | Answers | Use it as |
-|---|---|---|
-| `GET /health/live` (and the older `GET /health`) | 200 `{"status":"ok"}` while the process runs | liveness: restart the container if it fails |
-| `GET /health/ready` | 200 `{"status":"ready"}`; **503** if PostgreSQL does not answer within 3 s, or while the process is shutting down | readiness: take the instance out of rotation if it fails |
+## Operations: HTTPS, shutdown, logs
 
 **HTTPS (production).** TLS ends at the reverse proxy; the app trusts `X-Forwarded-Proto` only as far as `TRUST_PROXY` says.
 A request that arrives over plain HTTP has already sent its credentials in the clear, so the API **refuses** it with
@@ -285,7 +277,7 @@ are redirected (308) to `https://PUBLIC_HOST`. Production sends `Strict-Transpor
 `HSTS_MAX_AGE_SECONDS`, default 180 days, `includeSubDomains`; no `preload`: preloading is a decision to make deliberately for the whole domain).
 Development sends no HSTS header.
 
-**Graceful shutdown** (`SIGTERM`, `SIGINT`): the server stops accepting connections, `/health/ready` starts answering 503,
+**Graceful shutdown** (`SIGTERM`, `SIGINT`): the server stops accepting connections,
 requests in flight finish, idle keep-alive connections are closed, Prisma is disconnected once, and the process exits **0**.
 If that takes longer than `SHUTDOWN_TIMEOUT` (default 15 s; keep it below your orchestrator's grace period) the remaining
 connections are cut and it exits **1**. An uncaught exception or unhandled rejection also starts a shutdown (exit 1) after
@@ -294,8 +286,8 @@ the idle timeout of the load balancer in front (an AWS ALB uses 60 s), or the ba
 and users see sporadic 502s. On Windows real signals cannot be delivered to a Node process, so the shutdown code is tested
 through an injectable signal source rather than by sending signals.
 
-**Logs** are JSON, one object per line, on stdout (`LOG_LEVEL`). Each request logs the method, the route
-*pattern* (`/api/users/:id`, never the real URL), status, duration in ms, the request id, and the authenticated user id.
+**Logs** are JSON, one object per line, on stdout (`LOG_LEVEL`). Each request logs the method, the path (without its
+query string), status, duration in ms, the request id, and the authenticated user id.
 Query strings, headers and bodies are not logged; `authorization`, `cookie`, `password`, `token` and similar fields are redacted
 as a second layer. Errors are logged by type, code and stack frames only: **a Prisma error message contains the query and
 its arguments (e-mail addresses, names) and is never written to the log or the response.**
@@ -303,12 +295,6 @@ its arguments (e-mail addresses, names) and is never written to the log or the r
 **Request ids.** Every response carries `x-request-id`. A well-formed id sent by a gateway (8 to 128 characters of
 `A-Za-z0-9._-`) is kept, otherwise one is generated. The same id is in every log line of the request and in the audit rows it
 writes, so a user's "request id: …" leads to everything that happened.
-
-**Metrics.** `GET /metrics` (Prometheus text format) does not exist (404) unless `METRICS_TOKEN` is set, and then answers only
-a caller that sends `Authorization: Bearer <METRICS_TOKEN>` (401 otherwise). Keep it on an internal network: over plain HTTP
-the token is not encrypted. It exposes the default Node.js process metrics, `http_requests_total`,
-`http_request_duration_seconds` and `http_errors_total` (labels: method, route pattern, status), `hr_database_up`,
-`hr_shutting_down` and the password-hashing gauges (`hr_password_hash_active|queued|rejected`).
 
 ## Forgotten check-outs and attendance corrections
 
@@ -398,8 +384,7 @@ Its only expected output is `DROP INDEX "User_email_trgm"` and `DROP INDEX "User
 ## Endpoints
 
 All routes except the public ones below require `Authorization: Bearer <token>`. Public: `POST /api/auth/login`,
-`POST /api/auth/forgot-password`, `POST /api/auth/reset-password`, the probes `GET /health`, `GET /health/live`,
-`GET /health/ready`, and `GET /metrics` (which has its own bearer token and exists only when `METRICS_TOKEN` is set).
+`POST /api/auth/forgot-password` and `POST /api/auth/reset-password`.
 
 | Method | Path | Who | Purpose |
 |---|---|---|---|
@@ -473,11 +458,10 @@ password hashes never selected in responses, internal errors never leaked (singl
 ## Assumptions and known limitations
 
 - Timestamps are stored as UTC in `timestamp without time zone` columns (a move to `timestamptz` is a separate, deliberate migration that was not combined with the clock fix). `workDate` follows the company time zone (`COMPANY_TIMEZONE`); there is one time zone per installation.
-- HTTPS is not terminated by the app. In production it must run behind a TLS-terminating reverse proxy (e.g. Caddy or Nginx) with `NODE_ENV=production`, `PUBLIC_HOST`, `JWT_ISSUER` and `JWT_AUDIENCE` set; the app then trusts the proxy (`TRUST_PROXY`, see [Trusted proxies](#trusted-proxies)), answers the API over plain HTTP with 426 and redirects page loads to HTTPS (see [Operations](#operations-probes-https-shutdown-logs-metrics)).
+- HTTPS is not terminated by the app. In production it must run behind a TLS-terminating reverse proxy (e.g. Caddy or Nginx) with `NODE_ENV=production`, `PUBLIC_HOST`, `JWT_ISSUER` and `JWT_AUDIENCE` set; the app then trusts the proxy (`TRUST_PROXY`, see [Trusted proxies](#trusted-proxies)), answers the API over plain HTTP with 426 and redirects page loads to HTTPS (see [Operations](#operations-https-shutdown-logs)).
 - The forgotten-session rules are the audit's example numbers (16 h / 8 h), not a company policy: confirm them (and whether night shifts or per-unit hours are needed). Only the check-out can be corrected; correcting a check-in, reopening a session or an audit of the automatic closures are not implemented.
 - Tokens are revoked per **user** (all tokens at once), not individually: there is no "log out this device only".
 - **Password reset needs a mail provider.** None is configured (`MAIL_TRANSPORT=none`), so no reset mail is sent until `setTransport` is connected (see [Password reset](#password-reset)).
 - The administrator organization tree is cached per instance for up to `ORG_TREE_CACHE_SECONDS`: in a multi-instance deployment another instance can show a stale tree for that long. Set it to `0` to disable the cache.
-- Metrics and the password-hashing gauges are per process; aggregate them in your monitoring system.
 - The reset-token expiry and JWT expiry use the application clock (NTP), unlike attendance, which uses the database clock.
 

@@ -236,7 +236,7 @@ const serverSettings = {
   hstsMaxAgeSeconds: parsePositiveInt("HSTS_MAX_AGE_SECONDS", 15_552_000, "seconds"),
 };
 
-// ---- Observability (OPS-4) ----------------------------------------------------------------------------
+// ---- Logging ------------------------------------------------------------------------------------------
 const LOG_LEVELS = ["fatal", "error", "warn", "info", "debug", "trace", "silent"];
 function parseLogLevel() {
   const raw = (process.env.LOG_LEVEL ?? "").trim();
@@ -245,13 +245,6 @@ function parseLogLevel() {
   return raw;
 }
 
-// Without METRICS_TOKEN the /metrics endpoint does not exist. With it, only a caller that sends the token gets it.
-function parseMetricsToken() {
-  const raw = (process.env.METRICS_TOKEN ?? "").trim();
-  if (raw === "") return null;
-  if (raw.length < 24) throw new Error("METRICS_TOKEN must be at least 24 characters");
-  return raw;
-}
 
 // ---- Business time zone (BIZ-2) -------------------------------------------------------------------------
 // The company works in ONE IANA time zone (e.g. Asia/Riyadh). It decides which calendar day an attendance
@@ -299,6 +292,6 @@ module.exports = {
   passwordReset,
   server: serverSettings,
   logLevel: parseLogLevel(),
-  metricsToken: parseMetricsToken(),
+
   companyTimezone: parseTimezone("COMPANY_TIMEZONE", "UTC"),
 };

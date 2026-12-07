@@ -42,7 +42,7 @@ function send(res, status, error) {
 //   answered with a generic 500). This function only does the I/O: headers, the body, and at most one log line.
 //   - a 5xx (mapped or unexpected) is logged once at "error" with its errorClass; a 4xx adds no line of its own (the request
 //     log line written by observability.js already is a "warn");
-//   - res.locals.errorClass is set on every path: the request log line and the metrics read it.
+//   - res.locals.errorClass is set on every path: the request log line reads it.
 // eslint-disable-next-line no-unused-vars
 function errorHandler(err, req, res, next) {
   const mapped = toAppError(err);

@@ -127,4 +127,4 @@ function needsRehash(stored) {
   return parsed.legacy || parsed.N < wanted.N || parsed.r < wanted.r || parsed.p < wanted.p;
 }
 
-module.exports = { hashPassword, verifyPassword, needsRehash, createLimiter, hashingStats: limiter.stats };
+module.exports = { hashPassword, verifyPassword, needsRehash, createLimiter };
