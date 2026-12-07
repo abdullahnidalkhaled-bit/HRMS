@@ -2,11 +2,11 @@ const { passwordReset } = require("../config/env");
 const { logger } = require("../config/logger");
 
 // The boundary to whatever sends e-mail. The project has no mail provider yet, so the application only talks to
-// this one function, and what happens behind it is a deployment decision:
+// this one function, and what happens behind it is still to be decided:
 //
 //   MAIL_TRANSPORT=none      (default) nothing is sent; a warning without any secret is logged. Password reset
 //                            then works only if an operator hands the link over, which is the safe default.
-//   MAIL_TRANSPORT=console   development only (refused in production): the whole message, link included, is logged.
+//   MAIL_TRANSPORT=console   development only: the whole message, link included, is logged.
 //
 // To connect a real provider, call setTransport(async ({ to, subject, text }) => { ... }) once at startup
 // (see README, "Password reset"). A reset token is NEVER returned by the API and never logged by this module
@@ -22,9 +22,6 @@ let transport = defaultTransport(passwordReset.mailTransport);
 
 const setTransport = (fn) => {
   transport = fn;
-};
-const resetTransport = () => {
-  transport = defaultTransport(passwordReset.mailTransport);
 };
 
 function resetLink(token) {
@@ -47,4 +44,4 @@ async function sendPasswordReset({ to, name, token }) {
   await transport({ to, subject: "Reset your HR password", text });
 }
 
-module.exports = { sendPasswordReset, setTransport, resetTransport };
+module.exports = { sendPasswordReset, setTransport };

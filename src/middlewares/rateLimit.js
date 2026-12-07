@@ -1,4 +1,5 @@
 const rateLimit = require("express-rate-limit");
+const { tooManyRequests } = require("../utils/rateLimitResponse");
 const { KvRateLimitStore } = require("../utils/rateLimitStore");
 
 const { ipKeyGenerator } = rateLimit;
@@ -7,15 +8,12 @@ const { ipKeyGenerator } = rateLimit;
 //   ipLimiter    a coarse flood guard per address, mounted before authentication
 //   userLimiter  the precise limit per authenticated user, mounted right after authenticate:
 //                colleagues behind one office NAT do not share a budget
-// If the store is unreachable these two let requests through (and log it): an outage of the
-// counters must not take the whole API down. Login fails closed instead, see loginRateLimit.js.
-function createGeneralRateLimit({ kv, config, log = console }) {
+function createGeneralRateLimit({ kv, config }) {
   const common = {
     windowMs: 60 * 1000,
     standardHeaders: true,
     legacyHeaders: false,
-    passOnStoreError: true,
-    message: { error: { code: "TOO_MANY_REQUESTS", message: "Too many requests, try again later" } },
+    handler: tooManyRequests("Too many requests, try again later"),
   };
 
   const ipLimiter = rateLimit({
@@ -23,14 +21,14 @@ function createGeneralRateLimit({ kv, config, log = console }) {
     limit: config.ipPerMinute,
     keyGenerator: (req) => ipKeyGenerator(req.ip ?? "unknown"),
     skip: (req) => req.method === "POST" && req.path === "/api/auth/login",
-    store: new KvRateLimitStore({ kv, prefix: "rl:ip:", log }),
+    store: new KvRateLimitStore({ kv, prefix: "rl:ip:" }),
   });
 
   const userLimiter = rateLimit({
     ...common,
     limit: config.userPerMinute,
     keyGenerator: (req) => req.user.id,
-    store: new KvRateLimitStore({ kv, prefix: "rl:user:", log }),
+    store: new KvRateLimitStore({ kv, prefix: "rl:user:" }),
   });
 
   return { ipLimiter, userLimiter };

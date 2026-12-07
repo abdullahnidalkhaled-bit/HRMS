@@ -3217,7 +3217,7 @@
     },
     {
       "name": "4. Attendance",
-      "description": "Check-in / check-out, own and team records, and the ADMIN-only correction. A session left open for 16 hours or more is closed automatically by the next check-in or by the scheduled job; that cannot be reproduced through the API alone (it needs a session that is hours old), so it is covered by the automated tests.",
+      "description": "Check-in / check-out, own and team records, and the ADMIN-only correction. A session left open for 16 hours or more is closed automatically by the next check-in or by the cleanup job; that cannot be reproduced through the API alone (it needs a session that is hours old), so it is covered by the automated tests.",
       "item": [
         {
           "name": "Check-out without a session -> 409",
@@ -4141,136 +4141,6 @@
       "name": "5. Other",
       "description": "Everything that is not a module.",
       "item": [
-        {
-          "name": "Health check",
-          "event": [
-            {
-              "listen": "test",
-              "script": {
-                "type": "text/javascript",
-                "exec": [
-                  "pm.test(\"status is 200\", () => pm.response.to.have.status(200));",
-                  "pm.test(\"ok\", () => pm.expect(pm.response.json()).to.eql({ status: \"ok\" }));"
-                ]
-              }
-            }
-          ],
-          "request": {
-            "method": "GET",
-            "header": [],
-            "url": {
-              "raw": "{{baseUrl}}/health",
-              "host": [
-                "{{baseUrl}}"
-              ],
-              "path": [
-                "health"
-              ]
-            },
-            "auth": {
-              "type": "noauth"
-            }
-          },
-          "response": []
-        },
-        {
-          "name": "Liveness probe",
-          "event": [
-            {
-              "listen": "test",
-              "script": {
-                "type": "text/javascript",
-                "exec": [
-                  "pm.test(\"status is 200\", () => pm.response.to.have.status(200));",
-                  "pm.test(\"status ok\", () => pm.expect(pm.response.json()).to.eql({ status: \"ok\" }));"
-                ]
-              }
-            }
-          ],
-          "request": {
-            "method": "GET",
-            "header": [],
-            "url": {
-              "raw": "{{baseUrl}}/health/live",
-              "host": [
-                "{{baseUrl}}"
-              ],
-              "path": [
-                "health",
-                "live"
-              ]
-            },
-            "auth": {
-              "type": "noauth"
-            }
-          },
-          "response": []
-        },
-        {
-          "name": "Readiness probe (database reachable)",
-          "event": [
-            {
-              "listen": "test",
-              "script": {
-                "type": "text/javascript",
-                "exec": [
-                  "pm.test(\"status is 200\", () => pm.response.to.have.status(200));",
-                  "pm.test(\"status ready\", () => pm.expect(pm.response.json()).to.eql({ status: \"ready\" }));"
-                ]
-              }
-            }
-          ],
-          "request": {
-            "method": "GET",
-            "header": [],
-            "url": {
-              "raw": "{{baseUrl}}/health/ready",
-              "host": [
-                "{{baseUrl}}"
-              ],
-              "path": [
-                "health",
-                "ready"
-              ]
-            },
-            "auth": {
-              "type": "noauth"
-            }
-          },
-          "response": []
-        },
-        {
-          "name": "Metrics without the bearer token -> 401 (or 404 when METRICS_TOKEN is not configured)",
-          "event": [
-            {
-              "listen": "test",
-              "script": {
-                "type": "text/javascript",
-                "exec": [
-                  "pm.test(\"status is 401, or 404 when metrics are not configured\", () => pm.expect(pm.response.code).to.be.oneOf([401, 404]));",
-                  "pm.test(\"no metrics in the body\", () => pm.expect(pm.response.text()).to.not.include(\"http_requests_total\"));"
-                ]
-              }
-            }
-          ],
-          "request": {
-            "method": "GET",
-            "header": [],
-            "url": {
-              "raw": "{{baseUrl}}/metrics",
-              "host": [
-                "{{baseUrl}}"
-              ],
-              "path": [
-                "metrics"
-              ]
-            },
-            "auth": {
-              "type": "noauth"
-            }
-          },
-          "response": []
-        },
         {
           "name": "[404] Unknown route",
           "event": [

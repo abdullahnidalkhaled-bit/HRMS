@@ -1,10 +1,9 @@
-// Scheduled housekeeping: closes attendance sessions that were left open for too long (BIZ-1).
+// Housekeeping: closes attendance sessions that were left open for too long (BIZ-1).
 //
 //   node src/jobs/closeStaleAttendance.js        (or: npm run attendance:close-stale)
 //
-// Run it from ONE scheduler (cron, a systemd timer, a Kubernetes CronJob), e.g. every 15 minutes. It is
-// safe to run twice, or while employees check in: every update is conditional and an advisory lock lets
-// a single run work at a time. It needs the same environment as the app (DATABASE_URL, ...).
+// Run it whenever you like. It is safe to run twice, or while employees check in: every update is conditional and an
+// advisory lock lets a single run work at a time. It needs the same environment as the app (DATABASE_URL, ...).
 // Exit code 0 = done (or another run was busy), 1 = failed.
 const prisma = require("../config/db");
 const { closeStaleSessions } = require("../modules/attendance/attendance.service");
