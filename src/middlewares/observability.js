@@ -1,8 +1,6 @@
 const crypto = require("node:crypto");
 const pinoHttp = require("pino-http");
 const { logger } = require("../config/logger");
-
-const lifecycle = require("../utils/lifecycle");
 const requestContext = require("../utils/requestContext");
 
 // Correlation id of one request: the same value is in the response header, in every log line of the request, in
@@ -43,10 +41,5 @@ const httpLogger = pinoHttp({
       : {},
 });
 
-// While the process shuts down, tell clients not to reuse their connection.
-function closeConnectionsWhenShuttingDown(req, res, next) {
-  if (lifecycle.shuttingDown) res.setHeader("Connection", "close");
-  next();
-}
 
-module.exports = { requestId, httpLogger, closeConnectionsWhenShuttingDown };
+module.exports = { requestId, httpLogger };

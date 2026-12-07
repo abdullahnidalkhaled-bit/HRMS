@@ -243,16 +243,7 @@ All optional. Numbers accept underscores (`1_000`); an invalid value stops the s
 | `LOGIN_TRUSTED_IP_DAYS` | 30 | how long a successful login exempts an address from layer 3 |
 | `RATE_LIMIT_IP_PER_MINUTE` / `RATE_LIMIT_USER_PER_MINUTE` | 1000 / 300 | rest of the API |
 
-## Operations: shutdown, logs
-
-**Graceful shutdown** (`SIGTERM`, `SIGINT`): the server stops accepting connections,
-requests in flight finish, idle keep-alive connections are closed, Prisma is disconnected once, and the process exits **0**.
-If that takes longer than `SHUTDOWN_TIMEOUT` (default 15 s; keep it below your orchestrator's grace period) the remaining
-connections are cut and it exits **1**. An uncaught exception or unhandled rejection also starts a shutdown (exit 1) after
-logging it: a process in an unknown state does not keep serving. `KEEP_ALIVE_TIMEOUT` (default 65 s) must be **longer** than
-the idle timeout of the load balancer in front (an AWS ALB uses 60 s), or the balancer reuses a connection Node has just closed
-and users see sporadic 502s. On Windows real signals cannot be delivered to a Node process, so the shutdown code is tested
-through an injectable signal source rather than by sending signals.
+## Logging and request ids
 
 **Logs** are JSON, one object per line, on stdout (`LOG_LEVEL`). Each request logs the method, the path (without its
 query string), status, duration in ms, the request id, and the authenticated user id.

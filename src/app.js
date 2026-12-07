@@ -2,7 +2,7 @@ const express = require('express');
 const helmet = require('helmet');
 const cors = require('cors');
 const { corsOrigins } = require('./config/env');
-const { requestId, httpLogger, closeConnectionsWhenShuttingDown } = require('./middlewares/observability');
+const { requestId, httpLogger } = require('./middlewares/observability');
 const { ipLimiter } = require('./middlewares/rateLimit');
 const { notFound, errorHandler } = require('./middlewares/errorHandler');
 
@@ -13,7 +13,6 @@ app.disable('x-powered-by');
 // ---- first of all: request id and structured request log -------------------------------------------
 app.use(requestId);
 app.use(httpLogger);
-app.use(closeConnectionsWhenShuttingDown);
 
 // helmet's default security headers, without Strict-Transport-Security (no HTTPS pinning of the development host).
 app.use(helmet({ strictTransportSecurity: false }));

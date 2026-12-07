@@ -19,12 +19,11 @@ if (!DATABASE_URL || !/^postgres(?:ql)?:[/][/]/.test(DATABASE_URL)) {
   throw new Error("DATABASE_URL is required and must be a postgresql:// URL (see .env.example)");
 }
 
-// Node truncates server timeouts to 32 bits (2**32 + 1000 silently becomes 1000).
+// Upper bound of the integers read from the environment (a signed 32-bit integer).
 const MAX_INT = 2 ** 31 - 1;
 
 // Reads a positive integer from the environment: digits with optional single underscores
-// between groups ("30_000"). Anything else stops the startup, because Node silently ignores a
-// non-numeric server timeout, which leaves the server without any Slowloris protection.
+// between groups ("30_000"). Anything else stops the startup instead of being silently misread.
 function parsePositiveInt(name, fallback, unit, max = MAX_INT) {
   const raw = process.env[name];
   if (raw === undefined || raw === "") return fallback;
@@ -38,7 +37,6 @@ function parsePositiveInt(name, fallback, unit, max = MAX_INT) {
   return value;
 }
 
-const parseMs = (name, fallback) => parsePositiveInt(name, fallback, "ms");
 
 const loginRateLimit = {
   // Layer 1: every login request per IP. Generous on purpose, an office shares one address.
@@ -152,14 +150,6 @@ const passwordReset = {
   windowSeconds: parsePositiveInt("PASSWORD_RESET_WINDOW_SECONDS", 3600),
 };
 
-// ---- Process lifecycle and transport security (OPS-2, OPS-3) ---------------------------------------
-// keepAliveTimeout must be LONGER than the idle timeout of the load balancer in front (an AWS ALB defaults to 60 s,
-// Nginx upstream keepalive to 60 s), otherwise the balancer reuses a connection Node has just closed (random 502s).
-const serverSettings = {
-  keepAliveTimeout: parseMs("KEEP_ALIVE_TIMEOUT", 65_000),
-  shutdownTimeout: parseMs("SHUTDOWN_TIMEOUT", 15_000),
-};
-
 // ---- Logging ------------------------------------------------------------------------------------------
 const LOG_LEVELS = ["fatal", "error", "warn", "info", "debug", "trace", "silent"];
 function parseLogLevel() {
@@ -190,8 +180,7 @@ module.exports = {
   port: Number(PORT) || 3000,
   jwtSecret: JWT_SECRET,
   tokenTtlSeconds: Number(TOKEN_TTL_SECONDS) || 3600,
-  HEADER_TIMEOUT: parseMs("HEADER_TIMEOUT", 20_000),
-  REQUEST_TIMEOUT: parseMs("REQUEST_TIMEOUT", 30_000),
+
   corsOrigins: (CORS_ORIGINS || "")
     .split(",")
     .map((o) => o.trim())
@@ -211,8 +200,6 @@ module.exports = {
   jwt,
   passwordHashing,
   passwordReset,
-  server: serverSettings,
   logLevel: parseLogLevel(),
-
   companyTimezone: parseTimezone("COMPANY_TIMEZONE", "UTC"),
 };
