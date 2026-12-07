@@ -3,6 +3,7 @@ const assert = require("node:assert/strict");
 const crypto = require("node:crypto");
 const path = require("node:path");
 const h = require("../support/db");
+const { withoutRequestId } = require("../support/errors");
 
 // SEC-3 at login: old hashes keep working and are upgraded, broken hashes are a plain 401, unknown e-mails cost the
 // same work as wrong passwords, and Unicode passwords are one password however they are typed.
@@ -113,7 +114,7 @@ describe("login and password hashes (SEC-3)", () => {
         await setHash(user.id, hash);
         const res = await login(user.email);
         assert.equal(res.status, 401, JSON.stringify(hash.slice(0, 30)));
-        assert.deepEqual(res.body, wrong.body, "same body as any other failed login");
+        assert.deepEqual(withoutRequestId(res.body), withoutRequestId(wrong.body), "same body as any other failed login");
       }
     });
 
@@ -171,7 +172,7 @@ describe("login and password hashes (SEC-3)", () => {
       ];
       for (const res of responses) {
         assert.equal(res.status, 401);
-        assert.deepEqual(res.body, responses[0].body);
+        assert.deepEqual(withoutRequestId(res.body), withoutRequestId(responses[0].body));
       }
       assert.equal(responses[0].body.error.code, "INVALID_CREDENTIALS");
     });

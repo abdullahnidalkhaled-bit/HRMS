@@ -3,6 +3,7 @@ const assert = require("node:assert/strict");
 const crypto = require("node:crypto");
 const path = require("node:path");
 const h = require("../support/db");
+const { withoutRequestId } = require("../support/errors");
 const { decode } = require("../support/jwt");
 
 // SEC-6: the password reset flow (POST /api/auth/forgot-password and /reset-password), end to end on PostgreSQL.
@@ -384,7 +385,7 @@ describe("password reset (SEC-6)", () => {
       }
       for (const [label, answer] of Object.entries(answers)) {
         assert.equal(answer.status, 400, label);
-        assert.deepEqual(answer.body, answers["never existed"].body, `${label}: same body as a token that never existed`);
+        assert.deepEqual(withoutRequestId(answer.body), withoutRequestId(answers["never existed"].body), `${label}: same body as a token that never existed`);
       }
       assert.equal(answers["never existed"].body.error.code, "INVALID_RESET_TOKEN");
       assert.equal((await login(deactivated.email, "Whatever-pass-9")).status, 401);

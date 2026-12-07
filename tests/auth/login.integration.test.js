@@ -50,7 +50,8 @@ describe("authentication: login", () => {
     ];
     for (const res of answers) {
       assert.equal(res.status, 401);
-      assert.deepEqual(res.body, { error: { code: "INVALID_CREDENTIALS", message: "Invalid email or password" } });
+      // the same body for all three, carrying the request id the client can quote (the one of the x-request-id header)
+      assert.deepEqual(res.body, { error: { code: "INVALID_CREDENTIALS", message: "Invalid email or password", requestId: res.headers["x-request-id"] } });
     }
   });
 

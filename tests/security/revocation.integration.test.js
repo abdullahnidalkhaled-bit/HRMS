@@ -1,6 +1,7 @@
 const { after, before, beforeEach, describe, test } = require("node:test");
 const assert = require("node:assert/strict");
 const h = require("../support/db");
+const { withoutRequestId } = require("../support/errors");
 const { claims, decode, forge, nowSeconds, sign, b64 } = require("../support/jwt");
 
 // SEC-2: tokens are revocable. Every token carries the user's tokenVersion; the version is raised in the same
@@ -245,7 +246,7 @@ describe("token revocation (SEC-2)", () => {
       const revoked = await me(user.token);
       const garbage = await me("garbage");
       assert.equal(revoked.status, 401);
-      assert.deepEqual(revoked.body, garbage.body);
+      assert.deepEqual(withoutRequestId(revoked.body), withoutRequestId(garbage.body));
     });
   });
 

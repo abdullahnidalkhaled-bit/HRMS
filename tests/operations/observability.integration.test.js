@@ -361,7 +361,7 @@ describe("an unexpected server error (5xx)", () => {
     });
     const text = await res.text();
     assert.equal(res.status, 500);
-    assert.deepEqual(JSON.parse(text), { error: { code: "INTERNAL_ERROR", message: "Something went wrong" } });
+    assert.deepEqual(JSON.parse(text), { error: { code: "INTERNAL_ERROR", message: "Something went wrong", requestId: res.headers.get("x-request-id") } });
     for (const leak of ["pii-victim", "Prisma", "prisma", '"User"', "table", "stack", " at ", h.ctx.schema]) {
       assert.ok(!text.includes(leak), `the response contains "${leak}"`);
     }
