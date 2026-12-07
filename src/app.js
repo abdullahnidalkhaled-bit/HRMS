@@ -8,6 +8,7 @@ const { registry, metricsMiddleware } = require('./config/metrics');
 const { requestId, httpLogger, closeConnectionsWhenShuttingDown } = require('./middlewares/observability');
 const { ipLimiter } = require('./middlewares/rateLimit');
 const { notFound, errorHandler } = require('./middlewares/errorHandler');
+const AppError = require('./utils/AppError');
 const lifecycle = require('./utils/lifecycle');
 
 const app = express();
@@ -31,8 +32,13 @@ app.get('/health', live); // kept for existing monitors; same as /health/live
 app.get('/health/live', live); // the process is up
 
 // The process can serve traffic: PostgreSQL answers, and we are not shutting down. 503 tells the balancer to wait.
+// The probes are the one place that does NOT answer with the error body of the system: a load balancer reads the status code
+// and the documented { status } contract (README, "Operations"), not an error object. errorClass is still set, for the metrics.
 app.get('/health/ready', async (req, res) => {
-  if (lifecycle.shuttingDown) return res.status(503).json({ status: 'shutting_down' });
+  if (lifecycle.shuttingDown) {
+    res.locals.errorClass = 'SHUTTING_DOWN';
+    return res.status(503).json({ status: 'shutting_down' });
+  }
   try {
     await Promise.race([
       prisma.$queryRaw`SELECT 1`,
@@ -40,6 +46,7 @@ app.get('/health/ready', async (req, res) => {
     ]);
     res.json({ status: 'ready' });
   } catch {
+    res.locals.errorClass = 'DATABASE_UNAVAILABLE';
     res.status(503).json({ status: 'database_unavailable' }); // the cause stays out of the response
   }
 });
@@ -51,8 +58,8 @@ app.get('/metrics', async (req, res, next) => {
   if (!metricsToken) return next(); // not configured: the route does not exist (404)
   const [scheme, presented] = (req.headers.authorization || '').split(' ');
   if (scheme !== 'Bearer' || !presented || !crypto.timingSafeEqual(sha256(presented), sha256(metricsToken))) {
-    res.set('WWW-Authenticate', 'Bearer');
-    return res.status(401).json({ error: { code: 'UNAUTHENTICATED', message: 'Invalid or missing metrics token' } });
+    res.set('WWW-Authenticate', 'Bearer'); // the header stays; the body, the errorClass and the request id come from the error handler
+    return next(new AppError(401, 'UNAUTHENTICATED', 'Invalid or missing metrics token'));
   }
   res.set('Content-Type', registry.contentType);
   res.send(await registry.metrics());
@@ -70,8 +77,8 @@ if (isProduction) {
     if ((req.method === 'GET' || req.method === 'HEAD') && !req.path.startsWith('/api')) {
       return res.redirect(308, `https://${publicHost}${req.originalUrl}`);
     }
-    res.set({ Upgrade: 'TLS/1.2, HTTP/1.1', Connection: 'Upgrade' });
-    res.status(426).json({ error: { code: 'HTTPS_REQUIRED', message: 'This API is only available over HTTPS' } });
+    res.set({ Upgrade: 'TLS/1.2, HTTP/1.1', Connection: 'Upgrade' }); // the headers stay; the rest comes from the error handler
+    next(new AppError(426, 'HTTPS_REQUIRED', 'This API is only available over HTTPS'));
   });
 }
 

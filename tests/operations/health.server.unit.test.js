@@ -43,7 +43,7 @@ describe("production: the probes and the HTTPS enforcement", () => {
         assert.equal(res.status, 426, `${res.url}`);
         assert.equal(res.headers.get("location"), null, "no redirect target for the credentials");
         assert.match(res.headers.get("upgrade") ?? "", /TLS/);
-        assert.deepEqual(await res.json(), { error: { code: "HTTPS_REQUIRED", message: "This API is only available over HTTPS" } });
+        assert.deepEqual(await res.json(), { error: { code: "HTTPS_REQUIRED", message: "This API is only available over HTTPS", requestId: res.headers.get("x-request-id") } });
       }
     } finally {
       await app.stop();
