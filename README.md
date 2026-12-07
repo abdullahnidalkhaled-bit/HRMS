@@ -26,8 +26,8 @@ whether it is required). The required ones are:
 
 | Variable | What to put |
 |---|---|
-| `DATABASE_URL` | the connection the **running app** uses: the restricted role `hr_app` (read/write data, no `DROP`/`ALTER`, no `DELETE` on users and attendance) |
-| `MIGRATE_DATABASE_URL` | the connection used **only by `prisma migrate`**: the database owner (e.g. `postgres`), because migrations create and alter tables. The running app never uses it. In a throw-away local setup both URLs may use the same user |
+| `DATABASE_URL` | the connection the **running app** uses (a `postgresql://` URL) |
+| `MIGRATE_DATABASE_URL` | the connection used **only by `prisma migrate`**: the database owner (e.g. `postgres`), because migrations create and alter tables. The running app never uses it. In a local setup both URLs may use the same user |
 | `JWT_SECRET` | at least 32 random characters: `node -e "console.log(require('crypto').randomBytes(48).toString('hex'))"` |
 
 A missing or invalid required value stops the server at startup with a message that names it.
@@ -37,9 +37,6 @@ A missing or invalid required value stops the server at startup with a message t
 ```bash
 createdb -U postgres hr_system                                  # once, as the PostgreSQL superuser
 npx prisma migrate deploy                                       # the tables, indexes and constraints (as MIGRATE_DATABASE_URL)
-psql "$MIGRATE_DATABASE_URL" -v ON_ERROR_STOP=1 \
-     -v app_pw="$(openssl rand -base64 32)" -f prisma/db-roles.sql   # the restricted hr_app role; the password is generated
-                                                                #  here, never stored in a file: put the same one in DATABASE_URL
 node prisma/seed.js                                             # the first ADMIN, from SEED_ADMIN_EMAIL / SEED_ADMIN_PASSWORD
 ```
 
@@ -79,46 +76,18 @@ run again and again: every run uses its own names and e-mail addresses. From a t
 ## Project structure
 
 ```
-prisma/            schema, migrations, seed, db-roles.sql
+prisma/            schema, migrations, seed
 postman/           Postman collection and environment
-scripts/           benchmark-password.js
 src/
   config/          env validation, Prisma client
   middlewares/     authenticate, authorize, validate, errorHandler
   modules/         auth | users | org-units | attendance
                    each: routes -> controller -> service (+ zod schemas)
-  jobs/            scheduled housekeeping (close forgotten attendance sessions)
+  jobs/            housekeeping (close forgotten attendance sessions)
   utils/           password hashing, token, AppError, org tree helpers, pagination
 ```
 
 Prisma is only called from services. Controllers only translate HTTP.
-
-## Database users (least privilege)
-
-Two PostgreSQL users are used:
-
-- `postgres` (owner) runs migrations only, via `MIGRATE_DATABASE_URL` (Prisma `directUrl`).
-- `hr_app` is what the running app connects with (`DATABASE_URL`). It can read and write data only:
-  no `DROP`/`ALTER`/`CREATE`, no `DELETE` on `User` or `Attendance` (users are deactivated, not deleted), and only
-  `SELECT` + `INSERT` on `AuditLog` (an append-only trail; a trigger refuses `UPDATE`/`DELETE` for everybody else too).
-
-Setup: run the migrations first, then `prisma/db-roles.sql` as a **superuser** (normally `postgres`, which is also the owner; PostgreSQL 16 and later refuse the script to a role that only has `CREATEROLE`). **The password is not in the file**; it is passed
-on the command line, so it is never committed:
-
-```bash
-psql "$MIGRATE_DATABASE_URL" -v ON_ERROR_STOP=1 -v app_pw="$(openssl rand -base64 32)" -f prisma/db-roles.sql
-# optional: -v app_role=hr_app   -v db_name=hr_system
-```
-
-The script is safe to run again (that is how the password is rotated: run it with a new `app_pw`, then change `DATABASE_URL`).
-It also:
-
-- revokes `CREATE` on the `public` schema from everybody (`PUBLIC`), so no role can create objects there;
-- sets limits on the role: `statement_timeout = 5s`, `lock_timeout = 3s`, `idle_in_transaction_session_timeout = 10s`;
-- sets **default privileges** so that tables created by later migrations get `SELECT, INSERT, UPDATE` for `hr_app`
-  automatically (grant `DELETE`, or restrict a table, explicitly in the migration that creates it), while `AuditLog` stays append-only;
-- gives it no access to `_prisma_migrations` and no superuser, create-role or create-database rights.
-
 
 ## Authentication and authorization (hand-written)
 
@@ -158,8 +127,7 @@ Passwords are Unicode-normalized (NFKC) before hashing, so the same visible pass
 - **Old hashes** (`<salt>:<hash>`, from before this format) still verify, and are replaced by a new-format hash after the user
   logs in successfully; a hash whose parameters are below the current cost is upgraded the same way. A malformed or
   tampered stored hash makes the check return "wrong password" (it never throws, never allocates memory it was told to).
-- **Cost:** `PASSWORD_SCRYPT_LOG2_N` (default 16: 64 MiB, a few hundred milliseconds). Choose the value for **your** server with
-  `npm run bench:password`.
+- **Cost:** `PASSWORD_SCRYPT_LOG2_N` (default 16: 64 MiB, a few hundred milliseconds). Each step up doubles the time and the memory of one hash.
 - **Overload protection:** scrypt runs on the libuv thread pool (4 threads shared with file and DNS work). At most
   `PASSWORD_HASH_CONCURRENCY` hashes run at once and at most `PASSWORD_HASH_QUEUE_LIMIT` wait; a request beyond that
   receives **503 `SERVICE_BUSY`** with `Retry-After` immediately instead of queuing without limit. The rate limiters
@@ -206,7 +174,7 @@ revocation, organization-unit creation/rename/move/deletion, attendance correcti
 transaction** as the change: if either fails, neither exists. Each row has the actor, the affected user, the entity, the
 action, `before`/`after` (only allow-listed fields; passwords, hashes and tokens are never stored), a reason where one is
 required, and the `requestId` of the HTTP request (the `x-request-id` response header and the log lines carry the same id).
-The table is append-only: `hr_app` has no `UPDATE`/`DELETE`/`TRUNCATE`, and a trigger refuses them for every other role.
+The table is append-only: a database trigger refuses `UPDATE` and `DELETE` on it.
 
 ## Rate limiting
 
@@ -298,7 +266,7 @@ Unknown fields are refused (`checkInAt` and `userId` cannot be changed through t
 
 Every successful correction writes an `AuditLog` row **in the same transaction**: `actorId` (the admin), `subjectUserId` (the employee), `entity = "Attendance"`, `entityId`, `action = "ATTENDANCE_CORRECTED"`, `before` and `after` (`checkInAt, checkOutAt, autoClosed, correctedAt`), `reason`, `createdAt`. If the log cannot be written the correction is not applied. Two admins editing the same record cannot overwrite each other: the update is a compare-and-swap on the values that were read, and the loser gets `409`.
 
-### Scheduled cleanup
+### Cleanup job
 
 ```bash
 npm run attendance:close-stale        # = node src/jobs/closeStaleAttendance.js
@@ -306,8 +274,7 @@ npm run attendance:close-stale        # = node src/jobs/closeStaleAttendance.js
 
 Closes every forgotten session nobody has checked in over, with the same rule as above, and prints one JSON line (`found`, `closed`, `skipped`, `locked`). Exit code `0` = done (or another run was busy), `1` = failed (the error is printed as JSON on stderr).
 
-- **Run it from ONE scheduler**, never from every app instance: cron, a systemd timer or a Kubernetes `CronJob`, e.g. every 15 minutes. The app deliberately has no built-in timer.
-- It needs the app's environment (`DATABASE_URL` with the `hr_app` role, `JWT_SECRET`, ...). `hr_app` already has the `UPDATE` right it needs.
+- Run it whenever you like; the app has no built-in timer. It needs the app's environment (`DATABASE_URL`, `JWT_SECRET`, ...).
 - It is safe to run twice or next to live traffic: each update is conditional ("still open"), a transaction-level advisory lock lets one run work at a time, and a failure rolls the whole run back (the next run repeats it).
 - The job is housekeeping. Correctness does not depend on it, because a forgotten session never blocks a check-in anyway.
 
@@ -408,7 +375,7 @@ All routes except the public ones below require `Authorization: Bearer <token>`.
 
 `helmet` (default headers, no HSTS), CORS, 10 kb body limit, layered rate limits (login: per IP, per IP + email, per account; password recovery has its own limits),
 revocable, issuer/audience-bound tokens with key rotation, versioned scrypt hashes with bounded concurrency, an append-only audit trail with
-request ids, least-privilege database roles, structured logs that never contain secrets or personal data, strict zod validation on every input
+request ids, structured logs that never contain secrets or personal data, strict zod validation on every input
 (unknown fields are rejected, which prevents mass assignment), UUID validation on path params,
 Prisma parameterized queries (the one raw query uses a tagged template, so it is parameterized too),
 password hashes never selected in responses, internal errors never leaked (single error format

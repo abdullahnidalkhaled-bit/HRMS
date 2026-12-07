@@ -4,7 +4,7 @@ generator client {
 
 datasource db {
   provider  = "postgresql"
-  url       = env("DATABASE_URL") // runtime: limited user (hr_app)
+  url       = env("DATABASE_URL") // runtime connection of the app
   directUrl = env("MIGRATE_DATABASE_URL") // prisma migrate: owner user (postgres)
 }
 
@@ -74,7 +74,7 @@ model Attendance {
 }
 
 // Append-only trail of changes that matter (written inside the same transaction as the change).
-// The application role only gets SELECT and INSERT on it (see prisma/db-roles.sql).
+// A trigger created by the migration refuses UPDATE and DELETE on it (append-only).
 model AuditLog {
   id            String   @id @default(uuid())
   actorId       String? // who did it; null = the system itself

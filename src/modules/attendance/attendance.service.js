@@ -191,7 +191,7 @@ async function correctAttendance(actor, id, { checkOutAt, reason }) {
   });
 }
 
-// Housekeeping for the scheduled job (src/jobs/closeStaleAttendance.js): closes every forgotten session that nobody
+// Housekeeping for the cleanup job (src/jobs/closeStaleAttendance.js): closes every forgotten session that nobody
 // has checked in over yet. Safe to repeat and to run next to check-ins and corrections:
 //  - every update is conditional ("still open"), so a session is closed at most once;
 //  - rows another transaction is working on right now are skipped (SKIP LOCKED): that transaction deals with them;

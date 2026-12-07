@@ -103,7 +103,6 @@ const jwt = {
 // ---- Password hashing (SEC-3) -------------------------------------------------------------------
 // scrypt memory = 128 * N * r bytes per hash (N = 2^log2N, r = 8): log2N 16 is 64 MiB. At most `concurrency`
 // hashes run at once and at most `queueLimit` wait; beyond that the request is answered 503 right away.
-// Choose the cost with:  npm run bench:password
 const log2N = parsePositiveInt("PASSWORD_SCRYPT_LOG2_N", 16, "exponent", 17);
 if (log2N < 10) throw new Error(`PASSWORD_SCRYPT_LOG2_N must be between 10 and 17, got ${log2N}`);
 const passwordHashing = {

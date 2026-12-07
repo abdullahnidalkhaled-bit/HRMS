@@ -6,8 +6,7 @@
   "scripts": {
     "postinstall": "prisma generate",
     "start": "node src/server.js",
-    "attendance:close-stale": "node src/jobs/closeStaleAttendance.js",
-    "bench:password": "node scripts/benchmark-password.js"
+    "attendance:close-stale": "node src/jobs/closeStaleAttendance.js"
   },
   "engines": {
     "node": ">=22"

@@ -3217,7 +3217,7 @@
     },
     {
       "name": "4. Attendance",
-      "description": "Check-in / check-out, own and team records, and the ADMIN-only correction. A session left open for 16 hours or more is closed automatically by the next check-in or by the scheduled job; that cannot be reproduced through the API alone (it needs a session that is hours old), so it is covered by the automated tests.",
+      "description": "Check-in / check-out, own and team records, and the ADMIN-only correction. A session left open for 16 hours or more is closed automatically by the next check-in or by the cleanup job; that cannot be reproduced through the API alone (it needs a session that is hours old), so it is covered by the automated tests.",
       "item": [
         {
           "name": "Check-out without a session -> 409",
