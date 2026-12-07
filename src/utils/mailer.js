@@ -6,7 +6,7 @@ const { logger } = require("../config/logger");
 //
 //   MAIL_TRANSPORT=none      (default) nothing is sent; a warning without any secret is logged. Password reset
 //                            then works only if an operator hands the link over, which is the safe default.
-//   MAIL_TRANSPORT=console   development only (refused in production): the whole message, link included, is logged.
+//   MAIL_TRANSPORT=console   development only: the whole message, link included, is logged.
 //
 // To connect a real provider, call setTransport(async ({ to, subject, text }) => { ... }) once at startup
 // (see README, "Password reset"). A reset token is NEVER returned by the API and never logged by this module

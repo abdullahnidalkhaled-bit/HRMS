@@ -30,8 +30,7 @@ whether it is required). The required ones are:
 | `MIGRATE_DATABASE_URL` | the connection used **only by `prisma migrate`**: the database owner (e.g. `postgres`), because migrations create and alter tables. The running app never uses it. In a throw-away local setup both URLs may use the same user |
 | `JWT_SECRET` | at least 32 random characters: `node -e "console.log(require('crypto').randomBytes(48).toString('hex'))"` |
 
-A missing or invalid required value stops the server at startup with a message that names it. Production also
-needs `PUBLIC_HOST` and a real `JWT_SECRET`.
+A missing or invalid required value stops the server at startup with a message that names it.
 
 **Create the database.**
 
@@ -120,10 +119,6 @@ It also:
   automatically (grant `DELETE`, or restrict a table, explicitly in the migration that creates it), while `AuditLog` stays append-only;
 - gives it no access to `_prisma_migrations` and no superuser, create-role or create-database rights.
 
-**Connection settings** (in the `DATABASE_URL` query string): `sslmode=require` is **required in production** (the server
-refuses to start without it unless `DATABASE_ALLOW_NO_TLS=true`, a visible decision for a database on the same host or a
-private network). Size `connection_limit` as `(PostgreSQL max_connections - reserved) / application instances` and set
-`pool_timeout`; see `.env.example`.
 
 ## Authentication and authorization (hand-written)
 
@@ -177,7 +172,7 @@ Passwords are Unicode-normalized (NFKC) before hashing, so the same visible pass
    duration reveals whether an account exists. For a real, active account a random 256-bit token is created; **only its hash is
    stored** (so a database leak does not leak usable links); an older unused token of the same account is invalidated.
 2. The link `PASSWORD_RESET_URL?token=…` is handed to the mail boundary `src/utils/mailer.js`. The token is **never returned
-   by the API and never logged** (except by the development-only `MAIL_TRANSPORT=console`, which is refused in production).
+   by the API and never logged** (except by the development-only `MAIL_TRANSPORT=console`).
 3. `POST /api/auth/reset-password` `{ "token", "password" }` accepts a token **once**, for `PASSWORD_RESET_TTL_MINUTES`
    (default 30; measured on the application server's clock, so keep your servers on NTP). Any invalid, expired or already
    used token gets the same 400 `INVALID_RESET_TOKEN`.
@@ -247,35 +242,8 @@ All optional. Numbers accept underscores (`1_000`); an invalid value stops the s
 | `LOGIN_ACCOUNT_BACKOFF_BASE_SECONDS` / `..._MAX_SECONDS` | 30 / 900 | layer 3: first and longest cooldown |
 | `LOGIN_TRUSTED_IP_DAYS` | 30 | how long a successful login exempts an address from layer 3 |
 | `RATE_LIMIT_IP_PER_MINUTE` / `RATE_LIMIT_USER_PER_MINUTE` | 1000 / 300 | rest of the API |
-| `TRUST_PROXY` | `1` in production, `false` otherwise | see below |
 
-### Trusted proxies
-
-`req.ip` is the key of every IP based limit, and Express only derives it from `X-Forwarded-For` when told which proxies to believe:
-
-| `TRUST_PROXY` | Use when |
-|---|---|
-| `1` (default in production) | one reverse proxy in front: Caddy, Nginx, or one load balancer |
-| `2` (or more) | a chain, e.g. CDN -> load balancer -> app: the number of proxies between the internet and the app |
-| `10.0.0.0/8, 192.168.1.5` | the proxies have known addresses (best option: spoofing is impossible even if the app port is reachable) |
-| `false` | no proxy (default outside production) |
-
-`true` is refused: it makes the app believe every `X-Forwarded-For` entry, so any client could choose its own IP.
-
-Make sure the count is right, because a wrong value is a security bug in both directions: too low and every user appears as the proxy's IP (one shared budget for the whole company), too high and clients can forge their address. Then check these three things in the deployment:
-
-1. The proxy **appends** the real client address (Nginx: `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;` and `X-Forwarded-Proto $scheme`; Caddy's `reverse_proxy` does it by default).
-2. With a hop count, the app port must only be reachable from the proxy (firewall / private network). Otherwise a client that connects directly is treated as the proxy and its header is believed. A list of proxy addresses removes this requirement.
-3. Check what the app sees: log `req.ip` for one request from a known machine and compare.
-
-## Operations: HTTPS, shutdown, logs
-
-**HTTPS (production).** TLS ends at the reverse proxy; the app trusts `X-Forwarded-Proto` only as far as `TRUST_PROXY` says.
-A request that arrives over plain HTTP has already sent its credentials in the clear, so the API **refuses** it with
-**426 `HTTPS_REQUIRED`** (a redirect would make the client send them again); only page loads (`GET`/`HEAD` outside `/api`)
-are redirected (308) to `https://PUBLIC_HOST`. Production sends `Strict-Transport-Security` (`max-age` =
-`HSTS_MAX_AGE_SECONDS`, default 180 days, `includeSubDomains`; no `preload`: preloading is a decision to make deliberately for the whole domain).
-Development sends no HSTS header.
+## Operations: shutdown, logs
 
 **Graceful shutdown** (`SIGTERM`, `SIGINT`): the server stops accepting connections,
 requests in flight finish, idle keep-alive connections are closed, Prisma is disconnected once, and the process exits **0**.
@@ -447,9 +415,9 @@ All routes except the public ones below require `Authorization: Bearer <token>`.
 
 ## Security measures
 
-`helmet` (+ HSTS in production), HTTPS-only API in production (426), CORS, 10 kb body limit, layered rate limits (login: per IP, per IP + email, per account; password recovery has its own limits),
+`helmet` (default headers, no HSTS), CORS, 10 kb body limit, layered rate limits (login: per IP, per IP + email, per account; password recovery has its own limits),
 revocable, issuer/audience-bound tokens with key rotation, versioned scrypt hashes with bounded concurrency, an append-only audit trail with
-request ids, least-privilege database roles with TLS, structured logs that never contain secrets or personal data, strict zod validation on every input
+request ids, least-privilege database roles, structured logs that never contain secrets or personal data, strict zod validation on every input
 (unknown fields are rejected, which prevents mass assignment), UUID validation on path params,
 Prisma parameterized queries (the one raw query uses a tagged template, so it is parameterized too),
 password hashes never selected in responses, internal errors never leaked (single error format
@@ -458,7 +426,6 @@ password hashes never selected in responses, internal errors never leaked (singl
 ## Assumptions and known limitations
 
 - Timestamps are stored as UTC in `timestamp without time zone` columns (a move to `timestamptz` is a separate, deliberate migration that was not combined with the clock fix). `workDate` follows the company time zone (`COMPANY_TIMEZONE`); there is one time zone per installation.
-- HTTPS is not terminated by the app. In production it must run behind a TLS-terminating reverse proxy (e.g. Caddy or Nginx) with `NODE_ENV=production`, `PUBLIC_HOST`, `JWT_ISSUER` and `JWT_AUDIENCE` set; the app then trusts the proxy (`TRUST_PROXY`, see [Trusted proxies](#trusted-proxies)), answers the API over plain HTTP with 426 and redirects page loads to HTTPS (see [Operations](#operations-https-shutdown-logs)).
 - The forgotten-session rules are the audit's example numbers (16 h / 8 h), not a company policy: confirm them (and whether night shifts or per-unit hours are needed). Only the check-out can be corrected; correcting a check-in, reopening a session or an audit of the automatic closures are not implemented.
 - Tokens are revoked per **user** (all tokens at once), not individually: there is no "log out this device only".
 - **Password reset needs a mail provider.** None is configured (`MAIL_TRANSPORT=none`), so no reset mail is sent until `setTransport` is connected (see [Password reset](#password-reset)).

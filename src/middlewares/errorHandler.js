@@ -26,7 +26,7 @@ function requestIdOf(req, res) {
 }
 
 // Sends the body. If it cannot be serialized (details with a cycle or a BigInt) the same answer goes out without details:
-// the handler never ends in Express' default handler, which prints a stack trace outside production.
+// the handler never ends in Express' default handler, which prints a stack trace.
 function send(res, status, error) {
   try {
     res.status(status).json({ error });
