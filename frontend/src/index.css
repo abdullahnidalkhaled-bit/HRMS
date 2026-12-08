@@ -1,0 +1,247 @@
+@import "tailwindcss";
+@import "tw-animate-css";
+@import "@fontsource-variable/inter";
+@import "@fontsource/ibm-plex-sans-arabic/400.css";
+@import "@fontsource/ibm-plex-sans-arabic/500.css";
+@import "@fontsource/ibm-plex-sans-arabic/600.css";
+@import "@fontsource/ibm-plex-sans-arabic/700.css";
+
+@custom-variant dark (&:is(.dark *));
+
+/* ------------------------------------------------------------------------------------------------
+   Design tokens.
+   shadcn semantic names (background, card, primary, ...) plus the brand colours of the product:
+   deep navy (primary), professional blue (brand), teal (accent), soft neutral grey (background).
+   Note: shadcn's `accent` is a subtle hover surface; the brand teal is `teal`.
+   ------------------------------------------------------------------------------------------------ */
+:root {
+  --radius: 0.625rem;
+
+  --background: #f3f5f9;
+  --foreground: #0f172a;
+  --card: #ffffff;
+  --card-foreground: #0f172a;
+  --popover: #ffffff;
+  --popover-foreground: #0f172a;
+
+  --primary: #0b2545;
+  --primary-foreground: #ffffff;
+  --secondary: #e7edf8;
+  --secondary-foreground: #0b2545;
+  --muted: #edf0f5;
+  --muted-foreground: #586780;
+  --accent: #e8eff9;
+  --accent-foreground: #0b2545;
+
+  --destructive: #c62828;
+  --destructive-foreground: #ffffff;
+  --border: #dde3ed;
+  --input: #cfd7e4;
+  --ring: #2563eb;
+
+  --brand: #2563eb;
+  --brand-foreground: #ffffff;
+  --teal: #0d9488;
+  --teal-foreground: #ffffff;
+  --success: #15803d;
+  --warning: #b45309;
+
+  /* soft tinted surfaces for badges / alerts (background + readable text) */
+  --success-soft: #e3f5ea;
+  --warning-soft: #fdf1dc;
+  --danger-soft: #fce8e8;
+  --info-soft: #e4edfd;
+  --teal-soft: #dcf4f1;
+
+  --chart-1: #2563eb;
+  --chart-2: #0d9488;
+  --chart-3: #0b2545;
+  --chart-4: #d97706;
+  --chart-5: #7c3aed;
+  --chart-grid: #e3e8f0;
+
+  --sidebar: #0b1f3a;
+  --sidebar-foreground: #c5d0e3;
+  --sidebar-muted: #7f90ac;
+  --sidebar-accent: rgb(255 255 255 / 0.07);
+  --sidebar-border: rgb(255 255 255 / 0.09);
+  --sidebar-ring: #14b8a6;
+}
+
+.dark {
+  --background: #08111f;
+  --foreground: #e6ecf5;
+  --card: #0e1a2e;
+  --card-foreground: #e6ecf5;
+  --popover: #0e1a2e;
+  --popover-foreground: #e6ecf5;
+
+  --primary: #2563eb;
+  --primary-foreground: #ffffff;
+  --secondary: #16284a;
+  --secondary-foreground: #dbe6fb;
+  --muted: #13233d;
+  --muted-foreground: #9db0cb;
+  --accent: #16284a;
+  --accent-foreground: #e6ecf5;
+
+  --destructive: #ef4444;
+  --destructive-foreground: #ffffff;
+  --border: #1c2d4b;
+  --input: #263a5e;
+  --ring: #5b8def;
+
+  --brand: #5b8def;
+  --brand-foreground: #07101f;
+  --teal: #2dd4bf;
+  --teal-foreground: #05201d;
+  --success: #4ade80;
+  --warning: #fbbf24;
+
+  --success-soft: #0f2a1d;
+  --warning-soft: #2e2410;
+  --danger-soft: #331517;
+  --info-soft: #132446;
+  --teal-soft: #0c2b2a;
+
+  --chart-1: #5b8def;
+  --chart-2: #2dd4bf;
+  --chart-3: #93a8cc;
+  --chart-4: #fbbf24;
+  --chart-5: #a78bfa;
+  --chart-grid: #1c2d4b;
+
+  --sidebar: #060e1b;
+  --sidebar-foreground: #b6c4dc;
+  --sidebar-muted: #6f819e;
+  --sidebar-accent: rgb(255 255 255 / 0.06);
+  --sidebar-border: rgb(255 255 255 / 0.07);
+}
+
+@theme inline {
+  --font-sans: "Inter Variable", "IBM Plex Sans Arabic", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-destructive: var(--destructive);
+  --color-destructive-foreground: var(--destructive-foreground);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+
+  --color-brand: var(--brand);
+  --color-brand-foreground: var(--brand-foreground);
+  --color-teal: var(--teal);
+  --color-teal-foreground: var(--teal-foreground);
+  --color-success: var(--success);
+  --color-warning: var(--warning);
+  --color-success-soft: var(--success-soft);
+  --color-warning-soft: var(--warning-soft);
+  --color-danger-soft: var(--danger-soft);
+  --color-info-soft: var(--info-soft);
+  --color-teal-soft: var(--teal-soft);
+
+  --color-chart-1: var(--chart-1);
+  --color-chart-2: var(--chart-2);
+  --color-chart-3: var(--chart-3);
+  --color-chart-4: var(--chart-4);
+  --color-chart-5: var(--chart-5);
+
+  --color-sidebar: var(--sidebar);
+  --color-sidebar-foreground: var(--sidebar-foreground);
+  --color-sidebar-muted: var(--sidebar-muted);
+  --color-sidebar-accent: var(--sidebar-accent);
+  --color-sidebar-border: var(--sidebar-border);
+  --color-sidebar-ring: var(--sidebar-ring);
+
+  --radius-sm: calc(var(--radius) - 4px);
+  --radius-md: calc(var(--radius) - 2px);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) + 4px);
+
+  --shadow-card: 0 1px 2px rgb(15 23 42 / 0.04), 0 1px 3px rgb(15 23 42 / 0.05);
+  --shadow-pop: 0 8px 24px rgb(15 23 42 / 0.12), 0 2px 6px rgb(15 23 42 / 0.06);
+}
+
+@layer base {
+  * {
+    @apply border-border outline-ring/50;
+  }
+
+  html {
+    -webkit-text-size-adjust: 100%;
+    scroll-behavior: smooth;
+  }
+
+  body {
+    @apply bg-background text-foreground antialiased;
+    font-family: var(--font-sans);
+    font-feature-settings: "cv11", "ss01";
+  }
+
+  /* Arabic needs more line height and no letter-spacing tweaks to read well. */
+  html[lang="ar"] body {
+    line-height: 1.7;
+    font-feature-settings: normal;
+    letter-spacing: 0;
+  }
+
+  /* Dates, times, e-mail addresses, ids and numbers stay left-to-right inside RTL text. */
+  .ltr-isolate {
+    direction: ltr;
+    unicode-bidi: isolate;
+    display: inline-block;
+  }
+
+  /* Directional icons (arrows, chevrons) are mirrored in RTL. */
+  [dir="rtl"] .rtl-flip {
+    transform: scaleX(-1);
+  }
+
+  button,
+  [role="button"],
+  summary,
+  select {
+    cursor: pointer;
+  }
+
+  button:disabled,
+  [aria-disabled="true"] {
+    cursor: not-allowed;
+  }
+
+  ::selection {
+    background: color-mix(in oklab, var(--brand) 25%, transparent);
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    *,
+    *::before,
+    *::after {
+      animation-duration: 0.01ms !important;
+      animation-iteration-count: 1 !important;
+      transition-duration: 0.01ms !important;
+      scroll-behavior: auto !important;
+    }
+  }
+}
+
+/* thin, unobtrusive scrollbars */
+@layer utilities {
+  .scrollbar-thin {
+    scrollbar-width: thin;
+    scrollbar-color: color-mix(in oklab, var(--muted-foreground) 40%, transparent) transparent;
+  }
+}

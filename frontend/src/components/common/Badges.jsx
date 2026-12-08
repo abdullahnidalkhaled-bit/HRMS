@@ -1,0 +1,62 @@
+import { useTranslation } from 'react-i18next'
+import { cn } from '@/lib/utils'
+
+const tones = {
+  neutral: 'bg-muted text-muted-foreground',
+  success: 'bg-success-soft text-success',
+  warning: 'bg-warning-soft text-warning',
+  danger: 'bg-danger-soft text-destructive',
+  info: 'bg-info-soft text-brand',
+  teal: 'bg-teal-soft text-teal',
+  navy: 'bg-primary/10 text-primary dark:bg-primary/25 dark:text-foreground',
+}
+
+/** A compact status pill. The text is always present (colour is never the only signal). */
+export function Pill({ tone = 'neutral', dot = false, className, children }) {
+  return (
+    <span
+      className={cn(
+        'inline-flex items-center gap-1.5 whitespace-nowrap rounded-full px-2.5 py-0.5 text-xs font-medium',
+        tones[tone],
+        className,
+      )}
+    >
+      {dot && <span className="size-1.5 rounded-full bg-current" aria-hidden="true" />}
+      {children}
+    </span>
+  )
+}
+
+export function ActiveBadge({ active }) {
+  const { t } = useTranslation()
+  return (
+    <Pill tone={active ? 'success' : 'neutral'} dot>
+      {active ? t('common.active') : t('common.inactive')}
+    </Pill>
+  )
+}
+
+const roleTone = { ADMIN: 'navy', MANAGER: 'info', EMPLOYEE: 'neutral' }
+
+export function RoleBadge({ role }) {
+  const { t } = useTranslation()
+  return <Pill tone={roleTone[role] ?? 'neutral'}>{t(`roles.${role}`, { defaultValue: role })}</Pill>
+}
+
+/** Badges describing how an attendance session ended. */
+export function SessionBadges({ session }) {
+  const { t } = useTranslation()
+  const open = !session.checkOutAt
+  return (
+    <div className="flex flex-wrap items-center gap-1.5">
+      {open && (
+        <Pill tone="teal" dot>
+          {t('attendance.status.open')}
+        </Pill>
+      )}
+      {!open && !session.autoClosed && !session.correctedAt && <Pill tone="neutral">{t('attendance.status.closed')}</Pill>}
+      {session.autoClosed && <Pill tone="warning">{t('attendance.status.autoClosed')}</Pill>}
+      {session.correctedAt && <Pill tone="info">{t('attendance.status.corrected')}</Pill>}
+    </div>
+  )
+}
