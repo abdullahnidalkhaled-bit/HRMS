@@ -52,11 +52,13 @@ function errorHandler(err, req, res, next) {
   res.locals = res.locals ?? {};
   res.locals.errorClass = code;
 
-  // The response has already started: nothing can be written any more (a second write throws). Express' default handler
-  // closes the connection, which is the only honest way to tell the client that the answer is incomplete.
+  // The response has already started: nothing can be written any more (a second write throws). Closing the connection is the
+  // only honest way to tell the client that the answer is incomplete. It is done here, as Express' default handler would, because
+  // that handler also prints the error's stack, and its message, to stderr.
   if (res.headersSent) {
     log.error({ err: describeSafely(err), errorClass: code, headersSent: true }, "error after the response was started");
-    return next(err);
+    req?.socket?.destroy();
+    return;
   }
 
   // Never leak internals to the client, and never write the error's MESSAGE to the log (see safeError.js).

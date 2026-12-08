@@ -18,6 +18,10 @@ const unavailable = () => new AppError(503, "SERVICE_UNAVAILABLE", "Service temp
 // P1008 (operation timed out), P1017 (server closed the connection).
 const DATABASE_UNREACHABLE = new Set(["P1001", "P1002", "P1008", "P1017"]);
 
+// What Prisma reports (meta.error) for the two TIMEOUTS of an interactive transaction, both code P2028: it could not start
+// within maxWait, or it ran past its timeout.
+const TRANSACTION_TIMED_OUT = /Unable to start a transaction in the given time|expired transaction/;
+
 // Prisma errors are recognized by their `code` (a string like "P2002") or their `name`, never only by `instanceof`: the
 // same error arrives from a second copy of the client or from a transaction wrapper.
 function fromPrisma(err) {
@@ -34,6 +38,10 @@ function fromPrisma(err) {
       return unavailable();
     default:
   }
+  // P2028 is raised for several unrelated transaction failures. Only a transaction that timed out is temporary (the client
+  // may retry). One that is unknown or already committed or closed is a bug of ours and stays unexpected. The detail is only
+  // MATCHED here, never copied.
+  if (err.code === "P2028" && typeof err.meta?.error === "string" && TRANSACTION_TIMED_OUT.test(err.meta.error)) return unavailable();
   if (DATABASE_UNREACHABLE.has(err.code) || err.name === "PrismaClientInitializationError") return unavailable();
 
   // PostgreSQL reports ON DELETE RESTRICT as 23001 (restrict_violation), which Prisma does not map to P2003. The message

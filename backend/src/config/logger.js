@@ -34,6 +34,10 @@ function createLogger({ level = logLevel, destination } = {}) {
       base: { service: "hrms" },
       timestamp: pino.stdTimeFunctions.isoTime,
       redact: { paths: REDACT_PATHS, censor: "[redacted]" },
+      // Callers log `err: describeError(...)` (utils/safeError.js): a plain object that is already safe. pino's default `err`
+      // serializer rebuilds any object with a string `message` (the description of an AppError) as type "Object" with an empty
+      // stack. It is only needed for a real Error, which pino-http logs for every 5xx.
+      serializers: { err: (value) => (value instanceof Error ? pino.stdSerializers.err(value) : value) },
     },
     destination,
   );
