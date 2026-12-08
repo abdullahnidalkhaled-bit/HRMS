@@ -1,6 +1,12 @@
 require("dotenv").config();
 
 const os = require("node:os");
+const AppError = require("../utils/AppError");
+
+// A configuration error is text we wrote ourselves and never contains a secret value (it names the variable, and at most echoes a
+// setting that is not secret, like LOG_LEVEL). That makes it an AppError, the one kind of error whose message describeError() keeps,
+// so utils/processGuards.js can report WHAT is wrong when the process stops at startup. It is only ever thrown while this file loads.
+const configError = (message) => new AppError(500, "CONFIG_ERROR", message);
 
 const {
   JWT_SECRET,
@@ -11,12 +17,12 @@ const {
 } = process.env;
 
 if (!JWT_SECRET || JWT_SECRET.length < 32) {
-  throw new Error("JWT_SECRET is required and must be at least 32 characters");
+  throw configError("JWT_SECRET is required and must be at least 32 characters");
 }
 
 // Prisma would only complain at the first query, long after the server started listening.
 if (!DATABASE_URL || !/^postgres(?:ql)?:[/][/]/.test(DATABASE_URL)) {
-  throw new Error("DATABASE_URL is required and must be a postgresql:// URL (see .env.example)");
+  throw configError("DATABASE_URL is required and must be a postgresql:// URL (see .env.example)");
 }
 
 // Upper bound of the integers read from the environment (a signed 32-bit integer).
@@ -30,7 +36,7 @@ function parsePositiveInt(name, fallback, unit, max = MAX_INT) {
 
   const value = /^\d+(_\d+)*$/.test(raw) ? Number(raw.replace(/_/g, "")) : NaN;
   if (!Number.isSafeInteger(value) || value <= 0 || value > max) {
-    throw new Error(
+    throw configError(
       `${name} must be a positive integer${unit ? ` (${unit})` : ""} up to ${max}, got "${raw}"`,
     );
   }
@@ -56,7 +62,7 @@ const loginRateLimit = {
 };
 
 if (loginRateLimit.accountBackoffBaseSeconds > loginRateLimit.accountBackoffMaxSeconds) {
-  throw new Error("LOGIN_ACCOUNT_BACKOFF_BASE_SECONDS must not be larger than LOGIN_ACCOUNT_BACKOFF_MAX_SECONDS");
+  throw configError("LOGIN_ACCOUNT_BACKOFF_BASE_SECONDS must not be larger than LOGIN_ACCOUNT_BACKOFF_MAX_SECONDS");
 }
 
 // ---- Attendance policy ----------------------------------------------------------------------
@@ -69,7 +75,7 @@ const HOUR_MS = 60 * 60 * 1000;
 const staleAfterHours = parsePositiveInt("ATTENDANCE_STALE_AFTER_HOURS", 16, "hours", MAX_POLICY_HOURS);
 const autoCloseAfterHours = parsePositiveInt("ATTENDANCE_AUTO_CLOSE_AFTER_HOURS", 8, "hours", MAX_POLICY_HOURS);
 if (autoCloseAfterHours > staleAfterHours) {
-  throw new Error("ATTENDANCE_AUTO_CLOSE_AFTER_HOURS must not be larger than ATTENDANCE_STALE_AFTER_HOURS");
+  throw configError("ATTENDANCE_AUTO_CLOSE_AFTER_HOURS must not be larger than ATTENDANCE_STALE_AFTER_HOURS");
 }
 
 // ---- Tokens (SEC-2) ----------------------------------------------------------------------------
@@ -88,8 +94,8 @@ function parseSecretList(name) {
     .map((secret) => secret.trim())
     .filter(Boolean);
   for (const secret of secrets) {
-    if (secret.length < 32) throw new Error(`every secret in ${name} must be at least 32 characters`);
-    if (secret === JWT_SECRET) throw new Error(`${name} must not repeat the current JWT_SECRET`);
+    if (secret.length < 32) throw configError(`every secret in ${name} must be at least 32 characters`);
+    if (secret === JWT_SECRET) throw configError(`${name} must not repeat the current JWT_SECRET`);
   }
   return secrets;
 }
@@ -104,7 +110,7 @@ const jwt = {
 // scrypt memory = 128 * N * r bytes per hash (N = 2^log2N, r = 8): log2N 16 is 64 MiB. At most `concurrency`
 // hashes run at once and at most `queueLimit` wait; beyond that the request is answered 503 right away.
 const log2N = parsePositiveInt("PASSWORD_SCRYPT_LOG2_N", 16, "exponent", 17);
-if (log2N < 10) throw new Error(`PASSWORD_SCRYPT_LOG2_N must be between 10 and 17, got ${log2N}`);
+if (log2N < 10) throw configError(`PASSWORD_SCRYPT_LOG2_N must be between 10 and 17, got ${log2N}`);
 const passwordHashing = {
   log2N,
   concurrency: parsePositiveInt("PASSWORD_HASH_CONCURRENCY", Math.min(2, os.availableParallelism()), "hashes", 64),
@@ -114,7 +120,7 @@ const passwordHashing = {
 // ---- Password reset (SEC-6) ----------------------------------------------------------------------
 function parseMailTransport() {
   const raw = (process.env.MAIL_TRANSPORT ?? "").trim() || "none"; // blank = the default, like every other setting
-  if (raw !== "none" && raw !== "console") throw new Error(`MAIL_TRANSPORT must be "none" or "console", got "${raw}"`);
+  if (raw !== "none" && raw !== "console") throw configError(`MAIL_TRANSPORT must be "none" or "console", got "${raw}"`);
   return raw;
 }
 
@@ -125,9 +131,9 @@ function parseResetUrl() {
   try {
     url = new URL(raw);
   } catch {
-    throw new Error("PASSWORD_RESET_URL must be an absolute http(s) URL");
+    throw configError("PASSWORD_RESET_URL must be an absolute http(s) URL");
   }
-  if (!["http:", "https:"].includes(url.protocol)) throw new Error("PASSWORD_RESET_URL must be an absolute http(s) URL");
+  if (!["http:", "https:"].includes(url.protocol)) throw configError("PASSWORD_RESET_URL must be an absolute http(s) URL");
 
   return raw;
 }
@@ -154,7 +160,7 @@ const LOG_LEVELS = ["fatal", "error", "warn", "info", "debug", "trace", "silent"
 function parseLogLevel() {
   const raw = (process.env.LOG_LEVEL ?? "").trim();
   if (raw === "") return "info";
-  if (!LOG_LEVELS.includes(raw)) throw new Error(`LOG_LEVEL must be one of ${LOG_LEVELS.join(", ")}, got "${raw}"`);
+  if (!LOG_LEVELS.includes(raw)) throw configError(`LOG_LEVEL must be one of ${LOG_LEVELS.join(", ")}, got "${raw}"`);
   return raw;
 }
 
@@ -170,7 +176,7 @@ function parseTimezone(name, fallback) {
     if (!looksIana) throw new Error("not an IANA name");
     new Intl.DateTimeFormat("en-US", { timeZone: raw });
   } catch {
-    throw new Error(`${name} must be an IANA time zone such as "Asia/Riyadh" or "UTC", got "${raw}"`);
+    throw configError(`${name} must be an IANA time zone such as "Asia/Riyadh" or "UTC", got "${raw}"`);
   }
   return raw;
 }

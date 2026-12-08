@@ -219,6 +219,13 @@ Query strings, headers and bodies are not logged; `authorization`, `cookie`, `pa
 as a second layer. Errors are logged by type, code and stack frames only: **a Prisma error message contains the query and
 its arguments (e-mail addresses, names) and is never written to the log or the response.**
 
+**Fatal errors.** An error that escapes every handler (an exception thrown from a timer or an event callback, a rejected promise nobody
+awaited, an invalid configuration while the server starts) ends the process with exit code `1` after **one** JSON line: `level` 60,
+`origin`, and the error's type, code and stack frames, never its message (a configuration error also says what is wrong). The process never
+carries on after such an error, because its state is unknown, and nothing is awaited on the way out: PostgreSQL rolls back the transactions
+that were open. The line goes to stdout for the server and to stderr for the jobs. Nothing restarts the server by itself: run it under a
+process supervisor. `npm test` checks this behavior (`src/utils/processGuards.js`).
+
 **Request ids.** Every response carries `x-request-id`. A well-formed id sent by a gateway (8 to 128 characters of
 `A-Za-z0-9._-`) is kept, otherwise one is generated. The same id is in every log line of the request and in the audit rows it
 writes, so a user's "request id: …" leads to everything that happened.

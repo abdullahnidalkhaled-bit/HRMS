@@ -1,3 +1,6 @@
+// First, before anything that can fail while loading (the configuration, the logger, the app): see utils/processGuards.js.
+require("./utils/processGuards").installProcessGuards({ fd: 1 }); // stdout, where the log lines of the server go
+
 const { port } = require("./config/env");
 const { logger } = require("./config/logger");
 const { describeError } = require("./utils/safeError");
