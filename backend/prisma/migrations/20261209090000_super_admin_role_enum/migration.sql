@@ -1,0 +1,16 @@
+-- Phase 1, migration 1 of 6: the SUPER_ADMIN value of the Role enum (a structural prerequisite only).
+--
+-- WHY IT IS ALONE IN ITS FILE. PostgreSQL refuses to USE a newly added enum value in the transaction that added it
+-- (ERROR 55P04: unsafe use of new value). Prisma applies a migration file as one unit, so the constraint that mentions
+-- 'SUPER_ADMIN' (user_role_organization_checks) lives in a LATER migration, after this one has been committed.
+--
+-- WHAT IT DOES NOT DO. Nothing in the application can create or authenticate a SUPER_ADMIN yet: users.schemas.js still
+-- accepts three roles, and the SUPER_ADMIN bootstrap and authorization are Phase 2. This only lets the database model
+-- (and the later CHECK constraint) know the role.
+--
+-- BEFORE 'ADMIN' keeps the enum in the order of the approved role model (SUPER_ADMIN, ADMIN, MANAGER, EMPLOYEE).
+-- IF NOT EXISTS makes a repeated run harmless. Existing rows and values are untouched.
+--
+-- Recovery: an enum value cannot be removed in PostgreSQL. An unused value is harmless; restoring the pre-Phase-1 state means
+-- restoring the backup taken before the Phase 1 migrations (see README, "Migrating to the multi-organization foundation").
+ALTER TYPE "Role" ADD VALUE IF NOT EXISTS 'SUPER_ADMIN' BEFORE 'ADMIN';

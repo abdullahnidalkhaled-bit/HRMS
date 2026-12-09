@@ -3,12 +3,17 @@
 // It applies the SAME rules as creating a user through the API: the e-mail address is trimmed and lower-cased (so the
 // administrator can log in with it), and the password must meet the password policy. A weak or missing password stops
 // the seed with an explanation and a non-zero exit code. Neither the password nor its hash is ever printed.
+//
+// An ADMIN belongs to an Organization (and to no unit). The seed uses the installation's Organization; on a new database,
+// where none exists yet, it creates one together with its first unit (an Organization always has a unit). A database with
+// several Organizations is refused: the seed must not choose one (the SUPER_ADMIN bootstrap of a later phase replaces this).
 require("dotenv").config();
 
 async function main() {
   // required here, not at the top, so a configuration error (no JWT_SECRET...) is reported like any other failure
   const prisma = require("../src/config/db");
   const { hashPassword } = require("../src/utils/password");
+  const { ensureInstallationOrganization } = require("../src/utils/organization");
   const { emailField, passwordPolicy } = require("../src/modules/users/users.schemas");
 
   try {
@@ -25,6 +30,7 @@ async function main() {
       throw new Error(`SEED_ADMIN_PASSWORD does not meet the password policy (${rules})`);
     }
 
+    const organizationId = await ensureInstallationOrganization(prisma);
     const admin = await prisma.user.upsert({
       where: { email: email.data },
       update: {},
@@ -33,6 +39,7 @@ async function main() {
         email: email.data,
         passwordHash: await hashPassword(password.data),
         role: "ADMIN",
+        organizationId,
       },
       select: { role: true },
     });

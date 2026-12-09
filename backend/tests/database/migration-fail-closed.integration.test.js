@@ -1,0 +1,146 @@
+// The Phase 1 migrations FAIL CLOSED: when the existing data would break a new rule they stop with an explanation and change
+// NOTHING - they never rename, delete, deactivate, assign or guess to make the rule fit.
+//
+// Each scenario runs the SQL of one migration, atomically, against a database whose data is deliberately wrong (through
+// `prisma db execute`, the same engine that applies migrations), proves the refusal and that nothing was left behind, repairs the
+// data, and lets the real `migrate deploy` carry on. Needs TEST_DATABASE_URL (see README, "Testing").
+const { describe, test, before, after } = require("node:test");
+const assert = require("node:assert/strict");
+const { spawnSync } = require("node:child_process");
+const fs = require("node:fs");
+const path = require("node:path");
+const h = require("../support/db");
+const { BASELINE, insertUnit, insertUser } = require("../support/legacy");
+
+const [ENUM, BACKFILL, INTEGRITY, ROLE_CHECKS, REQUIRES_UNIT, ATTENDANCE] = [
+  "20261209090000_super_admin_role_enum",
+  "20261209090100_organization_model_and_backfill",
+  "20261209090200_organization_referential_integrity",
+  "20261209090300_user_role_organization_checks",
+  "20261209090400_organization_requires_unit",
+  "20261209090500_attendance_snapshots_and_one_session_per_workdate",
+];
+
+const PRISMA_CLI = path.join(h.ROOT, "node_modules", "prisma", "build", "index.js");
+const migrationSql = (name) => fs.readFileSync(path.join(h.ROOT, "prisma", "migrations", name, "migration.sql"), "utf8");
+
+// Runs a script atomically (one implicit transaction, like a migration file) through the Prisma CLI. Never throws.
+function runScript(sqlText) {
+  const result = spawnSync(process.execPath, [PRISMA_CLI, "db", "execute", "--stdin", "--schema", path.join(h.ROOT, "prisma", "schema.prisma")], {
+    cwd: h.ROOT,
+    env: process.env,
+    input: sqlText,
+    encoding: "utf8",
+    timeout: 120_000,
+  });
+  return { ok: result.status === 0, output: `${result.stdout}\n${result.stderr}` };
+}
+
+const tableExists = async (name) => (await h.sql(`SELECT to_regclass(quote_ident($1)) IS NOT NULL AS found`, name))[0].found;
+const columnExists = async (table, column) =>
+  (await h.sql(`SELECT count(*)::int AS n FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = $1 AND column_name = $2`, table, column))[0].n === 1;
+const constraintExists = async (name) => (await h.sql(`SELECT count(*)::int AS n FROM pg_constraint WHERE connamespace = current_schema()::regnamespace AND conname = $1`, name))[0].n === 1;
+const triggerExists = async (name) =>
+  (await h.sql(`SELECT count(*)::int AS n FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid WHERE NOT t.tgisinternal AND t.tgname = $1 AND c.relnamespace = current_schema()::regnamespace`, name))[0].n === 1;
+
+describe("the Phase 1 migrations fail closed on data that breaks a new rule", () => {
+  let unit;
+  let admin;
+  let organizationId;
+
+  before(async () => {
+    await h.start({ staged: true, app: false });
+    h.ctx.staged.through(BASELINE);
+    h.ctx.staged.through(ENUM); // so the later migrations can name 'SUPER_ADMIN'
+  });
+  after(() => h.stop());
+
+  test("1. users but NO organizational unit: the default Organization is not created, nothing is invented", async () => {
+    admin = await insertUser("ADMIN", "Lonely Admin", null, true);
+
+    const result = runScript(migrationSql(BACKFILL));
+    assert.equal(result.ok, false, "the migration must refuse");
+    assert.match(result.output, /users but no organizational unit/);
+    assert.match(result.output, /Create the first organizational unit and run the migration again/);
+
+    assert.equal(await tableExists("Organization"), false, "the Organization table was not created");
+    assert.equal(await columnExists("User", "organizationId"), false, "the transaction was rolled back as a whole");
+
+    // repair: the operator creates the first unit; the real deploy then succeeds
+    unit = await insertUnit("First unit", null);
+    assert.deepEqual(h.ctx.staged.through(INTEGRITY), [BACKFILL, INTEGRITY]);
+    [{ id: organizationId }] = await h.sql(`SELECT "id" FROM "Organization"`);
+    const [{ n }] = await h.sql(`SELECT count(*)::int AS n FROM "User" WHERE "organizationId" = $1`, organizationId);
+    assert.equal(n, 1, "after the repair the user was assigned to the default Organization");
+  });
+
+  test("2. accounts that break the role / organization / unit rule: the migration lists COUNTS (no names or e-mails) and changes nothing", async () => {
+    // an ADMIN that has a unit, and an ACTIVE employee without one: both existed legally before Phase 1
+    const adminWithUnit = await insertUser("ADMIN", "Secret Admin Name", unit, true);
+    const activeNoUnit = await insertUser("EMPLOYEE", "Secret Employee Name", null, true);
+    await h.exec(`UPDATE "User" SET "organizationId" = $1 WHERE "organizationId" IS NULL`, organizationId); // as the backfill would for rows added meanwhile
+
+    const result = runScript(migrationSql(ROLE_CHECKS));
+    assert.equal(result.ok, false);
+    assert.match(result.output, /ADMIN with an organizational unit: 1/);
+    assert.match(result.output, /active MANAGER or EMPLOYEE without a unit: 1/);
+    assert.match(result.output, /Fix those accounts and run the migration again/);
+    assert.doesNotMatch(result.output, /Secret Admin Name|Secret Employee Name|@hr\.test/, "no personal data in the message");
+
+    assert.equal(await constraintExists("User_role_organization_unit_check"), false, "no constraint was added");
+    const [{ stillThere }] = await h.sql(`SELECT count(*)::int AS "stillThere" FROM "User" WHERE "id" IN ($1, $2)`, adminWithUnit, activeNoUnit);
+    assert.equal(stillThere, 2, "the offending accounts were not edited, deactivated or deleted");
+    const [row] = await h.sql(`SELECT "orgUnitId", "isActive" FROM "User" WHERE "id" = $1`, activeNoUnit);
+    assert.deepEqual({ ...row }, { orgUnitId: null, isActive: true });
+
+    // repair (by the operator): the real deploy then succeeds
+    await h.exec(`UPDATE "User" SET "orgUnitId" = NULL WHERE "id" = $1`, adminWithUnit);
+    await h.exec(`UPDATE "User" SET "isActive" = false WHERE "id" = $1`, activeNoUnit);
+    assert.deepEqual(h.ctx.staged.through(ROLE_CHECKS), [ROLE_CHECKS]);
+    assert.equal(await constraintExists("User_role_organization_unit_check"), true);
+  });
+
+  test("3. an Organization that has no unit: the 'requires a unit' triggers are not created", async () => {
+    await h.exec(`INSERT INTO "Organization" ("id", "name", "updatedAt") VALUES ('empty-org', 'Empty organization', now())`); // possible: the trigger does not exist yet
+
+    const result = runScript(migrationSql(REQUIRES_UNIT));
+    assert.equal(result.ok, false);
+    assert.match(result.output, /1 organization\(s\) have no unit/);
+    assert.equal(await triggerExists("Organization_requires_unit"), false);
+    assert.equal(await triggerExists("OrgUnit_organization_keeps_unit"), false);
+    const [{ n }] = await h.sql(`SELECT count(*)::int AS n FROM pg_proc WHERE proname = 'organization_requires_unit' AND pronamespace = current_schema()::regnamespace`);
+    assert.equal(n, 0, "the trigger functions were rolled back with the rest");
+
+    await h.exec(`DELETE FROM "Organization" WHERE "id" = 'empty-org'`);
+    assert.deepEqual(h.ctx.staged.through(REQUIRES_UNIT), [REQUIRES_UNIT]);
+    assert.equal(await triggerExists("Organization_requires_unit"), true);
+  });
+
+  test("4. attendance history that was NOT computed in UTC: the time-zone snapshot is refused, nothing is guessed", async () => {
+    // a session whose workDate differs from the UTC date of its check-in: the signature of a non-UTC installation time zone
+    await h.exec(
+      `INSERT INTO "Attendance" ("id", "userId", "workDate", "checkInAt", "checkOutAt", "createdAt")
+       VALUES ('non-utc-session', $1, '2026-12-02', '2026-12-01 22:30', '2026-12-01 23:30', '2026-12-01 22:30')`,
+      admin,
+    );
+
+    const result = runScript(migrationSql(ATTENDANCE));
+    assert.equal(result.ok, false);
+    assert.match(result.output, /1 attendance row\(s\) have a workDate that differs from the UTC date of their check-in/);
+    assert.match(result.output, /Decide the historical time zone before migrating/);
+
+    for (const column of ["organizationId", "orgUnitId", "timeZoneSnapshot", "legacyMultiSessionExempt"]) {
+      assert.equal(await columnExists("Attendance", column), false, `${column} was not added`);
+    }
+    const [row] = await h.sql(`SELECT "workDate"::text AS "workDate" FROM "Attendance" WHERE "id" = 'non-utc-session'`);
+    assert.equal(row.workDate, "2026-12-02", "the historical workDate is untouched (never recalculated)");
+  });
+
+  test("5. once the data is consistent, the real deploy completes and the schema is the full Phase 1 schema", async () => {
+    await h.exec(`DELETE FROM "Attendance" WHERE "id" = 'non-utc-session'`);
+    assert.deepEqual(h.ctx.staged.through(ATTENDANCE), [ATTENDANCE]);
+    assert.equal(await columnExists("Attendance", "legacyMultiSessionExempt"), true);
+    const recorded = await h.sql("SELECT migration_name FROM _prisma_migrations WHERE finished_at IS NOT NULL ORDER BY started_at");
+    assert.deepEqual(recorded.map((r) => r.migration_name), h.migrationNames());
+  });
+});

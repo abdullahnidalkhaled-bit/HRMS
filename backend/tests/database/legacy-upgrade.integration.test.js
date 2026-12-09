@@ -1,0 +1,356 @@
+// Phase 1 acceptance: a LEGACY installation (the five original migrations applied, data shaped like the real installation, see
+// tests/support/legacy.js) is upgraded by the Phase 1 migrations, exactly as `prisma migrate deploy` does it.
+//
+// It proves, against a real PostgreSQL: no historical value changed, every row survived, the default Organization represents the
+// installation, the legacy exceptions (inactive accounts without a unit, duplicated user-days) are preserved, and the new rules are
+// enforced for NEW data by the database itself - including under concurrency. Needs TEST_DATABASE_URL (see README, "Testing").
+const { describe, test, before, after } = require("node:test");
+const assert = require("node:assert/strict");
+const h = require("../support/db");
+const { BASELINE, D1, D2, D3, seedLegacyInstallation, fingerprint } = require("../support/legacy");
+
+// The columns of the unique indexes, as PostgreSQL reports them in a violation (see failure() in tests/support/db.js).
+const WORKDATE_KEY = '"userId", "workDate"';
+const OPEN_SESSION_KEY = '"userId"';
+
+const PHASE_1 = [
+  "20261209090000_super_admin_role_enum",
+  "20261209090100_organization_model_and_backfill",
+  "20261209090200_organization_referential_integrity",
+  "20261209090300_user_role_organization_checks",
+  "20261209090400_organization_requires_unit",
+  "20261209090500_attendance_snapshots_and_one_session_per_workdate",
+];
+
+// A NEW session, written the way the attendance service writes it (closed here, so only the work-date rule can refuse it).
+const insertNewSession = (userId, checkIn, checkOut, { autoClosed = false } = {}) =>
+  h.exec(
+    `INSERT INTO "Attendance" ("id", "userId", "workDate", "checkInAt", "checkOutAt", "autoClosed", "createdAt")
+     VALUES (gen_random_uuid()::text, $1, ($2::timestamp)::date, $2::timestamp, $3::timestamp, $4, $2::timestamp)`,
+    userId,
+    checkIn,
+    checkOut,
+    autoClosed,
+  );
+
+describe("upgrading a legacy installation to the Phase 1 foundation", () => {
+  let legacy;
+  let fingerprintBefore;
+  let fingerprintAfter;
+  let baselineEnum;
+  let baselineTables;
+  let applied;
+
+  before(async () => {
+    await h.start({ staged: true, app: false });
+
+    // 1. the OLD database: the five original migrations only
+    h.ctx.staged.through(BASELINE);
+    baselineEnum = (await h.sql(`SELECT unnest(enum_range(NULL::"Role"))::text AS v`)).map((r) => r.v);
+    baselineTables = (await h.sql(`SELECT table_name FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = 'Organization'`)).length;
+    legacy = await seedLegacyInstallation();
+    fingerprintBefore = await fingerprint();
+
+    // 2. the upgrade: every migration after the baseline
+    applied = h.ctx.staged.through(h.migrationNames().at(-1));
+    fingerprintAfter = await fingerprint();
+  });
+  after(() => h.stop());
+
+  describe("migrations", () => {
+    test("the baseline was the pre-Phase-1 database", () => {
+      assert.deepEqual(baselineEnum, ["ADMIN", "MANAGER", "EMPLOYEE"]);
+      assert.equal(baselineTables, 0, "there was no Organization table before Phase 1");
+      assert.equal(legacy.expected.users, 12);
+    });
+
+    test("exactly the six Phase 1 migrations were applied, in order, and the five originals were not touched", async () => {
+      assert.deepEqual(applied, PHASE_1);
+      const recorded = await h.sql("SELECT migration_name, finished_at IS NOT NULL AS done, rolled_back_at IS NOT NULL AS rolled_back FROM _prisma_migrations ORDER BY started_at");
+      assert.deepEqual(recorded.map((r) => r.migration_name), h.migrationNames());
+      assert.ok(recorded.every((r) => r.done && !r.rolled_back));
+    });
+
+    test("the Role enum gained SUPER_ADMIN, in the order of the approved role model", async () => {
+      const values = (await h.sql(`SELECT unnest(enum_range(NULL::"Role"))::text AS v`)).map((r) => r.v);
+      assert.deepEqual(values, ["SUPER_ADMIN", "ADMIN", "MANAGER", "EMPLOYEE"]);
+    });
+
+    test("the expected indexes, constraints and triggers exist, and the old global root-name index is gone", async () => {
+      const indexes = (await h.sql("SELECT indexname FROM pg_indexes WHERE schemaname = current_schema()")).map((r) => r.indexname);
+      for (const name of [
+        "Attendance_one_open_per_user",
+        "Attendance_one_session_per_workdate",
+        "OrgUnit_org_root_name_ci",
+        "OrgUnit_sibling_name_ci",
+        "OrgUnit_id_organizationId_key",
+        "OrgUnit_organizationId_idx",
+        "User_organizationId_idx",
+        "User_email_key",
+      ]) {
+        assert.ok(indexes.includes(name), `missing index ${name}`);
+      }
+      assert.ok(!indexes.includes("OrgUnit_root_name_ci"), "the global root-name index must have been replaced");
+
+      const constraints = (await h.sql("SELECT conname FROM pg_constraint WHERE connamespace = current_schema()::regnamespace")).map((r) => r.conname);
+      for (const name of [
+        "Attendance_checkout_after_checkin",
+        "Attendance_auto_closed_has_checkout",
+        "User_role_organization_unit_check",
+        "OrgUnit_parent_same_organization_fkey",
+        "User_unit_same_organization_fkey",
+        "Attendance_unit_same_organization_fkey",
+        "OrgUnit_organizationId_fkey",
+        "User_organizationId_fkey",
+        "Attendance_organizationId_fkey",
+        "AuditLog_organizationId_fkey",
+        // the original single-column foreign keys stay: the composite ones are ADDED, nothing is weakened
+        "OrgUnit_parentId_fkey",
+        "User_orgUnitId_fkey",
+      ]) {
+        assert.ok(constraints.includes(name), `missing constraint ${name}`);
+      }
+
+      const triggers = (
+        await h.sql(`SELECT t.tgname FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid WHERE NOT t.tgisinternal AND c.relnamespace = current_schema()::regnamespace`)
+      ).map((r) => r.tgname);
+      for (const name of ["AuditLog_append_only", "Organization_requires_unit", "OrgUnit_organization_keeps_unit", "Attendance_legacy_exemption_guard"]) {
+        assert.ok(triggers.includes(name), `missing trigger ${name}`);
+      }
+    });
+  });
+
+  describe("legacy data preservation", () => {
+    test("every row of every table survived, and every HISTORICAL column is byte for byte the same", () => {
+      assert.deepEqual(fingerprintAfter.users, fingerprintBefore.users);
+      assert.deepEqual(fingerprintAfter.units, fingerprintBefore.units);
+      assert.deepEqual(fingerprintAfter.attendance, fingerprintBefore.attendance);
+      assert.deepEqual(fingerprintAfter.audit, fingerprintBefore.audit);
+      assert.equal(fingerprintAfter.users.count, legacy.expected.users);
+      assert.equal(fingerprintAfter.units.count, legacy.expected.units);
+      assert.equal(fingerprintAfter.attendance.count, legacy.expected.sessions);
+      assert.equal(fingerprintAfter.audit.count, legacy.expected.audit);
+    });
+
+    test("one default Organization represents the installation, active, and every user and unit belongs to it", async () => {
+      const organizations = await h.sql(`SELECT "id", "name", "isActive" FROM "Organization"`);
+      assert.equal(organizations.length, 1);
+      assert.equal(organizations[0].name, "Default Organization");
+      assert.equal(organizations[0].isActive, true);
+      const id = organizations[0].id;
+
+      const [{ users }] = await h.sql(`SELECT count(*) FILTER (WHERE "organizationId" = $1)::int AS users FROM "User"`, id);
+      const [{ units, inactive }] = await h.sql(`SELECT count(*) FILTER (WHERE "organizationId" = $1)::int AS units, count(*) FILTER (WHERE NOT "isActive")::int AS inactive FROM "OrgUnit"`, id);
+      assert.equal(users, legacy.expected.users);
+      assert.equal(units, legacy.expected.units);
+      assert.equal(inactive, 0, "every existing unit is active after the migration");
+    });
+
+    test("the unit hierarchy is untouched: two roots, the same parents", async () => {
+      const [{ roots }] = await h.sql(`SELECT count(*) FILTER (WHERE "parentId" IS NULL)::int AS roots FROM "OrgUnit"`);
+      assert.equal(roots, legacy.expected.rootUnits);
+      const [sales] = await h.sql(`SELECT "parentId" FROM "OrgUnit" WHERE "id" = $1`, legacy.units.sales);
+      assert.equal(sales.parentId, legacy.units.hq);
+    });
+
+    test("the six legacy inactive MANAGER / EMPLOYEE accounts without a unit are preserved exactly as they were", async () => {
+      const rows = await h.sql(`SELECT "role"::text AS role, "isActive", "orgUnitId" FROM "User" WHERE "role" IN ('MANAGER', 'EMPLOYEE') AND "orgUnitId" IS NULL`);
+      assert.equal(rows.length, legacy.expected.inactiveWithoutUnit);
+      assert.ok(rows.every((r) => r.isActive === false), "none of them was re-activated or assigned a unit");
+      const [{ admins }] = await h.sql(`SELECT count(*)::int AS admins FROM "User" WHERE "role" = 'ADMIN' AND "orgUnitId" IS NULL AND "organizationId" IS NOT NULL`);
+      assert.equal(admins, 1);
+    });
+
+    test("historical AuditLog rows are unchanged, keep a NULL organization, and the append-only trigger still refuses changes", async () => {
+      const [{ withOrganization }] = await h.sql(`SELECT count("organizationId")::int AS "withOrganization" FROM "AuditLog"`);
+      assert.equal(withOrganization, 0, "old audit rows were not rewritten");
+
+      const [trigger] = await h.sql(`SELECT t.tgenabled::text AS enabled FROM pg_trigger t WHERE t.tgname = 'AuditLog_append_only' AND t.tgrelid = '"AuditLog"'::regclass`);
+      assert.equal(trigger.enabled, "O", "the trigger is enabled");
+
+      const update = await h.failure(h.exec(`UPDATE "AuditLog" SET "action" = 'TAMPERED'`));
+      assert.equal(update?.code, "42501");
+      assert.match(update.message, /append-only/);
+      const remove = await h.failure(h.exec(`DELETE FROM "AuditLog"`));
+      assert.equal(remove?.code, "42501");
+      assert.deepEqual((await fingerprint()).audit, fingerprintBefore.audit);
+    });
+  });
+
+  describe("attendance snapshots and legacy duplicates", () => {
+    test("organization and time-zone snapshots are backfilled exactly; the historical unit is unknown (NULL), not guessed", async () => {
+      const [org] = await h.sql(`SELECT "id" FROM "Organization"`);
+      const [row] = await h.sql(
+        `SELECT count(*)::int AS total,
+                count(*) FILTER (WHERE "organizationId" = $1)::int AS in_default_org,
+                count(*) FILTER (WHERE "timeZoneSnapshot" = 'UTC')::int AS utc,
+                count("orgUnitId")::int AS with_unit
+           FROM "Attendance"`,
+        org.id,
+      );
+      assert.equal(row.total, legacy.expected.sessions);
+      assert.equal(row.in_default_org, legacy.expected.sessions);
+      assert.equal(row.utc, legacy.expected.sessions);
+      assert.equal(row.with_unit, 0);
+    });
+
+    test("every duplicated user-day kept ALL its rows: six groups, the largest with nine sessions", async () => {
+      const groups = await h.sql(`SELECT count(*)::int AS n FROM "Attendance" GROUP BY "userId", "workDate" HAVING count(*) > 1 ORDER BY 1`);
+      assert.equal(groups.length, legacy.expected.duplicatedUserDays);
+      assert.deepEqual(groups.map((g) => g.n), [2, 2, 2, 2, 3, 9]);
+      assert.equal(groups.at(-1).n, legacy.expected.largestDuplicatedUserDay);
+    });
+
+    test("each duplicated user-day has exactly ONE canonical (non-exempt) row, the earliest; only the extra historical rows are exempt", async () => {
+      const [{ exempt }] = await h.sql(`SELECT count(*) FILTER (WHERE "legacyMultiSessionExempt")::int AS exempt FROM "Attendance"`);
+      assert.equal(exempt, legacy.expected.exemptSessions);
+
+      const canonical = await h.sql(
+        `SELECT a."userId", a."workDate", count(*) FILTER (WHERE NOT a."legacyMultiSessionExempt")::int AS canonical,
+                (SELECT c."id" FROM "Attendance" c WHERE c."userId" = a."userId" AND c."workDate" = a."workDate" AND NOT c."legacyMultiSessionExempt") AS canonical_id,
+                (SELECT f."id" FROM "Attendance" f WHERE f."userId" = a."userId" AND f."workDate" = a."workDate" ORDER BY f."checkInAt" LIMIT 1) AS earliest_id
+           FROM "Attendance" a GROUP BY a."userId", a."workDate" ORDER BY 1, 2`,
+      );
+      assert.equal(canonical.length, 6 + 8 + 0, "14 user-days in the fixture: 6 duplicated and 8 single");
+      for (const day of canonical) {
+        assert.equal(day.canonical, 1, "exactly one non-exempt row per user and work date");
+        assert.equal(day.canonical_id, day.earliest_id, "the canonical row is the first session of the day");
+      }
+    });
+
+    test("auto-closed and corrected flags, and every historical value of every session, are unchanged", async () => {
+      const [auto] = await h.sql(`SELECT "autoClosed" FROM "Attendance" WHERE "id" = $1`, legacy.autoClosedSession);
+      const [corrected] = await h.sql(`SELECT "correctedAt" IS NOT NULL AS corrected FROM "Attendance" WHERE "id" = $1`, legacy.correctedSession);
+      assert.equal(auto.autoClosed, true);
+      assert.equal(corrected.corrected, true);
+      assert.deepEqual((await fingerprint()).attendance, fingerprintBefore.attendance);
+    });
+
+    test("the migration did not recalculate workDate: it is still the UTC date of each check-in", async () => {
+      const [{ differing }] = await h.sql(`SELECT count(*)::int AS differing FROM "Attendance" WHERE "workDate" <> ("checkInAt")::date`);
+      assert.equal(differing, 0);
+    });
+
+    test("a NEW session is refused for a user-day that already has the canonical row (one with nine legacy sessions)", async () => {
+      const error = await h.failure(insertNewSession(legacy.users.e1, `${D1} 20:00:00`, `${D1} 21:00:00`));
+      assert.equal(error?.code, "23505");
+      assert.equal(error.key, WORKDATE_KEY);
+      const [{ n }] = await h.sql(`SELECT count(*)::int AS n FROM "Attendance" WHERE "userId" = $1 AND "workDate" = $2::date`, legacy.users.e1, D1);
+      assert.equal(n, 9, "the refused insert left no trace");
+    });
+
+    test("a legacy duplicate does not open a door: a user-day with a single historical row refuses a new session too", async () => {
+      const error = await h.failure(insertNewSession(legacy.users.e3, `${D2} 15:00:00`, `${D2} 16:00:00`));
+      assert.equal(error?.code, "23505");
+      assert.equal(error.key, WORKDATE_KEY);
+    });
+
+    test("a new session is refused for a work date even if the first one is closed, or was closed automatically", async () => {
+      const user = legacy.users.manager;
+      await insertNewSession(user, "2026-12-10 09:00:00", "2026-12-10 10:00:00"); // the first session of the day: accepted, closed
+      const second = await h.failure(insertNewSession(user, "2026-12-10 12:00:00", "2026-12-10 13:00:00"));
+      assert.equal(second?.key, WORKDATE_KEY);
+
+      await insertNewSession(user, "2026-12-11 09:00:00", "2026-12-11 17:00:00", { autoClosed: true }); // closed by the system
+      const afterAuto = await h.failure(insertNewSession(user, "2026-12-11 18:00:00", "2026-12-11 19:00:00"));
+      assert.equal(afterAuto?.key, WORKDATE_KEY);
+    });
+
+    test("a different work date is unaffected: the rule is per user and per day", async () => {
+      assert.equal(await h.failure(insertNewSession(legacy.users.e2, "2026-12-12 09:00:00", "2026-12-12 10:00:00")), null);
+      assert.equal(await h.failure(insertNewSession(legacy.users.e3, "2026-12-12 09:00:00", "2026-12-12 10:00:00")), null, "another user, same day");
+    });
+
+    test("CONCURRENT attempts to create the new session of one user and day: exactly one wins", async () => {
+      const user = legacy.users.inactiveWithUnit;
+      const attempts = Array.from({ length: 8 }, (_, n) => insertNewSession(user, `2026-12-13 ${String(8 + n).padStart(2, "0")}:00:00`, `2026-12-13 ${String(8 + n).padStart(2, "0")}:30:00`));
+      const results = await Promise.allSettled(attempts);
+      assert.equal(results.filter((r) => r.status === "fulfilled").length, 1);
+      const refused = results.filter((r) => r.status === "rejected");
+      assert.equal(refused.length, 7);
+      assert.ok(refused.every((r) => r.reason.meta?.code === "23505"), "every other attempt hit the unique index");
+      const [{ n }] = await h.sql(`SELECT count(*)::int AS n FROM "Attendance" WHERE "userId" = $1 AND "workDate" = '2026-12-13'::date`, user);
+      assert.equal(n, 1);
+    });
+
+    test("the existing one-open-session rule still holds", async () => {
+      // e1 already has an open session (2026-12-03): a second OPEN session on another day is refused by its own index.
+      const error = await h.failure(
+        h.exec(`INSERT INTO "Attendance" ("id", "userId", "workDate", "checkInAt", "createdAt") VALUES (gen_random_uuid()::text, $1, '2026-12-20', '2026-12-20 09:00', '2026-12-20 09:00')`, legacy.users.e1),
+      );
+      assert.equal(error?.code, "23505");
+      assert.equal(error.key, OPEN_SESSION_KEY);
+    });
+
+    test("the legacy marker cannot be used to bypass the rule: not on new rows, not by changing an existing one", async () => {
+      const onInsert = await h.failure(
+        h.exec(
+          `INSERT INTO "Attendance" ("id", "userId", "workDate", "checkInAt", "checkOutAt", "createdAt", "legacyMultiSessionExempt")
+           VALUES (gen_random_uuid()::text, $1, '2026-12-01', '2026-12-01 21:00', '2026-12-01 22:00', '2026-12-01 21:00', true)`,
+          legacy.users.e1,
+        ),
+      );
+      assert.equal(onInsert?.code, "42501");
+      assert.match(onInsert.message, /reserved for historical rows/);
+
+      const [exempt] = await h.sql(`SELECT "id" FROM "Attendance" WHERE "legacyMultiSessionExempt" LIMIT 1`);
+      const flip = await h.failure(h.exec(`UPDATE "Attendance" SET "legacyMultiSessionExempt" = false WHERE "id" = $1`, exempt.id));
+      assert.equal(flip?.code, "42501");
+      const [canonical] = await h.sql(`SELECT "id" FROM "Attendance" WHERE NOT "legacyMultiSessionExempt" LIMIT 1`);
+      const raise = await h.failure(h.exec(`UPDATE "Attendance" SET "legacyMultiSessionExempt" = true WHERE "id" = $1`, canonical.id));
+      assert.equal(raise?.code, "42501");
+    });
+
+    test("the forgotten-check-out columns are still writable: a legacy session can still be closed or corrected", async () => {
+      const [open] = await h.sql(`SELECT "id" FROM "Attendance" WHERE "userId" = $1 AND "workDate" = $2::date`, legacy.users.e2, D3);
+      assert.equal(await h.failure(h.exec(`UPDATE "Attendance" SET "checkOutAt" = '2026-12-03 17:00', "autoClosed" = true WHERE "id" = $1`, open.id)), null);
+    });
+  });
+
+  describe("legacy users and the role / organization / unit rule", () => {
+    test("an inactive legacy EMPLOYEE or MANAGER without a unit stays valid and can still be edited", async () => {
+      assert.equal(await h.failure(h.exec(`UPDATE "User" SET "name" = 'Renamed legacy employee' WHERE "id" = $1`, legacy.users.inactiveNoUnit[0])), null);
+      assert.equal(await h.failure(h.exec(`UPDATE "User" SET "name" = 'Renamed legacy manager' WHERE "id" = $1`, legacy.users.inactiveManager)), null);
+    });
+
+    test("such an account cannot be re-activated without a unit", async () => {
+      for (const id of [legacy.users.inactiveNoUnit[1], legacy.users.inactiveManager]) {
+        const error = await h.failure(h.exec(`UPDATE "User" SET "isActive" = true WHERE "id" = $1`, id));
+        assert.equal(error?.code, "23514");
+        assert.equal(error.constraint, "User_role_organization_unit_check");
+      }
+    });
+
+    test("it can be re-activated once a unit of ITS OWN Organization is assigned, and not with a unit of another Organization", async () => {
+      const id = legacy.users.inactiveNoUnit[2];
+      const other = await h.createOrganization("Another organization", "Other first unit");
+      const crossOrg = await h.failure(h.exec(`UPDATE "User" SET "orgUnitId" = $1, "isActive" = true WHERE "id" = $2`, other.unit.id, id));
+      assert.equal(crossOrg?.code, "23503");
+      assert.equal(crossOrg.constraint, "User_unit_same_organization_fkey");
+
+      assert.equal(await h.failure(h.exec(`UPDATE "User" SET "orgUnitId" = $1, "isActive" = true WHERE "id" = $2`, legacy.units.hq, id)), null);
+      const [row] = await h.sql(`SELECT "isActive", "orgUnitId" FROM "User" WHERE "id" = $1`, id);
+      assert.deepEqual({ ...row }, { isActive: true, orgUnitId: legacy.units.hq });
+    });
+
+    test("an ACTIVE manager or employee without a unit cannot exist: not by update, not by insert", async () => {
+      const update = await h.failure(h.exec(`UPDATE "User" SET "orgUnitId" = NULL WHERE "id" = $1`, legacy.users.e1));
+      assert.equal(update?.constraint, "User_role_organization_unit_check");
+      const [{ organizationId }] = await h.sql(`SELECT "organizationId" FROM "User" WHERE "id" = $1`, legacy.users.admin);
+      const insert = await h.failure(
+        h.exec(
+          `INSERT INTO "User" ("id", "name", "email", "passwordHash", "role", "organizationId", "updatedAt")
+           VALUES (gen_random_uuid()::text, 'No Unit', 'no-unit@hr.test', 'x', 'MANAGER', $1, now())`,
+          organizationId,
+        ),
+      );
+      assert.equal(insert?.constraint, "User_role_organization_unit_check");
+    });
+
+    test("the upgraded installation still has exactly one ADMIN, in the default Organization, without a unit", async () => {
+      const [admin] = await h.sql(`SELECT u."orgUnitId", o."name" AS organization FROM "User" u JOIN "Organization" o ON o."id" = u."organizationId" WHERE u."id" = $1`, legacy.users.admin);
+      assert.equal(admin.orgUnitId, null);
+      assert.equal(admin.organization, "Default Organization");
+    });
+  });
+});

@@ -302,8 +302,66 @@ refuses to continue until then; this only fixes the bookkeeping), and run `migra
 
 To compare a database with `schema.prisma`:
 `npx prisma migrate diff --from-url "$MIGRATE_DATABASE_URL" --to-schema-datamodel prisma/schema.prisma --script`.
-Its only expected output is `DROP INDEX "User_email_trgm"` and `DROP INDEX "User_name_trgm"`: Prisma cannot describe
-`pg_trgm` indexes, so they exist only in the migration SQL (the same is true of the partial indexes, which Prisma ignores).
+Its only expected output is five statements, each for an object Prisma cannot describe, so it exists only in the migration SQL:
+`DROP INDEX "User_email_trgm"` and `DROP INDEX "User_name_trgm"` (`pg_trgm` indexes) and `DROP CONSTRAINT` for the three
+composite same-organization foreign keys (`OrgUnit_parent_same_organization_fkey`, `User_unit_same_organization_fkey`,
+`Attendance_unit_same_organization_fkey`). Partial indexes, CHECK constraints and triggers are ignored by Prisma. Never apply that
+output: it would remove those objects. (Checked on a scratch schema with all 11 migrations applied.)
+
+### Phase 1: multi-organization foundation (migrations `20261209090000` to `20261209090500`)
+
+Six migrations, applied in order by `prisma migrate deploy`; the five earlier ones are untouched (their SHA-256 hashes are
+asserted in `tests/database/migration-safety.unit.test.js`). Each one is built to be safe on an installation that already has data:
+
+| Migration | What it does |
+|---|---|
+| `…super_admin_role_enum` | adds `SUPER_ADMIN` to the `Role` enum, alone in its migration because PostgreSQL cannot use a new enum value in the transaction that adds it |
+| `…organization_model_and_backfill` | creates `Organization`; adds nullable `organizationId` to `User`, `OrgUnit` and `AuditLog`; creates ONE "Default Organization" (only if users or units exist) and assigns every existing user and unit to it. `AuditLog` is not rewritten |
+| `…organization_referential_integrity` | `OrgUnit.organizationId` NOT NULL; foreign keys; composite foreign keys so a unit's parent and a user's unit are in the user's/unit's own Organization; root-unit names unique per Organization (replaces the global root-name index) |
+| `…user_role_organization_checks` | CHECK `User_role_organization_unit_check`: `SUPER_ADMIN` has no Organization and no unit; `ADMIN` has an Organization and no unit; an active `MANAGER`/`EMPLOYEE` has an Organization and a unit. An **inactive** `MANAGER`/`EMPLOYEE` without a unit stays valid (the legacy accounts); no placeholder unit is invented |
+| `…organization_requires_unit` | deferred constraint triggers: every Organization has at least one unit, checked at commit, safe under concurrent deletions |
+| `…attendance_snapshots_and_one_session_per_workdate` | adds `organizationId`, `orgUnitId` (unknown for history, so NULL) and `timeZoneSnapshot` to `Attendance`; verifies the stored history is UTC before writing `'UTC'`; keeps **every** duplicated row and marks all but the earliest of each user-day as `legacyMultiSessionExempt`; a partial unique index then allows one non-exempt session per user per work date; a trigger forbids setting or changing the marker afterwards |
+
+**The migrations fail closed.** Where an existing installation cannot be converted without guessing (users but no unit; two
+root units with the same name in one Organization; a role/unit combination the new CHECK would reject; a time zone other than
+UTC), the migration stops with a message that contains counts but no names or e-mail addresses, and changes nothing. Fix the
+data, run `npx prisma migrate resolve --rolled-back <migration folder name>`, and deploy again.
+
+**Before migrating a real database:** take a backup, rehearse on a restored copy
+(`pg_dump -Fc` → create a `*_test` database → `pg_restore` → `prisma migrate deploy` there), and only then run
+`npx prisma migrate deploy` on the real one. Migrating `hr_system` is a separate, deliberate step: the tests never touch it.
+
+## Testing
+
+```bash
+npm test          # node --test: unit tests, process-guard tests and the integration tests
+```
+
+The integration tests run the real Express app (called with built-in `fetch`), the real Prisma client and a real PostgreSQL, with the
+real migrations applied by `prisma migrate deploy`. They need a database that **may be thrown away**:
+
+```bash
+createdb -U postgres hr_test                                                      # once
+export TEST_DATABASE_URL='postgresql://postgres:<password>@127.0.0.1:5432/hr_test'
+npm test
+```
+
+`TEST_DATABASE_URL` is always explicit (there is no default) and is refused unless: its database name ends with `_test`; its host is
+local (`ALLOW_REMOTE_TEST_DB=true` overrides this, for a throw-away server only); and it is not the database in `DATABASE_URL` or
+`MIGRATE_DATABASE_URL`. Each test file works in its own PostgreSQL schema, created by the migrations and dropped afterwards, so files
+run in parallel and nothing outside those schemas is touched. The role needs to create schemas and the `pg_trgm` extension. Without
+the variable, or without a reachable database, the integration tests **fail with instructions**; they are never skipped silently.
+Credentials are never printed.
+
+| Area | Files |
+|---|---|
+| process-level error handling | `tests/process-guards.test.js` |
+| the harness and its safety rules | `tests/integration/` |
+| migrations: safety scanner, fail-closed, a legacy installation upgraded without losing a value, Organization integrity and "an Organization has a unit" (including concurrency), unit-name uniqueness | `tests/database/` |
+| attendance, incl. one session per work date | `tests/attendance/` |
+| roles, last administrator, privilege escalation, the role/unit rule | `tests/users/` |
+| units, hierarchy, tree and cache, Organization rules | `tests/org-units/` |
+| every route against anonymous / EMPLOYEE / MANAGER / ADMIN | `tests/authorization/` |
 
 ## Endpoints
 
@@ -335,18 +393,31 @@ All routes except the public ones below require `Authorization: Bearer <token>`.
 
 ## Database design
 
-- `User` -> optional `OrgUnit`; `OrgUnit` -> optional parent (self relation); `Attendance` -> `User`.
+- `Organization` -> its `OrgUnit`s and `User`s; `User` -> optional `OrgUnit`; `OrgUnit` -> optional parent (self relation);
+  `Attendance` -> `User`. Every `OrgUnit` has an `organizationId` (NOT NULL); a user has one unless they are a `SUPER_ADMIN`.
+  Composite foreign keys `(parentId, organizationId)` and `(orgUnitId, organizationId)` make it impossible to nest a unit under
+  a unit of another Organization or to put a user in a unit of another Organization, whatever the application does.
+- Role rules, enforced by the CHECK `User_role_organization_unit_check`: `SUPER_ADMIN` has no Organization and no unit; `ADMIN` has
+  an Organization and no unit; an active `MANAGER` or `EMPLOYEE` has an Organization and a unit. (An inactive legacy
+  `MANAGER`/`EMPLOYEE` without a unit is still valid.) `Organization.isActive` and `OrgUnit.isActive` exist; nothing reads them yet.
+- Every Organization has at least one unit: a deferred constraint trigger checks it at commit (creating an Organization and its
+  first unit in one transaction works; deleting the last unit fails, also under concurrency).
+- `Attendance` keeps `organizationId`, `orgUnitId` and `timeZoneSnapshot` as written at check-in time. For history they are
+  `NULL` / `UTC`: the unit at the time is not known and is not guessed. `legacyMultiSessionExempt` marks the old duplicate rows.
 - UUID primary keys; unique email; sibling organization units cannot share a name **ignoring case** (two partial unique
-  indexes on `lower(name)`: one per parent, one for root units, so `NULL` parents are covered too).
+  indexes on `lower(name)`: one per parent, one for root units **per Organization**, so `NULL` parents are covered too).
 - All relations use `onDelete: Restrict`, so the database itself refuses to delete units with children or users,
   and users with attendance history. Users are deactivated, not deleted.
 - Raw SQL added to the migration:
   - `UNIQUE INDEX ... ON "Attendance"("userId") WHERE "checkOutAt" IS NULL` -> only one open check-in per user,
     even under concurrent requests.
+  - `UNIQUE INDEX "Attendance_one_session_per_workdate" ON "Attendance"("userId", "workDate") WHERE NOT "legacyMultiSessionExempt"`
+    -> one session per user per work date for every new row; the old duplicates are exempt, not deleted.
   - `CHECK ("checkOutAt" IS NULL OR "checkOutAt" >= "checkInAt")`, and `CHECK` that an auto-closed session has a check-out.
   - The case-insensitive organization-unit name indexes, the `pg_trgm` GIN indexes for the user search, the append-only
-    trigger of `AuditLog` and the SQL function `hr_work_date`. Prisma cannot describe these; `schema.prisma` has comments
-    pointing to the migrations.
+    trigger of `AuditLog`, the SQL function `hr_work_date`, the composite same-organization foreign keys, the role/organization
+    CHECK, the "an Organization keeps a unit" constraint triggers and the attendance legacy-exemption guard. Prisma cannot
+    describe these; `schema.prisma` has comments pointing to the migrations.
 - Indexes added for the real queries: `Attendance(userId, workDate)`, `Attendance(userId, checkInAt DESC)`,
   `Attendance(checkInAt DESC)`, `User(createdAt DESC)`, `AuditLog(requestId)`, and trigram indexes on `User(name)` and
   `User(email)` for the `search` filter (`ILIKE '%…%'`).
@@ -355,17 +426,25 @@ All routes except the public ones below require `Authorization: Bearer <token>`.
 
 ## Edge cases handled
 
-- **Users:** duplicate email (409), unknown org unit (400), non-admins cannot change role, email, status or unit,
+- **Users:** an `ADMIN` has no unit and an active `MANAGER` or `EMPLOYEE` has one: anything else is a 400 `INVALID_ORG_UNIT`
+  (also for a unit of another Organization). A role change that crosses that line names the unit in the same request (promote to
+  `ADMIN` with `orgUnitId: null`; demote with the new unit). An inactive legacy account without a unit can be edited, but not
+  re-activated until it has a unit. A new user belongs to the Organization of their unit (an `ADMIN`, to the installation's).
+  Duplicate email (409), unknown org unit (400), non-admins cannot change role, email, status or unit,
   admin cannot change own role or deactivate self, the last active admin cannot be removed (409 `LAST_ADMIN`, race-safe),
   changing own password requires the current one, inactive users cannot log in and their tokens stop working, and a
   role change, a password change or a deactivation revokes the user's tokens at once.
-- **Org units:** no self-parent, no cycles (recursive CTE over the subtree, serialized by an advisory lock so concurrent
-  moves cannot create one), duplicate sibling names ignoring case (also for root units), delete blocked while the unit has
+- **Org units:** a unit belongs to the Organization of its parent (a root, to the installation's); moving a unit under a unit of
+  another Organization is a 400 `INVALID_HIERARCHY`; deleting the last unit of an Organization is a 409 `LAST_ORG_UNIT`.
+  No self-parent, no cycles (recursive CTE over the subtree, serialized by an advisory lock so concurrent
+  moves cannot create one), duplicate sibling names ignoring case (also for root units, per Organization), delete blocked while the unit has
   children or users. `GET /api/org-units/tree` is computed **per role**: an EMPLOYEE gets only their own unit, a MANAGER
   only their subtree (a recursive query with `UNION`, which also terminates on bad data), an ADMIN the whole tree, cached for
   `ORG_TREE_CACHE_SECONDS` (default 30; cleared on this instance by any hierarchy change; other instances see a change after at most
   that many seconds). The cache holds only the administrator's view and is never used for other roles.
-- **Attendance:** no second check-in while one is open, no check-out without check-in, race conditions covered
+- **Attendance:** one session per user per work date: after a check-out, a second check-in the same day is refused (409
+  `ALREADY_CHECKED_IN`, the code the service uses for any unique violation; a dedicated answer is planned with the attendance
+  rework). No second check-in while one is open, no check-out without check-in, race conditions covered
   by the partial unique index and a conditional update (check-in is one `INSERT`, check-out one `UPDATE … RETURNING`),
   timestamps from the database clock, `workDate` in the company time zone, date filters validated (real calendar dates, `from <= to`).
 
@@ -383,6 +462,11 @@ password hashes never selected in responses, internal errors never leaked (singl
 
 - Timestamps are stored as UTC in `timestamp without time zone` columns (a move to `timestamptz` is a separate, deliberate migration that was not combined with the clock fix). `workDate` follows the company time zone (`COMPANY_TIMEZONE`); there is one time zone per installation.
 - The forgotten-session rules are the audit's example numbers (16 h / 8 h), not a company policy: confirm them (and whether night shifts or per-unit hours are needed). Only the check-out can be corrected; correcting a check-in, reopening a session or an audit of the automatic closures are not implemented.
+- **One Organization per installation, for now.** The database supports several Organizations, but there is no API to create one yet:
+  root units and `ADMIN` accounts are created in "the" Organization of the installation (`src/utils/organization.js`). If a second
+  one is added by hand, creating a root unit or an `ADMIN` answers 500 until the multi-organization API exists.
+- The frontend and Postman collection still show the old behaviour of a second check-in on the same day (a second session): the
+  API now answers 409. Nothing else in the request or response shapes changed (no `organizationId` is exposed).
 - Tokens are revoked per **user** (all tokens at once), not individually: there is no "log out this device only".
 - **Password reset needs a mail provider.** None is configured (`MAIL_TRANSPORT=none`), so no reset mail is sent until `setTransport` is connected (see [Password reset](#password-reset)).
 - The administrator organization tree is cached per instance for up to `ORG_TREE_CACHE_SECONDS`: in a multi-instance deployment another instance can show a stale tree for that long. Set it to `0` to disable the cache.

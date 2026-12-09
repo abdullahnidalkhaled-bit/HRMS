@@ -3,6 +3,7 @@ const AppError = require("../../utils/AppError");
 const audit = require("../../utils/audit");
 const { hashPassword, verifyPassword } = require("../../utils/password");
 const { getVisibleUnitIds } = require("../../utils/orgTree");
+const { getInstallationOrganizationId } = require("../../utils/organization");
 const { toPrisma, buildMeta } = require("../../utils/pagination");
 
 // passwordHash is never selected unless explicitly needed.
@@ -46,11 +47,12 @@ async function assertAnotherActiveAdmin(tx, actorId, target) {
   }
 }
 
-async function assertOrgUnitExists(orgUnitId) {
-  if (!orgUnitId) return;
+// The unit with its Organization, or null when no unit is given. A unit that does not exist is a 400.
+async function loadOrgUnit(orgUnitId) {
+  if (!orgUnitId) return null;
   const unit = await prisma.orgUnit.findUnique({
     where: { id: orgUnitId },
-    select: { id: true },
+    select: { id: true, organizationId: true },
   });
   if (!unit)
     throw new AppError(
@@ -58,6 +60,29 @@ async function assertOrgUnitExists(orgUnitId) {
       "INVALID_ORG_UNIT",
       "Organizational unit does not exist",
     );
+  return unit;
+}
+
+// The role / organization / unit rule of the approved model: an ADMIN has no unit; an ACTIVE MANAGER or EMPLOYEE has one. An
+// inactive legacy account without a unit may stay as it is, but it cannot be re-activated without one. PostgreSQL enforces the
+// same rule (CHECK "User_role_organization_unit_check"); this answers with a clear 400 instead of a database error. The existing
+// code INVALID_ORG_UNIT is reused on purpose: clients already show it on the unit field.
+function assertUnitRules({ role, isActive, orgUnitId }) {
+  if (role === "ADMIN" && orgUnitId) {
+    throw new AppError(400, "INVALID_ORG_UNIT", "An ADMIN does not belong to an organizational unit");
+  }
+  if ((role === "MANAGER" || role === "EMPLOYEE") && isActive && !orgUnitId) {
+    throw new AppError(400, "INVALID_ORG_UNIT", "An active MANAGER or EMPLOYEE must belong to an organizational unit");
+  }
+}
+
+// What a change would make of the user: the current values, overridden by the fields of the change.
+function resultingState(target, update) {
+  return {
+    role: update.role ?? target.role,
+    isActive: update.isActive ?? target.isActive,
+    orgUnitId: "orgUnitId" in update ? update.orgUnitId : target.orgUnitId,
+  };
 }
 
 // ADMIN sees everyone, anyone sees themselves, MANAGER sees users inside their unit tree.
@@ -71,13 +96,17 @@ async function canView(actor, target) {
 }
 
 async function createUser(data) {
-  await assertOrgUnitExists(data.orgUnitId);
+  const unit = await loadOrgUnit(data.orgUnitId);
+  assertUnitRules({ role: data.role, isActive: true, orgUnitId: unit?.id ?? null });
+  // The user belongs to the Organization of the unit; without a unit (an ADMIN) it is the installation's Organization
+  // (Phase 1: there is exactly one, see utils/organization.js).
+  const organizationId = unit ? unit.organizationId : await getInstallationOrganizationId();
   const { password, ...rest } = data;
   const passwordHash = await hashPassword(password); // slow: done BEFORE the transaction is opened
 
   // duplicate email -> Prisma P2002 -> 409 in errorHandler
   return prisma.$transaction(async (tx) => {
-    const user = await tx.user.create({ data: { ...rest, passwordHash }, select: USER_SELECT });
+    const user = await tx.user.create({ data: { ...rest, organizationId, passwordHash }, select: USER_SELECT });
     await audit.record(tx, { action: "USER_CREATED", entity: "User", entityId: user.id, subjectUserId: user.id, after: user });
     return user;
   });
@@ -150,7 +179,7 @@ function auditActions(target, update, isSelf) {
 async function updateUser(actor, id, data) {
   const target = await prisma.user.findUnique({
     where: { id },
-    select: { ...USER_SELECT, passwordHash: true },
+    select: { ...USER_SELECT, passwordHash: true, organizationId: true },
   });
   if (!target) throw new AppError(404, "NOT_FOUND", "User not found");
 
@@ -187,9 +216,14 @@ async function updateUser(actor, id, data) {
   if (data.role !== undefined) update.role = data.role;
   if (data.isActive !== undefined) update.isActive = data.isActive;
   if ("orgUnitId" in data) {
-    await assertOrgUnitExists(data.orgUnitId);
+    const unit = await loadOrgUnit(data.orgUnitId);
+    // PostgreSQL refuses it too (composite foreign key "User_unit_same_organization_fkey"); this is the clear answer.
+    if (unit && unit.organizationId !== target.organizationId) {
+      throw new AppError(400, "INVALID_ORG_UNIT", "The unit belongs to another organization");
+    }
     update.orgUnitId = data.orgUnitId;
   }
+  assertUnitRules(resultingState(target, update)); // before the slow password hash below
   if (data.password !== undefined) {
     // Changing your own password requires proving you know the current one.
     if (isSelf) {
@@ -224,6 +258,7 @@ async function applyUserChange(actor, id, update, isSelf) {
 
     const target = await tx.user.findUnique({ where: { id }, select: USER_SELECT });
     if (!target) throw new AppError(404, "NOT_FOUND", "User not found");
+    assertUnitRules(resultingState(target, update)); // against the row as it is NOW (it may have changed since the early check)
     if (removesActiveAdmin(target, update)) await assertAnotherActiveAdmin(tx, actor.id, target);
 
     // Tokens issued before a password change, a role change or a deactivation must stop working at once.

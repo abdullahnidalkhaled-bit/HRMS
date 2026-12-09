@@ -9,33 +9,60 @@ datasource db {
 }
 
 enum Role {
+  SUPER_ADMIN // system level: no Organization, no unit. Present in the database since Phase 1; the application does not use it before Phase 2.
   ADMIN
   MANAGER
   EMPLOYEE
 }
 
+// One independent company. Organizations are deactivated, never deleted (isActive). Every Organization must contain at least
+// one OrgUnit: a deferred constraint trigger enforces it (see the "Raw SQL" notes at the end of this file).
+model Organization {
+  id          String       @id @default(uuid())
+  name        String
+  isActive    Boolean      @default(true)
+  orgUnits    OrgUnit[]
+  users       User[]
+  attendances Attendance[]
+  auditLogs   AuditLog[]
+  createdAt   DateTime     @default(now())
+  updatedAt   DateTime     @updatedAt
+}
+
 model OrgUnit {
-  id        String    @id @default(uuid())
-  name      String
-  parentId  String?
-  parent    OrgUnit?  @relation("OrgUnitTree", fields: [parentId], references: [id], onDelete: Restrict)
-  children  OrgUnit[] @relation("OrgUnitTree")
-  users     User[]
-  createdAt DateTime  @default(now())
-  updatedAt DateTime  @updatedAt
+  id             String       @id @default(uuid())
+  name           String
+  // Every unit belongs to exactly one Organization, and so does its parent: the composite foreign key
+  // "OrgUnit_parent_same_organization_fkey" ("parentId", "organizationId") enforces it in PostgreSQL.
+  organizationId String
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  parentId       String?
+  parent         OrgUnit?     @relation("OrgUnitTree", fields: [parentId], references: [id], onDelete: Restrict)
+  children       OrgUnit[]    @relation("OrgUnitTree")
+  users          User[]
+  // Units are deactivated, never deleted. Phase 1 only adds the column; the deactivation workflow is Phase 3.
+  isActive       Boolean      @default(true)
+  createdAt      DateTime     @default(now())
+  updatedAt      DateTime     @updatedAt
 
   // Name uniqueness is NOT declared here: it needs partial, case-insensitive indexes that Prisma cannot express.
-  // They are "OrgUnit_root_name_ci" and "OrgUnit_sibling_name_ci" (migration orgunit_name_uniqueness_ci).
+  // They are "OrgUnit_org_root_name_ci" (root units: unique per Organization) and "OrgUnit_sibling_name_ci" (siblings: unique
+  // per parent), migrations organization_referential_integrity and orgunit_name_uniqueness_ci.
+  @@unique([id, organizationId]) // the target of the composite foreign keys "...same_organization_fkey"
   @@index([parentId])
+  @@index([organizationId])
 }
 
 model User {
   id                  String               @id @default(uuid())
   name                String
-  email               String               @unique
+  email               String               @unique // global: an e-mail address is unique across ALL organizations
   passwordHash        String
   role                Role                 @default(EMPLOYEE)
   isActive            Boolean              @default(true)
+  // NULL only for a SUPER_ADMIN. The role / organization / unit rule is the CHECK "User_role_organization_unit_check" (raw SQL).
+  organizationId      String?
+  organization        Organization?        @relation(fields: [organizationId], references: [id], onDelete: Restrict)
   orgUnitId           String?
   orgUnit             OrgUnit?             @relation(fields: [orgUnitId], references: [id], onDelete: Restrict)
   attendances         Attendance[]
@@ -50,23 +77,35 @@ model User {
   createdAt           DateTime             @default(now())
   updatedAt           DateTime             @updatedAt
   // Trigram indexes on name and email (for the ILIKE search) are in the migration: Prisma cannot express them.
+  // The unit a user is given must belong to the user's Organization: composite foreign key "User_unit_same_organization_fkey".
 
   @@index([orgUnitId])
+  @@index([organizationId])
   @@index([createdAt(sort: Desc)]) // GET /api/users is sorted by createdAt desc
 }
 
 model Attendance {
-  id          String    @id @default(uuid())
-  userId      String
-  user        User      @relation(fields: [userId], references: [id], onDelete: Restrict)
-  workDate    DateTime  @db.Date
-  checkInAt   DateTime
-  checkOutAt  DateTime?
-  autoClosed  Boolean   @default(false) // closed by the system because the employee forgot to check out
-  correctedAt DateTime? // set when an ADMIN corrected the session; the details are in AuditLog
-  createdAt   DateTime  @default(now())
-  // "Attendance_one_open_per_user" (unique, partial: only open sessions) is created by SQL in the init migration. Prisma
-  // cannot express a partial index, so it is NOT listed here (it exists only in the migration SQL).
+  id                       String        @id @default(uuid())
+  userId                   String
+  user                     User          @relation(fields: [userId], references: [id], onDelete: Restrict)
+  workDate                 DateTime      @db.Date
+  checkInAt                DateTime
+  checkOutAt               DateTime?
+  autoClosed               Boolean       @default(false) // closed by the system because the employee forgot to check out
+  correctedAt              DateTime? // set when an ADMIN corrected the session; the details are in AuditLog
+  createdAt                DateTime      @default(now())
+  // Snapshots of the organizational context at check-in (Phase 1 adds the columns and backfills what is knowable; the
+  // service starts writing them in Phase 5, which can then make organizationId and timeZoneSnapshot NOT NULL):
+  organizationId           String?
+  organization             Organization? @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  orgUnitId                String? // unknown (NULL) for historical rows; "Attendance_unit_same_organization_fkey" ties it to organizationId
+  timeZoneSnapshot         String? // IANA zone used to compute workDate; 'UTC' for historical rows (verified by the migration)
+  // True ONLY for historical extra sessions of a user and work date that existed before the one-session-per-work-date rule.
+  // Never set by the application: a trigger refuses it on new rows and on changes.
+  legacyMultiSessionExempt Boolean       @default(false)
+  // "Attendance_one_open_per_user" (unique, partial: only open sessions) is created by SQL in the init migration, and
+  // "Attendance_one_session_per_workdate" (unique ("userId", "workDate"), partial: NOT legacyMultiSessionExempt) by the last Phase 1
+  // migration. Prisma cannot express partial indexes, so they are NOT listed here (they exist only in the migration SQL).
 
   @@index([userId, workDate]) // date-range filters of one employee
   @@index([userId, checkInAt(sort: Desc)]) // GET /api/attendance/me: one employee, newest first
@@ -76,19 +115,23 @@ model Attendance {
 // Append-only trail of changes that matter (written inside the same transaction as the change).
 // A trigger created by the migration refuses UPDATE and DELETE on it (append-only).
 model AuditLog {
-  id            String   @id @default(uuid())
-  actorId       String? // who did it; null = the system itself
-  actor         User?    @relation("AuditActor", fields: [actorId], references: [id], onDelete: Restrict)
-  subjectUserId String? // the employee the change is about
-  subject       User?    @relation("AuditSubject", fields: [subjectUserId], references: [id], onDelete: Restrict)
-  action        String // e.g. ATTENDANCE_CORRECTED
-  entity        String // e.g. Attendance
-  entityId      String
-  before        Json?
-  after         Json?
-  reason        String?
-  requestId     String? // the x-request-id of the HTTP request that caused it (correlates with the application logs)
-  createdAt     DateTime @default(now())
+  id             String        @id @default(uuid())
+  // NULL for rows written before organizations existed (the table is append-only: they are never rewritten) and for
+  // system-level actions. Organization-aware audit writes arrive in a later phase.
+  organizationId String?
+  organization   Organization? @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  actorId        String? // who did it; null = the system itself
+  actor          User?         @relation("AuditActor", fields: [actorId], references: [id], onDelete: Restrict)
+  subjectUserId  String? // the employee the change is about
+  subject        User?         @relation("AuditSubject", fields: [subjectUserId], references: [id], onDelete: Restrict)
+  action         String // e.g. ATTENDANCE_CORRECTED
+  entity         String // e.g. Attendance
+  entityId       String
+  before         Json?
+  after          Json?
+  reason         String?
+  requestId      String? // the x-request-id of the HTTP request that caused it (correlates with the application logs)
+  createdAt      DateTime      @default(now())
 
   @@index([requestId])
   @@index([entity, entityId])
@@ -110,8 +153,24 @@ model PasswordResetToken {
   @@index([userId])
 }
 
-// Add this manually in the generated migration.sql (Prisma can't express it):
-// one open check-in per user, enforced by the database itself:
+// ---- Raw SQL that Prisma cannot express (it exists ONLY in prisma/migrations; never edit an applied migration) -----------------
 //
-// CREATE UNIQUE INDEX "Attendance_one_open_per_user"
-//   ON "Attendance"("userId") WHERE "checkOutAt" IS NULL;
+//   init                                  "Attendance_one_open_per_user"            unique, partial: one open session per user
+//                                         "Attendance_checkout_after_checkin"       CHECK
+//   attendance_auto_close_and_audit_log   "Attendance_auto_closed_has_checkout"     CHECK
+//   security_tokens_audit_...             "AuditLog_append_only"                    trigger: no UPDATE / DELETE, for everybody
+//   orgunit_name_uniqueness_ci            "OrgUnit_sibling_name_ci"                 unique, partial, case-insensitive
+//   attendance_user_indexes_and_work_date pg_trgm indexes, SQL function "hr_work_date"
+//   Phase 1:
+//   organization_referential_integrity    "OrgUnit_org_root_name_ci"                unique, partial, case-insensitive, per Organization
+//                                         "OrgUnit_parent_same_organization_fkey"   composite FK: parent in the same Organization
+//                                         "User_unit_same_organization_fkey"        composite FK: user's unit in the user's Organization
+//   user_role_organization_checks         "User_role_organization_unit_check"       CHECK: role / organization / unit rule
+//   organization_requires_unit            "Organization_requires_unit",             deferred constraint triggers: an Organization
+//                                         "OrgUnit_organization_keeps_unit"         always has at least one unit
+//   attendance_snapshots_and_one_...      "Attendance_one_session_per_workdate"     unique, partial: one session per user and work date
+//                                         "Attendance_unit_same_organization_fkey"  composite FK: snapshot unit in the snapshot Organization
+//                                         "Attendance_legacy_exemption_guard"       trigger: the legacy marker is never set by new data
+//
+// `prisma migrate diff` against this schema therefore lists these objects as "to be dropped": that output is expected and must
+// never be turned into a migration (see README, "Database migrations").

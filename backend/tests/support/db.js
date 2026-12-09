@@ -1,0 +1,453 @@
+// Harness of the integration tests: the REAL Express app (called through built-in fetch on an ephemeral port), the REAL Prisma
+// client and a REAL PostgreSQL database with the REAL migrations applied by the Prisma CLI (`prisma migrate deploy`).
+//
+// Which database: TEST_DATABASE_URL, always explicit. There is no default, so a forgotten variable can never point the tests at
+// something else. Safety rules (the tests apply migrations and empty tables, so a wrong URL would be a disaster):
+//   - the database name must end with "_test";
+//   - the host must be local, unless ALLOW_REMOTE_TEST_DB=true (only for a throw-away database);
+//   - it must not be the database of the application: DATABASE_URL / MIGRATE_DATABASE_URL, from the environment or from the
+//     project's .env, are compared by host, port and database name;
+//   - every test FILE works in its own PostgreSQL schema (created by the migrations, dropped at the end), so files can run in
+//     parallel without touching each other's data. Nothing outside that schema is ever changed or dropped.
+// If PostgreSQL cannot be reached the tests FAIL with instructions: they are never silently skipped. Credentials are never
+// printed (error messages name the host and the database, not the URL).
+const { spawnSync } = require("node:child_process");
+const crypto = require("node:crypto");
+const fs = require("node:fs");
+const http = require("node:http");
+const net = require("node:net");
+const os = require("node:os");
+const path = require("node:path");
+
+const ROOT = path.resolve(__dirname, "..", "..");
+const MIGRATIONS_DIR = path.join(ROOT, "prisma", "migrations");
+const PRISMA_CLI = path.join(ROOT, "node_modules", "prisma", "build", "index.js");
+const LOCAL_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]", "::1"]);
+
+const HOUR = 60 * 60 * 1000;
+const JWT_SECRET = "integration-test-secret-integration-test-secret";
+
+const ctx = {};
+let counter = 0;
+
+// ---- the target database: validated before anything connects -----------------------------------------------------------
+const hostOf = (url) => url.hostname.replace(/^\[|\]$/g, "");
+const databaseOf = (url) => decodeURIComponent(url.pathname.slice(1));
+const isLocalHost = (url) => LOCAL_HOSTS.has(url.hostname) || LOCAL_HOSTS.has(hostOf(url));
+
+// The "same server": the same port and the same host (all spellings of the local machine are one host).
+function sameTarget(a, b) {
+  const portA = Number(a.port) || 5432;
+  const portB = Number(b.port) || 5432;
+  const sameHost = hostOf(a) === hostOf(b) || (isLocalHost(a) && isLocalHost(b));
+  return portA === portB && sameHost && databaseOf(a) === databaseOf(b);
+}
+
+// The databases the application itself uses: from the environment and from the project's .env (read, never loaded into the process).
+function applicationTargets(env = process.env) {
+  const values = [env.DATABASE_URL, env.MIGRATE_DATABASE_URL];
+  try {
+    const parsed = require("dotenv").parse(fs.readFileSync(path.join(ROOT, ".env")));
+    values.push(parsed.DATABASE_URL, parsed.MIGRATE_DATABASE_URL);
+  } catch {
+    // no .env: only the environment counts
+  }
+  const targets = [];
+  for (const value of values) {
+    try {
+      if (value) targets.push(new URL(value));
+    } catch {
+      // an unparsable application URL cannot be the same target
+    }
+  }
+  return targets;
+}
+
+// Returns the validated base URL (a URL object) or throws an Error that never contains the URL itself.
+function resolveBaseUrl(env = process.env, applications = applicationTargets(env)) {
+  const raw = env.TEST_DATABASE_URL;
+  if (!raw) {
+    throw new Error(
+      [
+        "TEST_DATABASE_URL is not set. The integration tests need a PostgreSQL database that may be thrown away.",
+        '  Set it to a database whose name ends with "_test", on a local server (see README, "Testing"), for example:',
+        "    export TEST_DATABASE_URL='postgresql://<user>:<password>@127.0.0.1:5432/<name>_test'",
+        "  The tests never skip silently, and they never fall back to another database.",
+      ].join("\n"),
+    );
+  }
+  let url;
+  try {
+    url = new URL(raw);
+  } catch {
+    throw new Error("TEST_DATABASE_URL is not a valid PostgreSQL URL (postgresql://user:password@host:port/database)");
+  }
+  if (url.protocol !== "postgresql:" && url.protocol !== "postgres:") throw new Error("TEST_DATABASE_URL must be a postgresql:// URL");
+
+  const database = databaseOf(url);
+  if (!/_test$/.test(database)) {
+    throw new Error(`Refusing to run: the test database name must end with "_test" (got "${database}"). The tests apply migrations and empty tables.`);
+  }
+  if (!isLocalHost(url) && env.ALLOW_REMOTE_TEST_DB !== "true") {
+    throw new Error(`Refusing to run: "${hostOf(url)}" is not a local host. Set ALLOW_REMOTE_TEST_DB=true only for a throw-away database.`);
+  }
+  if (applications.some((application) => sameTarget(url, application))) {
+    throw new Error(`Refusing to run: the test database "${database}" is the database the application itself uses (DATABASE_URL / MIGRATE_DATABASE_URL).`);
+  }
+  // On Windows every NEW connection through the name "localhost" costs about 2 s (measured), which makes timing-sensitive tests
+  // flaky. A local PostgreSQL listens on 127.0.0.1, so the address is used; elsewhere the URL is used as given.
+  if (process.platform === "win32" && url.hostname === "localhost") url.hostname = "127.0.0.1";
+  return url;
+}
+
+function assertReachable(url) {
+  const port = Number(url.port) || 5432;
+  return new Promise((resolve, reject) => {
+    const fail = () =>
+      reject(
+        new Error(
+          [
+            `The PostgreSQL test database is not reachable at ${hostOf(url)}:${port}.`,
+            "  Start PostgreSQL, or point TEST_DATABASE_URL at a database you can throw away (its name must end with _test).",
+            "  Integration tests never skip silently: a missing database is a failure.",
+          ].join("\n"),
+        ),
+      );
+    const socket = net.connect(port, hostOf(url));
+    socket.setTimeout(3000, () => {
+      socket.destroy();
+      fail();
+    });
+    socket.on("error", fail);
+    socket.on("connect", () => {
+      socket.destroy();
+      resolve();
+    });
+  });
+}
+
+// ---- migrations ----------------------------------------------------------------------------------------------------
+const migrationNames = () =>
+  fs
+    .readdirSync(MIGRATIONS_DIR, { withFileTypes: true })
+    .filter((entry) => entry.isDirectory())
+    .map((entry) => entry.name)
+    .sort();
+
+function runPrisma(args, { cwd = ROOT } = {}) {
+  const result = spawnSync(process.execPath, [PRISMA_CLI, ...args], { cwd, env: process.env, encoding: "utf8", timeout: 180_000 });
+  if (result.status !== 0) {
+    const error = new Error(["`prisma " + args.join(" ") + "` failed.", result.stdout, result.stderr].join("\n"));
+    error.stdout = result.stdout;
+    error.stderr = result.stderr;
+    throw error;
+  }
+  return result;
+}
+
+// Applies every migration of the project, exactly as `npm run` users do (cwd = the project, its own schema.prisma).
+function applyAllMigrations() {
+  return runPrisma(["migrate", "deploy"]);
+}
+
+// STAGED application, for the tests that start from an OLDER database: a scratch Prisma project (the real schema.prisma and a
+// COPY of the migrations chosen so far) is deployed to the test schema. Calling `through(name)` again copies the migrations up
+// to `name` and deploys the new ones, which is what an upgrade of an existing installation does.
+function createStagedMigrations() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hr-staged-"));
+  const prismaDir = path.join(dir, "prisma");
+  const migrations = path.join(prismaDir, "migrations");
+  fs.mkdirSync(migrations, { recursive: true });
+  fs.copyFileSync(path.join(ROOT, "prisma", "schema.prisma"), path.join(prismaDir, "schema.prisma"));
+  fs.copyFileSync(path.join(MIGRATIONS_DIR, "migration_lock.toml"), path.join(migrations, "migration_lock.toml"));
+  const copied = new Set();
+  return {
+    // `name` = the last migration to apply (inclusive). Returns the names applied by this call.
+    through(name) {
+      const wanted = migrationNames().filter((candidate) => candidate <= name && !copied.has(candidate));
+      for (const candidate of wanted) {
+        fs.cpSync(path.join(MIGRATIONS_DIR, candidate), path.join(migrations, candidate), { recursive: true });
+        copied.add(candidate);
+      }
+      if (wanted.length > 0) runPrisma(["migrate", "deploy", "--schema", path.join(prismaDir, "schema.prisma")], { cwd: dir });
+      return wanted;
+    },
+    dispose() {
+      try {
+        fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+      } catch {
+        // best effort: a scratch folder in the system temp directory that Windows (indexer, antivirus) still holds is harmless
+      }
+    },
+  };
+}
+
+// ---- lifecycle -------------------------------------------------------------------------------------------------------
+async function prepare(options = {}) {
+  const base = resolveBaseUrl();
+  await assertReachable(base);
+
+  // One schema per test file (= per process).
+  ctx.schema = `t${process.pid}_${crypto.randomBytes(3).toString("hex")}`;
+  const url = new URL(base);
+  url.searchParams.set("schema", ctx.schema);
+  url.searchParams.set("connection_limit", "10");
+
+  // dotenv reads ".env" from the cwd: run from an empty directory so a developer's real .env is never used.
+  process.chdir(fs.mkdtempSync(path.join(os.tmpdir(), "hr-it-")));
+  for (const name of ["ATTENDANCE_STALE_AFTER_HOURS", "ATTENDANCE_AUTO_CLOSE_AFTER_HOURS", "COMPANY_TIMEZONE", "TOKEN_TTL_SECONDS"]) {
+    delete process.env[name];
+  }
+  // @prisma/client also loads the project's .env when it is first required, but only fills in variables that are not set yet,
+  // so everything that matters is set here first.
+  Object.assign(process.env, {
+    NODE_ENV: "test",
+    JWT_SECRET,
+    LOG_LEVEL: "silent",
+    MAIL_TRANSPORT: "none",
+    RATE_LIMIT_IP_PER_MINUTE: "100000", // the tests are not about throttling
+    RATE_LIMIT_USER_PER_MINUTE: "100000",
+    // Real scrypt at the production cost takes 200 ms per hash: the tests use a cheap cost so that creating users stays fast.
+    PASSWORD_SCRYPT_LOG2_N: "12",
+    DATABASE_URL: url.href,
+    MIGRATE_DATABASE_URL: url.href,
+    ...options.env,
+  });
+  ctx.databaseUrl = url.href;
+  ctx.baseDatabaseUrl = base.href;
+
+  if (options.staged) {
+    ctx.staged = createStagedMigrations(); // the test decides how far to migrate, see createStagedMigrations
+  } else {
+    applyAllMigrations(); // also what proves the migrations work from scratch
+  }
+
+  ctx.prisma = require(path.join(ROOT, "src/config/db"));
+  if (options.app !== false) {
+    ctx.createToken = require(path.join(ROOT, "src/utils/token")).createToken;
+    ctx.hashPassword = require(path.join(ROOT, "src/utils/password")).hashPassword;
+    ctx.app = require(path.join(ROOT, "src/app"));
+    ctx.server = http.createServer(ctx.app);
+    await new Promise((resolve) => ctx.server.listen(0, "127.0.0.1", resolve));
+    ctx.baseUrl = `http://127.0.0.1:${ctx.server.address().port}`;
+  }
+}
+
+// If preparing fails half way (migration error, client not generated...), the schema that was already created is removed, so a
+// broken setup cannot leave debris in the test database.
+async function start(options) {
+  try {
+    await prepare(options);
+  } catch (err) {
+    await stop().catch(() => {});
+    throw err;
+  }
+}
+
+async function dropSchema() {
+  if (!ctx.schema) return;
+  const schema = `"${ctx.schema.replace(/"/g, '""')}"`; // generated by this file (t<pid>_<hex>), quoted anyway
+  if (ctx.prisma) {
+    await ctx.prisma.$executeRawUnsafe(`DROP SCHEMA IF EXISTS ${schema} CASCADE`);
+    return;
+  }
+  // The Prisma client could not even be loaded: the Prisma CLI can still run the statement.
+  spawnSync(process.execPath, [PRISMA_CLI, "db", "execute", "--stdin", "--schema", path.join(ROOT, "prisma", "schema.prisma")], {
+    cwd: ROOT,
+    env: process.env,
+    input: `DROP SCHEMA IF EXISTS ${schema} CASCADE;`,
+    encoding: "utf8",
+  });
+}
+
+async function stop() {
+  if (ctx.server) await new Promise((resolve) => ctx.server.close(resolve));
+  ctx.server = undefined;
+  try {
+    await dropSchema();
+  } finally {
+    if (ctx.prisma) await ctx.prisma.$disconnect();
+    if (ctx.staged) ctx.staged.dispose();
+  }
+}
+
+// Empties every table of this test's schema (never another schema: the connection's search_path is the test schema).
+async function reset() {
+  await ctx.prisma.$executeRawUnsafe('TRUNCATE "AuditLog", "PasswordResetToken", "Attendance", "User", "OrgUnit", "Organization" RESTART IDENTITY CASCADE');
+  ctx.organizationId = undefined; // the Organization of the previous test is gone
+  ctx.mainUnit = undefined;
+}
+
+// A raw statement or query on this test's schema. Parameters are positional ($1, $2 ...).
+const sql = (text, ...params) => ctx.prisma.$queryRawUnsafe(text, ...params);
+const exec = (text, ...params) => ctx.prisma.$executeRawUnsafe(text, ...params);
+
+// The error PostgreSQL raised - or null when the statement succeeded:
+//   code        the SQLSTATE (23505 unique, 23503 foreign key, 23514 check, 23502 not null, 42501 trigger...)
+//   constraint  the constraint's name, when PostgreSQL names it in the message (check and foreign-key violations do)
+//   key         for a UNIQUE violation, the columns of the index, e.g. '"userId", "workDate"' (Prisma's message carries
+//               PostgreSQL's DETAIL line, which has the key but not the index name)
+//   message     the text
+// Prisma reports a raw-query failure as P2010 with the SQLSTATE in meta, a model-API failure with its own code.
+async function failure(promiseOrFn) {
+  try {
+    await (typeof promiseOrFn === "function" ? promiseOrFn() : promiseOrFn);
+    return null;
+  } catch (err) {
+    const message = String(err.meta?.message ?? err.message ?? "");
+    return {
+      code: err.meta?.code ?? err.code ?? null,
+      prismaCode: err.code ?? null,
+      message,
+      constraint: /constraint "([^"]+)"/.exec(message)?.[1] ?? null,
+      key: /Key \((.+?)\)=\(/.exec(message)?.[1] ?? null,
+    };
+  }
+}
+
+// ---- data builders (model API: the schema of this test must be fully migrated) -------------------------------------------------
+// An Organization together with its first unit, in ONE transaction (the database requires a unit at commit).
+async function createOrganization(name = `Organization ${++counter}`, unitName = "First unit") {
+  return ctx.prisma.$transaction(async (tx) => {
+    const organization = await tx.organization.create({ data: { name } });
+    const unit = await tx.orgUnit.create({ data: { name: unitName, organizationId: organization.id } });
+    return { organization, unit };
+  });
+}
+
+async function createOrgUnit({ organizationId, name, parentId = null }) {
+  return ctx.prisma.orgUnit.create({ data: { name, parentId, organizationId } });
+}
+
+// The one Organization of an installation (Phase 1): created once per test, then reused by createUser / seedWorld.
+async function useDefaultOrganization() {
+  const { organization, unit } = await createOrganization("Default Organization", "Main Unit");
+  ctx.organizationId = organization.id;
+  ctx.mainUnit = unit;
+  return organization;
+}
+
+// The installation's Organization, created on demand (with its first unit, "Main Unit") when the test has not made one.
+let creatingDefaultOrganization; // single flight: concurrent createUser() calls must not create several Organizations
+async function ensureDefaultOrganization() {
+  if (!ctx.organizationId) {
+    creatingDefaultOrganization ??= useDefaultOrganization().finally(() => {
+      creatingDefaultOrganization = undefined;
+    });
+    await creatingDefaultOrganization;
+  }
+  return ctx.organizationId;
+}
+
+// Creates a user and a valid token for it. `orgUnitId` is the unit's id; its Organization is taken from the unit (or from
+// `organizationId`, or the default one). With `password` the user can really log in.
+// The approved rule: an ADMIN has no unit, an ACTIVE MANAGER or EMPLOYEE has one. A test that does not care which unit gets the
+// Organization's first unit; to build a legacy account (inactive, no unit) pass { isActive: false }.
+async function createUser(role = "EMPLOYEE", orgUnitId = null, { password, isActive = true, name, organizationId } = {}) {
+  const n = ++counter; // taken NOW: callers run concurrently, and `counter` has moved on by the time the awaits below finish
+  if (!orgUnitId && isActive && (role === "MANAGER" || role === "EMPLOYEE")) {
+    await ensureDefaultOrganization();
+    orgUnitId = ctx.mainUnit.id;
+  }
+  let organization = organizationId ?? (role === "SUPER_ADMIN" ? null : await ensureDefaultOrganization());
+  if (orgUnitId) organization = (await ctx.prisma.orgUnit.findUnique({ where: { id: orgUnitId }, select: { organizationId: true } })).organizationId;
+  const user = await ctx.prisma.user.create({
+    data: {
+      name: name ?? `${role} ${n}`,
+      email: `${role.toLowerCase()}${n}@hr.test`,
+      passwordHash: password ? await ctx.hashPassword(password) : "not-a-real-hash",
+      role,
+      organizationId: role === "SUPER_ADMIN" ? null : organization,
+      orgUnitId,
+      isActive,
+    },
+  });
+  return { ...user, password, token: ctx.createToken ? ctx.createToken(user) : undefined };
+}
+
+const startOfUtcDay = (d) => new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate()));
+
+// Inserts a session directly. Times are relative to now: `checkedInHoursAgo`, and `workedHours` when it is closed.
+async function seedSession(user, { checkedInHoursAgo, workedHours = null, autoClosed = false, now = Date.now() }) {
+  const checkInAt = new Date(Math.floor(now - checkedInHoursAgo * HOUR));
+  return ctx.prisma.attendance.create({
+    data: {
+      userId: user.id,
+      workDate: startOfUtcDay(checkInAt),
+      checkInAt,
+      checkOutAt: workedHours === null ? null : new Date(checkInAt.getTime() + workedHours * HOUR),
+      autoClosed,
+    },
+  });
+}
+
+// ---- HTTP (the real app, through fetch) ---------------------------------------------------------------------------------
+// One request. Returns { status, body, headers, get(name) } - the small subset of a Supertest response the tests use.
+async function request(token, method, route, body) {
+  const headers = { accept: "application/json" };
+  if (token) headers.authorization = `Bearer ${token}`;
+  if (body !== undefined) headers["content-type"] = "application/json";
+  const response = await fetch(ctx.baseUrl + route, { method: method.toUpperCase(), headers, body: body === undefined ? undefined : JSON.stringify(body) });
+  const text = await response.text();
+  let parsed = text;
+  try {
+    parsed = text === "" ? {} : JSON.parse(text);
+  } catch {
+    // not JSON: the raw text stays in `body`
+  }
+  return { status: response.status, body: parsed, headers: response.headers, get: (name) => response.headers.get(name) };
+}
+
+// `user` may be null (anonymous).
+const req = (user, method, route, body) => request(user ? user.token : undefined, method, route, body);
+// Same, with a raw token, returning { status, body }.
+async function call(token, method, route, body) {
+  const { status, body: parsed } = await request(token, method, route, body);
+  return { status, body: parsed };
+}
+
+// A token for the user as the database knows them NOW (after a password change, a role change... the version moved on).
+async function freshToken(user) {
+  return ctx.createToken(await ctx.prisma.user.findUnique({ where: { id: user.id } }));
+}
+
+const rows = (userId) => ctx.prisma.attendance.findMany({ where: { userId }, orderBy: { checkInAt: "asc" } });
+
+// Everything the API can change, as one string: compare before/after to prove a refused request changed nothing.
+async function snapshot() {
+  const { prisma } = ctx;
+  return JSON.stringify({
+    organizations: await prisma.organization.findMany({ orderBy: { id: "asc" } }),
+    users: await prisma.user.findMany({ orderBy: { id: "asc" } }),
+    units: await prisma.orgUnit.findMany({ orderBy: { id: "asc" } }),
+    attendance: await prisma.attendance.findMany({ orderBy: { id: "asc" } }),
+    audit: await prisma.auditLog.findMany({ orderBy: { id: "asc" } }),
+  });
+}
+
+module.exports = {
+  ROOT,
+  ctx,
+  HOUR,
+  JWT_SECRET,
+  resolveBaseUrl,
+  applicationTargets,
+  sameTarget,
+  migrationNames,
+  start,
+  stop,
+  reset,
+  sql,
+  exec,
+  failure,
+  createOrganization,
+  createOrgUnit,
+  useDefaultOrganization,
+  createUser,
+  freshToken,
+  seedSession,
+  req,
+  call,
+  rows,
+  snapshot,
+};

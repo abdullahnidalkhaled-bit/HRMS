@@ -3,6 +3,7 @@ const { orgTreeCacheSeconds } = require("../../config/env");
 const AppError = require("../../utils/AppError");
 const audit = require("../../utils/audit");
 const { getSubtreeIds, getSubtreeRows, getVisibleUnitIds } = require("../../utils/orgTree");
+const { getInstallationOrganizationId } = require("../../utils/organization");
 
 const UNIT_SELECT = {
   id: true,
@@ -54,19 +55,23 @@ function invalidateTreeCache() {
   treeCache = { expiresAt: 0, tree: null };
 }
 
+// Returns the parent with its Organization: a child always belongs to its parent's Organization.
 async function assertParentExists(db, parentId) {
   const parent = await db.orgUnit.findUnique({
     where: { id: parentId },
-    select: { id: true },
+    select: { id: true, organizationId: true },
   });
   if (!parent)
     throw new AppError(400, "INVALID_PARENT", "Parent unit does not exist");
+  return parent;
 }
 
 // The unique indexes cannot give a friendly answer in all cases; this check is for the message, the index is the guard.
-async function assertNameFree(db, parentId, name, excludeId) {
+// Names are unique among siblings, and root names (parentId null) per Organization.
+async function assertNameFree(db, organizationId, parentId, name, excludeId) {
   const duplicate = await db.orgUnit.findFirst({
     where: {
+      organizationId,
       parentId,
       name: { equals: name, mode: "insensitive" },
       ...(excludeId ? { id: { not: excludeId } } : {}),
@@ -84,10 +89,12 @@ async function assertNameFree(db, parentId, name, excludeId) {
 async function createUnit({ name, parentId }) {
   const parent = parentId ?? null;
   return withHierarchyLock(async (tx) => {
-    if (parent) await assertParentExists(tx, parent);
-    await assertNameFree(tx, parent, name);
+    const parentUnit = parent ? await assertParentExists(tx, parent) : null;
+    // A child belongs to its parent's Organization; a root unit to the installation's (Phase 1: exactly one, see utils/organization.js).
+    const organizationId = parentUnit ? parentUnit.organizationId : await getInstallationOrganizationId(tx);
+    await assertNameFree(tx, organizationId, parent, name);
     const unit = await tx.orgUnit.create({
-      data: { name, parentId: parent },
+      data: { name, parentId: parent, organizationId },
       select: UNIT_SELECT,
     });
     await audit.record(tx, { action: "ORG_UNIT_CREATED", entity: "OrgUnit", entityId: unit.id, after: unit });
@@ -162,7 +169,7 @@ async function getUnit(actor, id) {
 async function updateUnit(id, data) {
   return withHierarchyLock(async (tx) => {
     // Everything below is read AFTER the lock was taken, through `tx`, so it cannot be stale.
-    const unit = await tx.orgUnit.findUnique({ where: { id }, select: UNIT_SELECT });
+    const unit = await tx.orgUnit.findUnique({ where: { id }, select: { ...UNIT_SELECT, organizationId: true } });
     if (!unit)
       throw new AppError(404, "NOT_FOUND", "Organizational unit not found");
 
@@ -177,7 +184,15 @@ async function updateUnit(id, data) {
           "A unit cannot be its own parent",
         );
       }
-      await assertParentExists(tx, newParentId);
+      const newParent = await assertParentExists(tx, newParentId);
+      // PostgreSQL refuses it too (composite foreign key "OrgUnit_parent_same_organization_fkey"); this is the clear answer.
+      if (newParent.organizationId !== unit.organizationId) {
+        throw new AppError(
+          400,
+          "INVALID_HIERARCHY",
+          "A unit cannot be moved under a unit of another organization",
+        );
+      }
       // Cycle guard: the new parent must not be this unit or one of its descendants.
       const subtree = await getSubtreeIds(id, tx);
       if (subtree.includes(newParentId)) {
@@ -189,7 +204,7 @@ async function updateUnit(id, data) {
       }
     }
 
-    await assertNameFree(tx, newParentId, newName, id);
+    await assertNameFree(tx, unit.organizationId, newParentId, newName, id);
     const updated = await tx.orgUnit.update({
       where: { id },
       data: { name: newName, parentId: newParentId },
@@ -209,7 +224,7 @@ async function deleteUnit(id) {
   await withHierarchyLock(async (tx) => {
     const unit = await tx.orgUnit.findUnique({
       where: { id },
-      select: { ...UNIT_SELECT, _count: { select: { children: true, users: true } } },
+      select: { ...UNIT_SELECT, organizationId: true, _count: { select: { children: true, users: true } } },
     });
     if (!unit)
       throw new AppError(404, "NOT_FOUND", "Organizational unit not found");
@@ -224,6 +239,12 @@ async function deleteUnit(id) {
           users: unit._count.users,
         },
       );
+    }
+    // An Organization always keeps at least one unit. PostgreSQL enforces it too (deferred constraint trigger
+    // "OrgUnit_organization_keeps_unit"); this is the clear answer. (Phase 3 replaces deletion by deactivation.)
+    const otherUnits = await tx.orgUnit.count({ where: { organizationId: unit.organizationId, id: { not: id } } });
+    if (otherUnits === 0) {
+      throw new AppError(409, "LAST_ORG_UNIT", "An organization must keep at least one organizational unit");
     }
     await tx.orgUnit.delete({ where: { id } }); // FK Restrict is the last line of defense
     await audit.record(tx, { action: "ORG_UNIT_DELETED", entity: "OrgUnit", entityId: id, before: unit });
