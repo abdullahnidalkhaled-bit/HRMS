@@ -2,8 +2,9 @@
 // the installation's for a root), root names are checked per Organization, and an Organization keeps at least one unit. The API
 // responses did not change shape. Needs TEST_DATABASE_URL (see README, "Testing").
 //
-// ORDER MATTERS in this file: until Phase 2 an installation has ONE Organization, and creating a root unit takes it (see
-// utils/organization.js). The cross-Organization cases therefore come last, after a second Organization has been added with SQL.
+// An ADMIN acts in their own Organization (utils/permissions.js); a SUPER_ADMIN in any, and names the Organization of a root unit. The cross-
+// Organization cases come last, after a second Organization has been added with SQL; they are made by a SUPER_ADMIN, and the ADMIN's view of
+// the same request is asserted next to each (the full isolation matrix is tests/authorization/organization-isolation.integration.test.js).
 const { describe, test, before, after } = require("node:test");
 const assert = require("node:assert/strict");
 const h = require("../support/db");
@@ -11,19 +12,23 @@ const h = require("../support/db");
 describe("org units and Organizations (Phase 1)", () => {
   let organization;
   let admin;
+  let superAdmin;
 
   const create = (body) => h.req(admin, "POST", "/api/org-units", body);
+  const createAsSuper = (body) => h.req(superAdmin, "POST", "/api/org-units", body);
+  const removeAsSuper = (id) => h.req(superAdmin, "DELETE", `/api/org-units/${id}`);
   const row = (id) => h.ctx.prisma.orgUnit.findUnique({ where: { id } });
 
   before(async () => {
     await h.start();
     organization = await h.useDefaultOrganization(); // the installation's Organization, with its first unit "Main Unit"
     admin = await h.createUser("ADMIN", null, { password: "Passw0rd-1" });
+    superAdmin = await h.createUser("SUPER_ADMIN", null, { password: "Passw0rd-1" });
   });
   after(h.stop);
 
   describe("creating", () => {
-    test("a root unit belongs to the installation's Organization; the response shape has no organization field", async () => {
+    test("a root unit belongs to the ADMIN's Organization; the response shape has no organization field", async () => {
       const res = await create({ name: "HQ" });
       assert.equal(res.status, 201, JSON.stringify(res.body));
       assert.deepEqual(Object.keys(res.body).sort(), ["createdAt", "id", "name", "parentId", "updatedAt"]);
@@ -138,39 +143,49 @@ describe("org units and Organizations (Phase 1)", () => {
     });
   });
 
-  describe("with a SECOND Organization (added with SQL: there is no API for it before Phase 2)", () => {
+  describe("with a SECOND Organization (added with SQL here: POST /api/organizations is tested in tests/organizations)", () => {
     let other;
     before(async () => {
       other = await h.createOrganization("Foreign organization", "Foreign first unit");
     });
 
-    test("a child unit belongs to its PARENT's Organization, not to the installation's", async () => {
-      const inOther = await create({ name: "Team in the foreign organization", parentId: other.unit.id });
+    test("a child unit belongs to its PARENT's Organization, not to the caller's: a SUPER_ADMIN creates it; for the first Organization's ADMIN the parent does not exist", async () => {
+      const inOther = await createAsSuper({ name: "Team in the foreign organization", parentId: other.unit.id });
       assert.equal(inOther.status, 201, JSON.stringify(inOther.body));
       assert.equal((await row(inOther.body.id)).organizationId, other.organization.id);
+      const byAdmin = await create({ name: "Intruder", parentId: other.unit.id });
+      assert.equal(byAdmin.status, 400);
+      assert.equal(byAdmin.body.error.code, "INVALID_PARENT");
+      assert.equal(await h.ctx.prisma.orgUnit.count({ where: { name: "Intruder" } }), 0);
     });
 
     test("moving a unit under a unit of ANOTHER Organization is refused with INVALID_HIERARCHY, and nothing changes", async () => {
       const mine = await h.ctx.prisma.orgUnit.findFirst({ where: { organizationId: organization.id, isActive: true } });
-      const res = await h.req(admin, "PATCH", `/api/org-units/${mine.id}`, { parentId: other.unit.id });
+      const res = await h.req(superAdmin, "PATCH", `/api/org-units/${mine.id}`, { parentId: other.unit.id });
       assert.equal(res.status, 400);
       assert.equal(res.body.error.code, "INVALID_HIERARCHY");
       assert.match(res.body.error.message, /another organization/);
+      assert.equal((await row(mine.id)).parentId, mine.parentId);
+      // for the ADMIN of the first Organization the other one's unit simply does not exist
+      const byAdmin = await h.req(admin, "PATCH", `/api/org-units/${mine.id}`, { parentId: other.unit.id });
+      assert.equal(byAdmin.status, 400);
+      assert.equal(byAdmin.body.error.code, "INVALID_PARENT");
       assert.equal((await row(mine.id)).parentId, mine.parentId);
     });
 
     test("another Organization's last unit is protected too; once it has a second unit, one can go - never both", async () => {
       const fresh = await h.createOrganization("Organization for the last-unit rule", "Its first unit");
-      const second = (await create({ name: "Second unit", parentId: fresh.unit.id })).body;
-      assert.equal((await h.req(admin, "DELETE", `/api/org-units/${second.id}`)).status, 204);
-      const res = await h.req(admin, "DELETE", `/api/org-units/${fresh.unit.id}`);
+      const second = (await createAsSuper({ name: "Second unit", parentId: fresh.unit.id })).body;
+      assert.equal((await removeAsSuper(second.id)).status, 204);
+      const res = await removeAsSuper(fresh.unit.id);
       assert.equal(res.status, 409, "the remaining unit is the last one");
       assert.equal(res.body.error.code, "LAST_ORG_UNIT");
     });
 
     test("an Organization whose ONLY unit row is this unit answers with the original message of the API", async () => {
       const solo = await h.createOrganization("Organization with one unit row", "Only unit");
-      const res = await h.req(admin, "DELETE", `/api/org-units/${solo.unit.id}`);
+      assert.equal((await h.req(admin, "DELETE", `/api/org-units/${solo.unit.id}`)).status, 404, "for the first Organization's ADMIN this unit does not exist");
+      const res = await removeAsSuper(solo.unit.id);
       assert.equal(res.status, 409);
       assert.equal(res.body.error.code, "LAST_ORG_UNIT");
       assert.match(res.body.error.message, /must keep at least one organizational unit/);
@@ -180,7 +195,7 @@ describe("org units and Organizations (Phase 1)", () => {
     test("deleting the last ACTIVE unit of an active Organization is a clean 409 LAST_ORG_UNIT (inactive units remain): the database would refuse it too", async () => {
       const fresh = await h.createOrganization("Organization for the active-unit rule", "Its only active unit");
       await h.ctx.prisma.orgUnit.create({ data: { name: "Dormant unit", organizationId: fresh.organization.id, isActive: false } });
-      const res = await h.req(admin, "DELETE", `/api/org-units/${fresh.unit.id}`);
+      const res = await removeAsSuper(fresh.unit.id);
       assert.equal(res.status, 409, JSON.stringify(res.body));
       assert.equal(res.body.error.code, "LAST_ORG_UNIT");
       assert.match(res.body.error.message, /active organization must keep at least one active organizational unit/);
@@ -191,17 +206,34 @@ describe("org units and Organizations (Phase 1)", () => {
       const dormant = await h.createOrganization("Dormant organization", "Its active unit");
       await h.ctx.prisma.orgUnit.create({ data: { name: "Dormant unit", organizationId: dormant.organization.id, isActive: false } });
       await h.ctx.prisma.organization.update({ where: { id: dormant.organization.id }, data: { isActive: false } });
-      const res = await h.req(admin, "DELETE", `/api/org-units/${dormant.unit.id}`);
+      const res = await removeAsSuper(dormant.unit.id);
       assert.equal(res.status, 204, JSON.stringify(res.body));
       assert.equal((await row(dormant.unit.id)).isActive, false, "deactivated, not deleted");
     });
 
-    test("root creation with several Organizations is not supported before Phase 2: a clean 500, nothing is created", async () => {
+    // Phase 1 answered "a clean 500" here, because nothing said which Organization a root unit was for (the transitional rule of
+    // utils/organization.js). Phase 2 says: the caller's. An ADMIN's root unit goes to THEIR Organization; a SUPER_ADMIN must name one.
+    test("root creation with several Organizations: an ADMIN's root goes to their own Organization; a SUPER_ADMIN must name the Organization (400 otherwise) and can name any", async () => {
+      const mine = await create({ name: "Ambiguous root" });
+      assert.equal(mine.status, 201, JSON.stringify(mine.body));
+      assert.equal((await row(mine.body.id)).organizationId, organization.id);
+
       const before = await h.ctx.prisma.orgUnit.count();
-      const res = await create({ name: "Ambiguous root" });
-      assert.equal(res.status, 500);
-      assert.equal(res.body.error.code, "INTERNAL_ERROR");
-      assert.equal(await h.ctx.prisma.orgUnit.count(), before);
+      const unnamed = await createAsSuper({ name: "Root without an Organization" });
+      assert.equal(unnamed.status, 400);
+      assert.equal(unnamed.body.error.code, "INVALID_ORGANIZATION");
+      assert.equal(await h.ctx.prisma.orgUnit.count(), before, "nothing was created");
+
+      const named = await createAsSuper({ name: "Root of the foreign organization", organizationId: other.organization.id });
+      assert.equal(named.status, 201, JSON.stringify(named.body));
+      assert.equal((await row(named.body.id)).organizationId, other.organization.id);
+
+      const stranger = await create({ name: "Root pushed into the foreign organization", organizationId: other.organization.id });
+      assert.equal(stranger.status, 403, "an ADMIN cannot name another Organization");
+      assert.equal(stranger.body.error.code, "FORBIDDEN");
+      const unknown = await createAsSuper({ name: "Root of nowhere", organizationId: "00000000-0000-4000-8000-000000000000" });
+      assert.equal(unknown.status, 400);
+      assert.equal(unknown.body.error.code, "INVALID_ORGANIZATION");
     });
   });
 });

@@ -4,13 +4,17 @@
 //
 // WHO DOES WHAT. Unit changes and the creation of Organizations are made by the RESTRICTED application role (h.runtimeClient():
 // not the migration role, not a superuser): so these tests also prove that SELECT on "Organization" and "OrgUnit" is all the
-// triggers need (they take one advisory lock and only read). Updating an existing Organization (deactivating, re-activating) is made
-// by the MIGRATION role, because the application role has no UPDATE on "Organization": nothing in the application updates one yet.
-// PHYSICAL deletes of units are made by the MIGRATION role in these tests: the application role has no DELETE privilege on "OrgUnit" any
-// more (units are deactivated, never deleted: DELETE /api/org-units/:id deactivates). The triggers must still hold for every writer that
-// CAN delete (the owner, a superuser), which is what the delete cases below prove; the application role's own way of removing a unit
-// is the deactivation tests above them, and its lack of DELETE is proven in restricted-role.integration.test.js.
-// Fixtures are built by the migration role. Concurrency uses SEPARATE database connections (one client = one connection pool per
+// triggers need (they take one advisory lock and only read).
+// Two GUARANTEES, proven by two kinds of test, and never mixed up:
+//   - what the application role MAY and MAY NOT do (the privilege rules: no DELETE and no TRUNCATE on "OrgUnit", UPDATE but not DELETE
+//     for deactivation ...) is in restricted-role.integration.test.js and org-units/deactivation.integration.test.js;
+//   - what the DATABASE refuses whoever asks, as long as the writer is allowed to try (these tests): the minimum-one-unit rule, the
+//     minimum-one-ACTIVE-unit rule, an Organization that cannot be re-activated without an active unit, a unit that cannot be moved out
+//     of an Organization that would be left without one. The writer here is the INTEGRITY role (h.integrityClient()): a temporary role
+//     that is NOT a superuser and has no role attribute, with SELECT, INSERT, UPDATE and DELETE on "Organization", "OrgUnit" and "User"
+//     - the privileges the application role deliberately lacks (DELETE on "OrgUnit", UPDATE on "Organization": nothing in the application
+//     updates an Organization yet, and units are deactivated, never deleted). A superuser is not used for any statement under test.
+// Fixtures (the setup of a case) are built by the harness's own privileged client. Concurrency uses SEPARATE database connections (one client = one connection pool per
 // transaction), against a real PostgreSQL. The multi-operation and N-way cases are in organization-lock-ordering.integration.test.js.
 //
 // The two-party races are proven in two ways:
@@ -34,20 +38,20 @@ const id = (prefix) => `${prefix}-${crypto.randomUUID()}`;
 
 describe("an active Organization always has at least one active unit", () => {
   let rt; // the application role
-  let rtA; // two more connections of the application role and two of the migration role, for the races
+  let rtA; // two more connections of the application role and two of the integrity role, for the races
   let rtB;
-  let adminA;
-  let adminB;
-  let admin; // the migration role: updates of Organizations
+  let integrityA;
+  let integrityB;
+  let integrity; // the integrity role: updates of Organizations, physical deletes of units
 
   before(async () => {
     await h.start({ app: false });
     [rt, rtA, rtB] = [h.runtimeClient("rt"), h.runtimeClient("rtA"), h.runtimeClient("rtB")];
-    [admin, adminA, adminB] = [h.migrationClient("admin"), h.migrationClient("adminA"), h.migrationClient("adminB")];
+    [integrity, integrityA, integrityB] = [await h.integrityClient("integrity"), await h.integrityClient("integrityA"), await h.integrityClient("integrityB")];
   });
   after(() => h.stop());
 
-  // ---- fixtures (migration role) and readers -------------------------------------------------------------------------------
+  // ---- fixtures (the harness's privileged client) and readers -------------------------------------------------------------------------------
   // `units`: one flag per unit, true = active.
   async function organization({ active = true, units = [true] } = {}) {
     const orgId = id("org");
@@ -127,7 +131,7 @@ describe("an active Organization always has at least one active unit", () => {
 
     test("3c. nor deleted: the last active unit is protected from physical deletion too (the older row rule does not apply here)", async () => {
       const { orgId, unitIds } = await organization({ units: [true, false] });
-      const error = await h.failure(admin.$executeRawUnsafe(`DELETE FROM "OrgUnit" WHERE "id" = $1`, unitIds[0]));
+      const error = await h.failure(integrity.$executeRawUnsafe(`DELETE FROM "OrgUnit" WHERE "id" = $1`, unitIds[0]));
       assert.equal(error?.code, "23514");
       assert.match(error.message, KEEP_ACTIVE);
       assert.ok(!KEEP_ROWS.test(error.message), "the new, more precise rule answered: the unit-row rule was satisfied");
@@ -144,7 +148,7 @@ describe("an active Organization always has at least one active unit", () => {
       const { orgId, unitIds } = await organization({ units: [true, false, false] });
       assert.equal(await h.failure(setUnit(rt, unitIds[1], true)), null);
       assert.equal(await h.failure(setUnit(rt, unitIds[0], false)), null, "another active unit now exists");
-      assert.equal(await h.failure(admin.$executeRawUnsafe(`DELETE FROM "OrgUnit" WHERE "id" = $1`, unitIds[2])), null, "an inactive unit is deletable while one unit row at least remains");
+      assert.equal(await h.failure(integrity.$executeRawUnsafe(`DELETE FROM "OrgUnit" WHERE "id" = $1`, unitIds[2])), null, "an inactive unit is deletable while one unit row at least remains");
       assert.equal(await activeUnits(orgId), 1);
     });
 
@@ -159,11 +163,11 @@ describe("an active Organization always has at least one active unit", () => {
     });
   });
 
-  // ---- 5, 6: deactivating the Organization (the migration role: the application role has no UPDATE on Organization) --------------
+  // ---- 5, 6: deactivating the Organization (the integrity role: the application role has no UPDATE on Organization) --------------
   describe("deactivating an Organization", () => {
     test("5. is allowed and does NOT deactivate its units", async () => {
       const { orgId } = await organization({ units: [true, true, false] });
-      assert.equal(await h.failure(setOrganization(admin, orgId, false)), null);
+      assert.equal(await h.failure(setOrganization(integrity, orgId, false)), null);
       assert.equal(await organizationActive(orgId), false);
       assert.equal(await activeUnits(orgId), 2, "its active units are untouched");
       assert.equal(await allUnits(orgId), 3);
@@ -180,7 +184,7 @@ describe("an active Organization always has at least one active unit", () => {
     test("6b. deactivating the Organization and its units in ONE transaction works in either order", async () => {
       for (const organizationFirst of [true, false]) {
         const { orgId, unitIds } = await organization({ units: [true] });
-        await admin.$transaction(async (tx) => {
+        await integrity.$transaction(async (tx) => {
           if (organizationFirst) await setOrganization(tx, orgId, false);
           await setUnit(tx, unitIds[0], false);
           if (!organizationFirst) await setOrganization(tx, orgId, false);
@@ -192,7 +196,7 @@ describe("an active Organization always has at least one active unit", () => {
 
     test("6c. the unit-row rule still holds for an inactive Organization: its LAST unit row cannot be deleted", async () => {
       const { unitIds } = await organization({ active: false, units: [false] });
-      const error = await h.failure(admin.$executeRawUnsafe(`DELETE FROM "OrgUnit" WHERE "id" = $1`, unitIds[0]));
+      const error = await h.failure(integrity.$executeRawUnsafe(`DELETE FROM "OrgUnit" WHERE "id" = $1`, unitIds[0]));
       assert.equal(error?.code, "23514");
       assert.match(error.message, KEEP_ROWS);
     });
@@ -202,7 +206,7 @@ describe("an active Organization always has at least one active unit", () => {
   describe("re-activating an Organization", () => {
     test("7. is refused while it has zero active units (SQLSTATE 23514), and it stays inactive", async () => {
       const { orgId } = await organization({ active: false, units: [false, false] });
-      const error = await h.failure(setOrganization(admin, orgId, true));
+      const error = await h.failure(setOrganization(integrity, orgId, true));
       assert.equal(error?.code, "23514");
       assert.match(error.message, CONTAIN_ACTIVE);
       assert.equal(await organizationActive(orgId), false);
@@ -210,13 +214,13 @@ describe("an active Organization always has at least one active unit", () => {
 
     test("8. is allowed when at least one unit is active", async () => {
       const { orgId } = await organization({ active: false, units: [true, false] });
-      assert.equal(await h.failure(setOrganization(admin, orgId, true)), null);
+      assert.equal(await h.failure(setOrganization(integrity, orgId, true)), null);
       assert.equal(await organizationActive(orgId), true);
     });
 
     test("8b. ... also when the active unit is activated in the SAME transaction", async () => {
       const { orgId, unitIds } = await organization({ active: false, units: [false] });
-      await admin.$transaction(async (tx) => {
+      await integrity.$transaction(async (tx) => {
         await setOrganization(tx, orgId, true);
         await setUnit(tx, unitIds[0], true);
       });
@@ -226,7 +230,7 @@ describe("an active Organization always has at least one active unit", () => {
 
     test("8c. an update of the Organization that does not touch isActive (a rename) is not affected by the rule", async () => {
       const { orgId } = await organization({ active: false, units: [false] });
-      assert.equal(await h.failure(admin.$executeRawUnsafe(`UPDATE "Organization" SET "name" = 'Renamed dormant' WHERE "id" = $1`, orgId)), null);
+      assert.equal(await h.failure(integrity.$executeRawUnsafe(`UPDATE "Organization" SET "name" = 'Renamed dormant' WHERE "id" = $1`, orgId)), null);
     });
   });
 
@@ -268,10 +272,10 @@ describe("an active Organization always has at least one active unit", () => {
     });
 
     test("10. DETERMINISTIC: re-activating the Organization while another transaction deactivates its only active unit", async (t) => {
-      // the Organization is re-activated first (by the migration role) and checked; the application role then deactivates the unit
+      // the Organization is re-activated first (by the integrity role) and checked; the application role then deactivates the unit
       const { orgId, unitIds } = await organization({ active: false, units: [true] });
       const result = await holdAndRace(
-        { client: adminA, work: (tx) => setOrganization(tx, orgId, true) },
+        { client: integrityA, work: (tx) => setOrganization(tx, orgId, true) },
         [{ client: rtB, work: (tx) => setUnit(tx, unitIds[0], false) }],
       );
       t.diagnostic(`re-activation + deactivation: ${summary([result.holder, ...result.challengers])}`);
@@ -288,7 +292,7 @@ describe("an active Organization always has at least one active unit", () => {
       const { orgId, unitIds } = await organization({ active: false, units: [true] });
       const result = await holdAndRace(
         { client: rtA, work: (tx) => setUnit(tx, unitIds[0], false) },
-        [{ client: adminB, work: (tx) => setOrganization(tx, orgId, true) }],
+        [{ client: integrityB, work: (tx) => setOrganization(tx, orgId, true) }],
       );
       t.diagnostic(`deactivation + re-activation: ${summary([result.holder, ...result.challengers])}`);
       assert.equal(result.blocked, 1);
@@ -312,7 +316,7 @@ describe("an active Organization always has at least one active unit", () => {
               await together.arrive();
             }
           });
-        const results = await Promise.all([step(adminA, (tx) => setOrganization(tx, orgId, true)), step(rtB, (tx) => setUnit(tx, unitIds[0], false))]);
+        const results = await Promise.all([step(integrityA, (tx) => setOrganization(tx, orgId, true)), step(rtB, (tx) => setUnit(tx, unitIds[0], false))]);
         const [state] = await h.sql(`SELECT o."isActive" AS org, (SELECT count(*)::int FROM "OrgUnit" u WHERE u."organizationId" = o."id" AND u."isActive") AS active FROM "Organization" o WHERE o."id" = $1`, orgId);
         assert.ok(!(state.org && state.active === 0), `round ${round}: organization active=${state.org}, active units=${state.active} (${summary(results)})`);
       }

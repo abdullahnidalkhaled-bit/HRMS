@@ -62,8 +62,9 @@ describe("prisma/db-roles.sql and the privilege statements of the migrations", (
   const EXPECTED = {
     Attendance: ["INSERT", "SELECT", "UPDATE"],
     AuditLog: ["INSERT", "SELECT"],
+    ManagerAssignmentHistory: ["INSERT", "SELECT"], // Phase 3: append-only; PostgreSQL writes the rows, as the invoker
     OrgUnit: ["INSERT", "SELECT", "UPDATE"], // units are deactivated, never deleted
-    Organization: ["INSERT", "SELECT"],
+    Organization: ["INSERT", "SELECT", "UPDATE"], // Phase 2: a SUPER_ADMIN renames, deactivates and re-activates Organizations
     PasswordResetToken: ["DELETE", "INSERT", "SELECT", "UPDATE"],
     SystemConfiguration: ["SELECT"],
     User: ["INSERT", "SELECT", "UPDATE"],
@@ -251,9 +252,33 @@ describe("prisma/db-roles.sql and the privilege statements of the migrations", (
       });
     });
 
+    test("organization_management_privilege: UPDATE on Organization is given back (a SUPER_ADMIN manages Organizations), never DELETE, and nothing else changes", async () => {
+      await withRole(async (role) => {
+        await h.exec(`GRANT SELECT, INSERT ON "Organization" TO "${role}"`); // what organization_check_gate left
+        await h.exec(`GRANT SELECT, INSERT, UPDATE, DELETE ON "PasswordResetToken" TO "${role}"`);
+        const block = grantsBlock("20261210100000_organization_management_privilege").replaceAll("hr_app", role);
+        assert.equal(await h.failure(h.exec(block)), null);
+        const got = await privilegesOf(role);
+        assert.deepEqual(got.Organization, ["INSERT", "SELECT", "UPDATE"]);
+        assert.deepEqual(got.PasswordResetToken, ["DELETE", "INSERT", "SELECT", "UPDATE"], "other tables are not touched");
+      });
+    });
+
+    test("manager_assignment_history: SELECT and INSERT on the new table (never UPDATE, DELETE or TRUNCATE), nothing else changes", async () => {
+      await withRole(async (role) => {
+        await h.exec(`GRANT ALL ON "ManagerAssignmentHistory" TO "${role}"`); // what a default privilege could have handed over
+        await h.exec(`GRANT SELECT, INSERT, UPDATE, DELETE ON "PasswordResetToken" TO "${role}"`);
+        const block = grantsBlock("20261211100000_manager_assignment_history").replaceAll("hr_app", role);
+        assert.equal(await h.failure(h.exec(block)), null);
+        const got = await privilegesOf(role);
+        assert.deepEqual(got.ManagerAssignmentHistory, ["INSERT", "SELECT"]);
+        assert.deepEqual(got.PasswordResetToken, ["DELETE", "INSERT", "SELECT", "UPDATE"], "other tables are not touched");
+      });
+    });
+
     test("both privilege statements do nothing when the role does not exist", async () => {
       const absent = `hr_it_absent_${crypto.randomBytes(3).toString("hex")}`;
-      for (const name of ["20261209130000_business_time_zone", "20261209130100_organization_check_gate", "20261209140000_orgunit_names_among_active_units"]) {
+      for (const name of ["20261209130000_business_time_zone", "20261209130100_organization_check_gate", "20261209140000_orgunit_names_among_active_units", "20261210100000_organization_management_privilege", "20261211100000_manager_assignment_history"]) {
         assert.equal(await h.failure(h.exec(grantsBlock(name).replaceAll("hr_app", absent))), null, name);
       }
     });

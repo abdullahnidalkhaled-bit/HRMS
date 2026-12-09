@@ -29,11 +29,12 @@ async function getSubtreeRows(rootId, db = prisma) {
 }
 
 // Which org units the actor may see:
-//   ADMIN    -> null (no restriction)
+//   SUPER_ADMIN, ADMIN -> null (no restriction BY UNIT). NOT "everything": an ADMIN is confined to their own Organization by
+//                         utils/permissions.js (organizationScope), which every query that uses this answer applies as well.
 //   MANAGER  -> own unit and all descendants
 //   EMPLOYEE -> own unit only
 async function computeVisibleUnitIds(actor) {
-  if (actor.role === "ADMIN") return null;
+  if (actor.role === "SUPER_ADMIN" || actor.role === "ADMIN") return null;
   if (!actor.orgUnitId) return [];
   if (actor.role === "MANAGER") return getSubtreeIds(actor.orgUnitId);
   return [actor.orgUnitId];

@@ -39,7 +39,8 @@ createdb -U postgres hr_system                                  # once, as the P
 # once: the application role (see "Database roles" below), then, after EVERY migrate deploy:
 npx prisma migrate deploy                                       # the tables, indexes and constraints (as MIGRATE_DATABASE_URL)
 npx prisma db execute --file prisma/db-roles.sql                # the privileges of the application role (as MIGRATE_DATABASE_URL)
-node prisma/seed.js                                             # the first ADMIN, from SEED_ADMIN_EMAIL / SEED_ADMIN_PASSWORD
+node prisma/seed.js                                             # LEGACY single-Organization installs only: the first ADMIN, from SEED_ADMIN_EMAIL / SEED_ADMIN_PASSWORD
+npm run bootstrap:super-admin                                   # a NEW installation: the first SUPER_ADMIN, once (see "SUPER_ADMIN bootstrap")
 ```
 
 ### Database roles
@@ -67,10 +68,11 @@ model says otherwise. For another role name: `PGOPTIONS="-c hr.app_role=my_role"
 |---|---|---|
 | `User` | SELECT, INSERT, UPDATE | users are deactivated, never deleted |
 | `OrgUnit` | SELECT, INSERT, UPDATE | units are **deactivated, never deleted**: `DELETE /api/org-units/:id` is an UPDATE of `isActive`. **No DELETE** (withdrawn by the final correction): no runtime operation deletes a unit |
-| `Organization` | SELECT, INSERT | INSERT: the first-run seed and later Organization creation. **No UPDATE**: nothing in the application updates an Organization, and the "at least one (active) unit" triggers take no row lock on it (they take one advisory lock and only read; a column-level UPDATE would have sufficed for a row lock, which was measured). A later phase that renames, deactivates or reactivates Organizations adds UPDATE. Never DELETE: Organizations are deactivated |
+| `Organization` | SELECT, INSERT, UPDATE | INSERT: `POST /api/organizations` and the first-run seed. UPDATE (Phase 2): a SUPER_ADMIN renames, deactivates and re-activates Organizations. The unit and administrator triggers need none of it (they take one advisory lock and only read). **Never DELETE**: an Organization is deactivated |
 | `SystemConfiguration` | SELECT | the business time zone: read by the attendance service, compared with every new session by the database; **changed only by the migration role** |
 | `Attendance` | SELECT, INSERT, UPDATE | attendance history is never deleted |
 | `AuditLog` | **SELECT, INSERT only** | append-only: **no UPDATE, no DELETE, no TRUNCATE**. The trigger `AuditLog_append_only` refuses them for everybody as well; privilege rule and trigger are two independent layers |
+| `ManagerAssignmentHistory` | **SELECT, INSERT only** | Phase 3, the manager assignment history: append-only exactly like `AuditLog` (privilege rule **and** trigger `ManagerAssignmentHistory_append_only`, both SQLSTATE `42501`). The rows are written by a trigger of `"User"` that runs **as the invoker**, which is why the application role needs INSERT |
 | `PasswordResetToken` | SELECT, INSERT, UPDATE, DELETE | created, marked used, cleaned up |
 | `_prisma_migrations` and anything else | nothing | the app never reads or writes the migration history |
 
@@ -122,7 +124,7 @@ postman/           Postman collection and environment
 src/
   config/          env validation, Prisma client
   middlewares/     authenticate, authorize, validate, errorHandler
-  modules/         auth | users | org-units | attendance
+  modules/         auth | users | org-units | organizations | manager-assignments | attendance
                    each: routes -> controller -> service (+ zod schemas)
   jobs/            housekeeping (close forgotten attendance sessions)
   utils/           password hashing, token, AppError, org tree helpers, pagination
@@ -139,8 +141,10 @@ Prisma is only called from services. Controllers only translate HTTP.
   validated strictly (see [Tokens and revocation](#tokens-and-revocation)).
 - **Authentication middleware:** verifies the token, then loads the user from the database on every request
   (one query, no cache), so deactivation, role changes and revocation take effect on the very next request.
-- **Authorization:** role based (`ADMIN`, `MANAGER`, `EMPLOYEE`) via `authorize(...roles)`, plus resource-level
-  checks in services (an employee only sees themselves, a manager only users inside their unit tree).
+- **Authorization:** four roles (`SUPER_ADMIN`, `ADMIN`, `MANAGER`, `EMPLOYEE`). A route says WHICH ROLES may call it
+  (`authorize(...roles)`); the rules about WHAT a role may do to WHOM and in WHICH ORGANIZATION live in one place,
+  `src/utils/permissions.js`, and are applied by the services. Nothing the client says about who it is, or which Organization it acts in, is
+  believed: both come from the database on every request. See [Roles, Organizations and account management](#roles-organizations-and-account-management-phase-2).
 - **Login:** one generic error for wrong email or wrong password, a dummy hash is verified for unknown emails
   to keep response time similar, and login is rate limited in three layers (see [Rate limiting](#rate-limiting)).
 
@@ -210,12 +214,245 @@ system without one.
 
 ### Audit log
 
-`AuditLog` records who changed what: user creation, role/status/organization changes, password changes and resets, session
-revocation, organization-unit creation/rename/move/deletion, attendance corrections. A row is written **in the same
-transaction** as the change: if either fails, neither exists. Each row has the actor, the affected user, the entity, the
-action, `before`/`after` (only allow-listed fields; passwords, hashes and tokens are never stored), a reason where one is
-required, and the `requestId` of the HTTP request (the `x-request-id` response header and the log lines carry the same id).
+`AuditLog` records who changed what: user creation, role/status/unit changes, password changes and resets, session
+revocation, Organization creation/rename/deactivation, organization-unit creation/rename/move/deactivation, attendance corrections,
+the SUPER_ADMIN bootstrap. A row is written **in the same transaction** as the change: if either fails, neither exists. Each row has the
+actor, the affected user, the **Organization** it is about (NULL for what is in none: an action of or on a SUPER_ADMIN, the bootstrap, the
+system), the entity, the action, `before`/`after` (only allow-listed fields; passwords, hashes and tokens are never stored), a reason where
+one is required, and the `requestId` of the HTTP request (the `x-request-id` response header and the log lines carry the same id). Since
+Phase 2 a **refused** privileged account operation is a row too (see [Audit, Phase 2](#audit-phase-2)).
 The table is append-only: a database trigger refuses `UPDATE` and `DELETE` on it.
+
+## Roles, Organizations and account management (Phase 2)
+
+### Roles and permissions
+
+| | SUPER_ADMIN | ADMIN | MANAGER | EMPLOYEE |
+|---|---|---|---|---|
+| belongs to | no Organization, no unit | one Organization, no unit | one Organization, one unit | one Organization, one unit |
+| Organizations: create, view, rename, deactivate, re-activate (`/api/organizations`) | **yes** | no (not even their own) | no | no |
+| create an ADMIN account | **yes** (names the Organization) | **no** (403) | no | no |
+| create a MANAGER / EMPLOYEE account | yes, anywhere | yes, in their Organization | no | no |
+| create a SUPER_ADMIN | **nobody**: the bootstrap script only | no | no | no |
+| change / deactivate / re-activate an ADMIN | **yes** | **no** (403, or 404 for another Organization's) | no | no |
+| change / deactivate a MANAGER or EMPLOYEE | yes, anywhere | yes, in their Organization | no | no |
+| change roles | yes (not to or from SUPER_ADMIN) | MANAGER <-> EMPLOYEE only | no | no |
+| transfer a user to another unit of the same Organization | yes | yes (a user update) | no | no |
+| units: create, rename, move, deactivate | any Organization (a root unit names it) | their Organization | no | no |
+| read users | all (or one Organization) | their Organization | their unit subtree | themselves |
+| read the unit tree | all (or one Organization) | their Organization | their subtree | their unit |
+| read team attendance | all (or one Organization) | their Organization | their subtree | no |
+| correct attendance | yes, anywhere | their Organization | no | no |
+| check in / check out | **no** (403) | **no** (403) | yes | yes |
+| change own name / password | yes | yes | yes | yes |
+| change own role, status, unit or Organization | **never** (400/403) | **never** | **never** | **never** |
+
+The role / Organization / unit rule of every account is enforced by PostgreSQL (`User_role_organization_unit_check`):
+SUPER_ADMIN has neither, ADMIN an Organization and no unit, MANAGER and EMPLOYEE both (a legacy INACTIVE one without a unit is
+tolerated, and cannot be re-activated without one; no placeholder unit is ever created).
+
+### Organization isolation
+
+`organizationId` comes from the database, never from the request: `authenticate` loads the caller's role, Organization and unit on every
+request. Every query is scoped by `permissions.organizationScope(actor)`. A SUPER_ADMIN is the only role with no scope.
+
+- **Another Organization's resource does not exist** for anybody but a SUPER_ADMIN: the answer is the **404** of an id that was never used
+  (users, units, attendance), so ids cannot be probed. A resource of the caller's own Organization that is outside their unit subtree is a
+  **403**, as it was in Phase 1. A role that may not call an endpoint at all is a 403 from the route.
+- A request that **names** an Organization (`organizationId` in a body or a query) is checked against the caller's own: a different one is
+  **403**; naming one's own is harmless. Only a SUPER_ADMIN's naming means something (the Organization of a new ADMIN or of a root unit,
+  or the Organization to list).
+- **No account changes Organization**, through any endpoint: `organizationId` is not a field of an update (400 as an unknown field, together
+  with any valid field sent next to it). A unit of another Organization is refused as "does not exist" for an ADMIN and with its reason
+  for a SUPER_ADMIN.
+- Mass assignment is closed: the request schemas are strict (`role`, `isActive` and `orgUnitId` are decided by the policy; `passwordHash`,
+  `tokenVersion`, `id`, timestamps are never accepted), and the tree cache is kept per Organization.
+
+### Authentication
+
+Unchanged: scrypt, HS256 tokens revocable by `tokenVersion`, one query per request. Added: the people of a **deactivated Organization** are
+treated as not found by `authenticate` (the same 401) and refused at login (`INVALID_CREDENTIALS`); deactivating the Organization also
+revokes their sessions at once, nothing else of theirs is touched, and re-activating it brings them back (they log in again). An account
+whose password was chosen by someone else (every ADMIN created by a SUPER_ADMIN, every password reset by an administrator, the bootstrap
+SUPER_ADMIN) has `mustChangePassword`: until it is replaced the caller can only read `/api/auth/me`, log out, and change their own
+password (`403 PASSWORD_CHANGE_REQUIRED` for everything else). `GET /api/auth/me` returns the same fields as before; the Organization is not
+among them.
+
+### Account management
+
+- **Create** (`POST /api/users`): the policy decides who may create the role (above), then the Organization (an ADMIN's own; a SUPER_ADMIN names
+  it for an ADMIN account, and for a MANAGER or EMPLOYEE it is the Organization of the unit), then the unit rules. Refusals write nothing.
+- **Update** (`PATCH /api/users/:id`): administrators change name, e-mail, password, role (within the table above), status and unit of the
+  accounts they manage; everybody changes their own name and password (the password needs the current one). The policy runs twice: before
+  the slow work, and again inside the transaction on the row it reads, so a role changed in between cannot be used against the rule.
+- **Deactivate / re-activate** (`DELETE` and `PATCH { isActive }`): sessions end at once; the row is never deleted; nothing else is touched.
+  **Deactivating a manager never deactivates, moves or edits the employees of their unit.** Re-activating needs an active unit.
+- **Roles**: a SUPER_ADMIN is never granted or removed through the API (403); an ADMIN cannot grant or remove ADMIN (403); promoting to ADMIN
+  clears the unit in the same request (400 otherwise), demoting needs a unit.
+
+### SUPER_ADMIN bootstrap
+
+There is **no registration endpoint and no HTTP route that creates a SUPER_ADMIN**. The first one is made by an operator, on the server, once:
+
+```bash
+# 1. back up the database; use a database you may change (never as a rehearsal on production data)
+# 2. give the credential in the environment of THIS command only (do not store the password in .env or in shell history)
+BOOTSTRAP_SUPER_ADMIN_EMAIL='root@company.example' \
+BOOTSTRAP_SUPER_ADMIN_PASSWORD='<one-time credential: 12+ characters, a letter and a digit>' \
+BOOTSTRAP_SUPER_ADMIN_NAME='Super Administrator' \   # optional
+npm run bootstrap:super-admin
+# 3. log in with it: the account must replace the password before it can do anything (403 PASSWORD_CHANGE_REQUIRED)
+# 4. unset the variable, and make sure it is in no file
+```
+
+| Variable | Meaning |
+|---|---|
+| `BOOTSTRAP_SUPER_ADMIN_EMAIL` | the account's e-mail address (validated and normalized like every other) |
+| `BOOTSTRAP_SUPER_ADMIN_PASSWORD` | the **one-time credential**: the password policy of the system, and at least **12 characters**. Replaced by its owner at the first login |
+| `BOOTSTRAP_SUPER_ADMIN_NAME` | optional, 2-100 characters (default "Super Administrator") |
+
+Exit codes: **0** created; **1** failure, nothing created (missing or weak credential, e-mail already used by another account, database
+unreachable); **2** a SUPER_ADMIN already exists, nothing changed.
+
+Safeguards, each proven by a test (`tests/bootstrap`):
+- **Once.** It refuses when ANY SUPER_ADMIN exists (even an inactive one), so it cannot add a second one or reset the first. The check and
+  the insert are one transaction under one advisory lock: of several runs at the same moment - threads or processes - exactly one creates.
+- **No secret anywhere.** The password is never printed, logged, returned, or written to the audit trail; the hash is not selected. An error
+  names the rule, never the e-mail address or the password; an unexpected failure (a driver error that could quote the query) prints only its
+  kind. The credential is not an HTTP input, so it cannot appear in a request log.
+- **Uses the application role** (`DATABASE_URL`), like the seed: it needs only INSERT on `User` and `AuditLog`.
+- It is **not** run by the server, by the seed, by a migration or by the tests against anything but a disposable `*_test` database; never run it
+  against a production database without the owner's approval and a backup. Audited as `SUPER_ADMIN_BOOTSTRAPPED` (actor: the system).
+
+An existing installation upgraded from Phase 1 has ADMIN accounts and no SUPER_ADMIN: run the bootstrap once after `prisma migrate deploy`.
+
+### The last administrators
+
+An Organization must always have an active ADMIN, and the system an active SUPER_ADMIN.
+- **The API** (`409 LAST_ADMIN`, `409 LAST_SUPER_ADMIN`): every change that can remove an administrator - deactivation, role change - takes ONE
+  advisory lock (the one of Phase 1), re-reads inside it, and checks that the actor is still an active SUPER_ADMIN and that another active ADMIN
+  of THAT Organization remains. Two requests removing the last two cannot both succeed (the loser is a 409). Nobody removes themselves. The
+  `LAST_SUPER_ADMIN` answer is defence in depth: the actor of a removal is an active SUPER_ADMIN other than the target, so it is reachable only
+  when the actor was removed while waiting (a 401).
+- **PostgreSQL** (migration `last_privileged_account_protection`): two deferred constraint triggers refuse, at COMMIT and for every writer
+  (SQLSTATE 23514), to leave an Organization without its last active ADMIN, or the system without its last active SUPER_ADMIN, by deactivation,
+  role change, move to another Organization or deletion. They take the one gate lock of the unit checks first, so concurrent removals are
+  serialized (the second waits, then fails); a REPEATABLE READ transaction is refused (0A000). They protect against LOSS: an Organization that
+  has no administrator at all (created by SQL) is not touched, and a transaction may pass through a forbidden state (replace the ADMIN, then
+  commit). The API closes that gap itself: `POST /api/organizations` creates the Organization, its first unit and its first ADMIN in one
+  transaction.
+
+### Audit, Phase 2
+
+Every operation above writes its row in its own transaction, with the actor, the Organization and `before`/`after`. Privileged accounts are
+identified by the role in the row (`after.role = ADMIN`, `before.role = SUPER_ADMIN`); an action on a SUPER_ADMIN has a NULL Organization.
+A **refused** decision of the policy is recorded as its own row, written on its own because the operation never began:
+
+| action | when | `reason` (the rule that refused) |
+|---|---|---|
+| `USER_CREATE_DENIED` | creating a role the caller may not, or in another Organization | `PRIVILEGED_ACCOUNT_CREATION`, `ROLE_NOT_CREATABLE`, `CROSS_ORGANIZATION` |
+| `USER_UPDATE_DENIED` | changing an account the caller may not, a forbidden role change, escalation, self-modification | `PRIVILEGED_ACCOUNT`, `CROSS_ORGANIZATION`, `ROLE_ELEVATION`, `SUPER_ADMIN_ROLE_IMMUTABLE`, `NOT_AN_ADMINISTRATOR`, `PRIVILEGE_ESCALATION`, `SELF_MODIFICATION` |
+| `USER_DEACTIVATE_DENIED` | deactivating an account the caller may not | `PRIVILEGED_ACCOUNT`, `CROSS_ORGANIZATION` |
+
+The row has the actor, the Organization the attempt came from, the target as `entityId` and `subjectUserId`, and **nothing of the request** (no
+body, so no password). Not audited, on purpose: a refusal by the route itself (a role that may not call the endpoint at all), invalid input (400),
+and unauthenticated requests: they carry no decision about an account and would let anyone fill the table.
+
+## Units, managers and the manager assignment history (Phase 3)
+
+### The model
+
+* Every Organization has its **own** unit hierarchy. A unit and its parent are always in the same Organization (composite foreign key), a unit
+  is **never moved to another Organization** (the API has no way to say it: `organizationId` is not part of an update; see "Decisions" below),
+  and a name is unique among the **active** siblings of one Organization, ignoring case. A unit is deactivated, never deleted (see the section
+  below). A deactivation never moves or detaches anybody: it is refused while active users or active child units remain, and for the last
+  active unit of an Organization.
+* A **MANAGER belongs to exactly one unit** (the `orgUnitId` of the account) and **several managers may share it**. A manager sees the employees
+  **and the other managers** of their unit and of every unit below it (`GET /api/users`, `GET /api/org-units/tree`, team attendance), nobody
+  else. A manager cannot manage accounts, roles, transfers or attendance corrections, cannot assign other managers, and cannot change their own
+  unit (403). Deactivating a manager touches nobody else: their employees stay exactly as they were.
+* An **ADMIN** manages the units and the manager assignments of their own Organization (another Organization's units and managers do not exist
+  for them: 404, the answer for an unknown id); a **SUPER_ADMIN** does so in any Organization.
+
+### Endpoints
+
+| Method | Path | Who | What |
+|---|---|---|---|
+| PUT | `/api/managers/:id/assignment` | SUPER_ADMIN, ADMIN | Assign the manager to a unit: `{ "orgUnitId": "<uuid>", "reason": "3-500 characters, optional" }`. Any other field is a 400 (no `organizationId`, no actor, no date: they are read from the token and the database) |
+| GET | `/api/managers/:id/assignments` | SUPER_ADMIN, ADMIN | The manager's assignment history, newest first (`page`, `limit`). Kept after the manager is deactivated or demoted; empty for somebody who never was a manager |
+| GET | `/api/org-units/:id/managers` | SUPER_ADMIN, ADMIN, MANAGER (a unit of their own subtree) | The managers of one unit (`id, name, email, isActive`; `isActive`, `page`, `limit`) |
+
+`PUT` answers `200` with `{ changed, managerId, orgUnitId, assignment }`: `changed: true` and the new history row, or `changed: false` and
+`assignment: null` when the manager already is in that unit (**nothing is written**: no history row, no audit row). Refusals leave nothing behind:
+
+| Status / code | When |
+|---|---|
+| 400 `INVALID_ORG_UNIT` | the unit does not exist, is deactivated, or (SUPER_ADMIN) belongs to another Organization than the manager's. For an ADMIN another Organization's unit does not exist |
+| 400 `NOT_A_MANAGER` | the account is an EMPLOYEE, an ADMIN or a SUPER_ADMIN |
+| 409 `MANAGER_INACTIVE` | the manager is deactivated. They are brought back **with a unit** by the ordinary re-activation (`PATCH /api/users/:id { "isActive": true, "orgUnitId": … }`), which is recorded in the history the same way |
+| 400 `INVALID_OPERATION` | assigning oneself |
+| 403 | a MANAGER or an EMPLOYEE |
+| 404 | an unknown manager, or (ADMIN) a manager of another Organization; the attempt is audited as `MANAGER_ASSIGN_DENIED` |
+
+### The history
+
+`"ManagerAssignmentHistory"` records, for every manager: the **manager**, the **Organization**, the **previous unit** (NULL for the first
+assignment), the **new unit**, the **effective moment**, the **actor** (NULL for the baseline and for a change made directly in SQL), the **reason**
+(optional) and the creation time. Rules, enforced by PostgreSQL:
+
+* **One row for every real change** of a manager's unit, whichever path made it: `PUT /api/managers/:id/assignment`, creating a MANAGER,
+  promoting an EMPLOYEE, re-activating a manager with a unit, `PATCH /api/users/:id { orgUnitId }`, a script or a manual `UPDATE`. A trigger of
+  `"User"` writes the row **in the same statement**, so a change cannot exist without its row, nor a row without its change. **No row** for a
+  no-op (same unit), a rename, a deactivation, a demotion, or a change of an EMPLOYEE (their transfers are a later phase and a different history).
+* The application tells the trigger who and why through two **transaction-local** settings (`hr.actor_id`, `hr.assignment_reason`, set with
+  `set_config(…, true)`): they die with the transaction and never reach another request on a pooled connection.
+* **Never overwritten, never deleted**: UPDATE, DELETE and TRUNCATE are refused for everybody, the owner included (SQLSTATE 42501), and the
+  application role has no such privilege. Deactivating a manager, a unit or an Organization does not touch it (the foreign keys are RESTRICT).
+* **Consistent**: a row must describe the manager's **current** unit, the previous unit of a row is the new unit of the manager's last row (no gaps,
+  no forks), and a row takes effect strictly after the one before (`effectiveAt` is the database clock in UTC, moved forward by a microsecond
+  if two changes of one manager fall into the same instant). The manager and both units must be in the row's Organization.
+* **Atomic**: the unit, the history row and the audit row (`MANAGER_ASSIGNED` for the first assignment, `MANAGER_REASSIGNED` for a change; entity
+  `ManagerAssignment`, `entityId` = the history row, `before`/`after` = `{ unitId }`, the actor, the Organization, the reason) are **one
+  transaction**: when any of the three fails, none is kept.
+* **Not the audit trail, not a transfer history**: the audit row says that somebody did it and points at the history row; the history says where the
+  manager was and from when. Employee transfers are not recorded here.
+* Existing managers get a **baseline** row when the migration runs (see the migrations). The assignments before that moment were never recorded and
+  are not invented.
+
+### Who sees what, historically
+
+A manager's view is computed from the **current** hierarchy and the manager's **current** unit on every request (no cache, no data in the token):
+after a reassignment or a unit move, the very next request with the same token shows the new scope. For **attendance history** a manager sees a
+session when it belongs to them, or when the unit **recorded on the session** (the snapshot, which is never altered) is in their current subtree;
+a session without a snapshot (every row recorded before the snapshots are written, which starts with Phase 5) counts as the unit its employee is
+in now. So a manager keeps **no access to a unit they left**, and an employee's old sessions do not follow the employee to a new manager.
+
+### Audit, Phase 3
+
+| action | when |
+|---|---|
+| `ORG_UNIT_CREATED`, `ORG_UNIT_RENAMED`, `ORG_UNIT_MOVED`, `ORG_UNIT_DEACTIVATED` | a unit operation (a request that renames **and** moves writes two rows); `before` / `after` hold `name`, `parentId`, `isActive`; the Organization of the unit and the actor; same transaction as the change |
+| `MANAGER_ASSIGNED`, `MANAGER_REASSIGNED` | the first assignment of a manager / a change of their unit (see above) |
+| `MANAGER_ASSIGN_DENIED` | the policy refused an assignment (another Organization's manager or unit, somebody who is not an administrator, self-assignment); `reason` = the rule. Nothing of the request is stored |
+
+No row holds a password, a token or a secret. The audit table is still append-only.
+
+### Concurrency
+
+All paths that put an account into a unit take the locks in one order: the **unit** row first (`FOR SHARE`; a deactivation takes `FOR NO KEY UPDATE`
+on it, so the two exclude each other), then the **account** row (`FOR NO KEY UPDATE`; the trigger's guard takes the same lock before it reads the
+manager's last row, so one manager's history is written one change at a time). Moves of units take the hierarchy advisory lock, which the
+acyclic-hierarchy trigger takes too, so two moves that would together make a cycle (A under B, B under A) are serialized: one is applied, the other
+is a clean 400, and no writer, API or not, can leave a cycle behind.
+
+### Decisions and limits of Phase 3
+
+* "A unit never changes Organization" is enforced by the API (there is no field for it). PostgreSQL refuses a unit whose **parent**, **users** or
+  **history** would end up in another Organization, but it does not forbid the owner to change `OrgUnit.organizationId` itself: the Phase 1
+  acceptance tests do exactly that to prove the integrity checks.
+* The baseline row of an existing manager is dated at the migration, not at their real assignment (the real date is unknown).
+* A manager's attendance history for a **former** unit is not available to them, by design; an ADMIN reads it.
+* Employee transfers (history and workflow) are Phase 4; the snapshot of the unit on attendance records is written from Phase 5.
 
 ## Rate limiting
 
@@ -347,7 +584,10 @@ Its only expected output is five statements, each for an object Prisma cannot de
 `DROP INDEX "User_email_trgm"` and `DROP INDEX "User_name_trgm"` (`pg_trgm` indexes) and `DROP CONSTRAINT` for the three
 composite same-organization foreign keys (`OrgUnit_parent_same_organization_fkey`, `User_unit_same_organization_fkey`,
 `Attendance_unit_same_organization_fkey`). Partial indexes, CHECK constraints and triggers are ignored by Prisma. Never apply that
-output: it would remove those objects. (Checked on a scratch schema with all 11 migrations applied.)
+output: it would remove those objects. (Checked on a scratch schema with all 11 migrations applied.) With the Phase 3 migrations the output is
+**eight** statements: the same five, and `DROP CONSTRAINT` for the three composite same-Organization foreign keys of `ManagerAssignmentHistory`
+(`…_manager_same_organization_fkey`, `…_previous_unit_same_organization_fkey`, `…_new_unit_same_organization_fkey`). Nothing else differs
+(checked on a scratch schema with all 22 migrations applied).
 
 ### Phase 1: multi-organization foundation (migrations `20261209090000` to `20261209090500`)
 
@@ -385,6 +625,31 @@ may be corrected, and the header of the last one was, to state the historical ti
 The integrity migrations check the data first and stop, with counts only, if an active Organization has no active unit or an
 Attendance row has no snapshot. Recovery notes are in each file.
 
+### Phase 2: roles and account management (migrations `20261210100000` and `20261210100100`)
+
+Two further forward-only migrations; none of the seventeen before them was touched (a test seals the executable SQL of every one, these two
+included). Neither changes a row, a column or an index.
+
+| Migration | What it does |
+|---|---|
+| `…organization_management_privilege` | the application role gets **UPDATE** on `"Organization"` (SELECT, INSERT, UPDATE; never DELETE), so that a SUPER_ADMIN can rename, deactivate and re-activate Organizations. Conditional on the role `hr_app` existing |
+| `…last_privileged_account_protection` | two new functions and two **deferred constraint triggers** on `"User"`: an Organization keeps its last active ADMIN, the system its last active SUPER_ADMIN (SQLSTATE 23514 at COMMIT, serialized by the gate lock of the unit checks). Nothing existing is replaced |
+
+`prisma/db-roles.sql` was updated in step (the model of the application role): run it after `migrate deploy`, as always.
+
+### Phase 3: units, managers and assignment history (migrations `20261211100000` to `20261211100200`)
+
+Three further forward-only migrations; none of the nineteen before them was touched (the executable SQL of these three is sealed by a test too).
+They create one table, one trigger that fills it and one trigger that guards the hierarchy. Nothing existing is dropped, replaced or rewritten.
+
+| Migration | What it does |
+|---|---|
+| `…manager_assignment_history` | the table `"ManagerAssignmentHistory"` (manager, Organization, previous unit, new unit, effective moment, actor, reason, creation time) with its indexes (manager + moment, Organization + moment, each unit), CHECKs (previous ≠ new, reason 1–500 characters), **composite same-Organization foreign keys** (the manager and both units are in the row's Organization), a unique index `User(id, organizationId)` that those keys need, the **append-only trigger** (UPDATE and DELETE refused for everybody, SQLSTATE 42501) and the **guard trigger** (a row must describe the manager's *current* unit, continue the previous row and take effect strictly later, 23514). Grants SELECT, INSERT to `hr_app` if it exists |
+| `…manager_assignment_recording` | first a **baseline**: one row for each existing MANAGER who has a unit (honestly labelled "Baseline: …", no actor, effective at the moment of the migration: the real earlier assignment was never recorded and is not invented); then the trigger `User_record_manager_assignment`, which writes the history row in the same statement as every real change of a manager's unit, for **every** writer (API, script, operator SQL) |
+| `…orgunit_hierarchy_acyclic` | the trigger `OrgUnit_parent_is_acyclic`: a unit cannot be moved under itself or a descendant, for **any** writer, serialized with the API by the same advisory lock (`71540210`). The migration first checks the data: if a cycle already exists it **stops with a count** and changes nothing |
+
+Recovery notes are in each file. A cycle that already exists is repaired by the operator (set one `parentId` of the cycle to NULL), then `migrate deploy` is run again.
+
 ### Organizational units are deactivated, never deleted
 
 The approved architecture says units are **deactivated**, never physically deleted: users, attendance sessions and the audit trail keep
@@ -394,11 +659,30 @@ pointing at them for ever. The endpoint `DELETE /api/org-units/:id` was the one 
 |---|---|---|
 | what it does | `DELETE FROM "OrgUnit"` | `UPDATE "OrgUnit" SET "isActive" = false`: the row, its parent, its name, its users, sessions and audit rows are untouched |
 | success | `204`, the unit is gone | `204`, the unit is **gone from the API**: not in the tree, `GET /:id` is `404`, it cannot be renamed, moved, used as a parent or given users (`404` / `400 INVALID_PARENT` / `400 INVALID_ORG_UNIT`), and its name is free again |
-| unit with users, or with ACTIVE child units | `409 UNIT_NOT_EMPTY` with `details: { children, users }` | the same (children counts the active ones). **Employees are never moved automatically**: moving them is an explicit operation of a later phase |
+| unit with users, or with ACTIVE child units | `409 UNIT_NOT_EMPTY` with `details: { children, users }` | the same, for **ACTIVE** users and ACTIVE child units: what would have to be moved. A former (inactive) employee's link to the unit is history and never blocks. **Employees are never moved automatically**: an active employee is moved first, by an explicit user update |
 | the last unit of an Organization | `409 LAST_ORG_UNIT` | the same, and an ACTIVE Organization also keeps one ACTIVE unit (`409 LAST_ORG_UNIT`, the database refuses it too, `23514`) |
 | unknown id | `404` | `404` (also for a unit that is already deactivated) |
 | audit | `ORG_UNIT_DELETED` | `ORG_UNIT_DEACTIVATED`, with `isActive` true before and false after |
 | database | the application role could `DELETE` | it cannot (`42501`); the foreign keys (`ON DELETE RESTRICT`) remain the owner's last line of defence |
+
+**What happens to the people of a deactivated unit** (Architecture v1.0: units are deactivated, not deleted; deactivation never
+transfers employees; transfers are explicit; history is preserved):
+
+| | Behaviour |
+|---|---|
+| Unit with **active** employees | cannot be deactivated: `409 UNIT_NOT_EMPTY`. They are moved first, explicitly (`PATCH /api/users/:id { orgUnitId }`, audited as `USER_ORG_UNIT_CHANGED`); a transfer with history is a later phase |
+| Unit with only **inactive** employees | **can** be deactivated. Their `orgUnitId` is kept exactly as it is (rewriting it would rewrite history, and it was the only way out before) |
+| Unit with child units | only ACTIVE children block; deactivate them first, bottom-up. Nothing cascades |
+| Users "assigned to a deactivated unit" | through the API only former employees can be: they keep the link. A user cannot be put into a deactivated unit (`400 INVALID_ORG_UNIT`), nor **re-activated** while still in one (`400`, assign an active unit in the same request) |
+| Access, check-in, check-out | do not depend on the unit's status (authentication checks the user, attendance never looks at the unit): a user an operator left in a deactivated unit by direct SQL is not locked out. The API itself never creates that state |
+| A MANAGER above it | no longer sees the unit in the tree; **still sees** the former employees and their attendance history (the users list and attendance use the structure, not the active flag) |
+| Re-activation | **not an API operation** (`PATCH /api/org-units/:id` rejects `isActive`); a privileged operator can `UPDATE` it. The name index refuses it (`23505`) when an active unit has taken the name since. PostgreSQL does **not** check that the parent is active: a re-activation API (a later phase) must |
+
+*Concurrency.* Putting a user into a unit and deactivating it at the same moment cannot leave an active user in a deactivated unit: the two
+take paired row locks on the unit (the deactivation `FOR NO KEY UPDATE` **before** it counts the users, a user entering the unit
+`FOR SHARE` and re-checking that the unit is active), so whichever comes second waits and then sees the first one's result. This is a
+protocol of the two services, in the style of the `LAST_ADMIN` lock, not a database constraint: a privileged operator's direct
+`UPDATE` is not covered by it (README, limitations).
 
 A later phase may add listing and re-activating deactivated units and may improve the unit API; it **must not bring physical deletion back
 as the normal operation**. A test fails if `src/` ever deletes from `OrgUnit`. Re-activating a unit whose name an active sibling took
@@ -442,8 +726,13 @@ separate, deliberate step: the tests never touch it.
 ## Testing
 
 ```bash
-npm test          # node --test: unit tests, process-guard tests and the integration tests
+npm test          # node --test --test-concurrency=6: unit tests, process-guard tests and the integration tests
 ```
+
+Six test files run at a time (not one per CPU, which is the default of `node --test`): every file opens its own connection pools, and with the
+usual `max_connections = 100` of a PostgreSQL server a 12-core machine reached 77-91 connections (once all 97 that are not reserved, which fails a
+test with "remaining connection slots are reserved"). With six files at a time the peak was 56 and the run took the same time. A server with a
+higher `max_connections` can raise it; `node --test` without the option still works, with that risk.
 
 The integration tests run the real Express app (called with built-in `fetch`), the real Prisma client and a real PostgreSQL, with the
 real migrations applied by `prisma migrate deploy`. They need a database that **may be thrown away**:
@@ -480,8 +769,19 @@ for it, and the harness refuses to start if it is powerful. Which role:
   export TEST_APP_DATABASE_URL='postgresql://hr_test_app:<password>@127.0.0.1:5433/hr_test'
   ```
 
+**A third role, for the tests of what the database itself enforces.** Tests of the constraint triggers (an Organization keeps a unit,
+an active Organization keeps an active unit, re-activation, moving a unit between Organizations) need privileges the application role
+deliberately lacks - DELETE on `"OrgUnit"`, UPDATE on `"Organization"` - and must not get them from a superuser. So the harness creates, on
+first use, another **temporary** role `hr_it_int_<random>` (same lifetime and safety rules as the application role): **not a
+superuser, no role attribute at all**, no DDL, only SELECT, INSERT, UPDATE and DELETE on `"Organization"`, `"OrgUnit"` and `"User"` and USAGE on the
+test schema (`h.integrityClient()`). Two guarantees, proven by separate tests: **application permissions** (the application role is refused
+DELETE and TRUNCATE on `"OrgUnit"` with SQLSTATE `42501` and can still select, insert, update, rename, move and deactivate:
+`restricted-role`, `org-units/deactivation`) and **database integrity** (the triggers refuse an invalid state to a writer that is allowed to
+try, SQLSTATE `23514`: `integrity-role`, `active-unit-invariant`, `organization-lock-ordering`). Fixtures are built by the harness's own
+privileged client; no statement under test is made by a superuser.
+
 **PostgreSQL version.** The primary, verified target is **PostgreSQL 19**. Each run states the version it really used (`SELECT version()`):
-`node --test tests/database/restricted-role.integration.test.js` prints it, with the migration role and the application role, as test
+`node --test tests/database/restricted-role.integration.test.js` prints it, with the migration role, the application role and the integrity role, as test
 diagnostics. PostgreSQL 18 is not tested and not claimed.
 
 | Area | Files |
@@ -490,11 +790,25 @@ diagnostics. PostgreSQL 18 is not tested and not claimed.
 | the harness and its safety rules | `tests/integration/` |
 | migrations: safety scanner, fail-closed, a legacy installation upgraded without losing a value, Organization integrity, "an Organization has a unit" and "an active Organization has an active unit" (including real concurrent transactions on separate connections), unit-name uniqueness | `tests/database/` |
 | the restricted application role: the permission model table by table, AuditLog denied by privilege **and** by trigger (told apart), no DDL, no migration metadata; the grants script and its fail-closed checks | `tests/database/restricted-role…`, `tests/database/db-roles-script…` |
+| database integrity under a privileged **non-superuser** role: the minimum-one-unit and minimum-one-active-unit rules, re-activation, moves between Organizations, and the same physical delete refused by a privilege to the application role and by a trigger to the integrity role | `tests/database/integrity-role.integration.test.js` (and `active-unit-invariant`, `organization-lock-ordering`, which use the same role) |
 | N-way concurrency and lock ordering of the unit/Organization checks (3 and 4 concurrent transactions, cyclic and multi-move transfers between overlapping Organizations, random mixes, deadlock SQLSTATEs and their answer by the error layer), and the isolation levels | `tests/database/organization-lock-ordering…` |
 | attendance, incl. one session per work date, the authoritative business time zone (the application role cannot change it; a correct date for another zone is refused), the `workDate` rule (time zone boundaries, DST, concurrency) and the service reading the zone from the database | `tests/attendance/` |
 | roles, last administrator, privilege escalation, the role/unit rule | `tests/users/` |
 | units, hierarchy, tree and cache, Organization rules | `tests/org-units/` |
-| every route against anonymous / EMPLOYEE / MANAGER / ADMIN | `tests/authorization/` |
+| every route against anonymous / EMPLOYEE / MANAGER / ADMIN / SUPER_ADMIN | `tests/authorization/matrix.integration.test.js` |
+| Phase 2: role authorization and privilege escalation (all four roles, self-modification, mass assignment, headers, IDOR), Organization isolation (ADMIN, MANAGER, EMPLOYEE, SUPER_ADMIN, with the audit of the attempts) | `tests/authorization/roles…`, `tests/authorization/organization-isolation…` |
+| Phase 2: authentication (login, inactive account or Organization, first-login password change, invalid / expired / forged / revoked tokens) | `tests/authentication/` |
+| Phase 2: Organizations (create with first unit and first ADMIN, atomicity, deactivate / re-activate, what a deactivation leaves untouched) | `tests/organizations/` |
+| Phase 2: account management, the last ADMIN of an Organization and the last SUPER_ADMIN, with their races | `tests/users/account-management…`, `tests/users/last-admin…`, `tests/users/last-super-admin…` |
+| Phase 2: PostgreSQL's own protection of the last administrators (non-superuser roles, deterministic and free-running races, REPEATABLE READ) | `tests/database/last-privileged-account-protection…` |
+| Phase 2: attendance permissions (SUPER_ADMIN and ADMIN refused; MANAGER and EMPLOYEE allowed) | `tests/attendance/attendance-permissions…` |
+| Phase 2: the SUPER_ADMIN bootstrap (service and real script: once, concurrent runs, secrets never printed) | `tests/bootstrap/` |
+| Phase 2: the audit trail (rows, Organization, refusals, no credential, still append-only) | `tests/audit/` |
+| Phase 3: manager assignment (lifecycle, refusals that leave nothing behind, who may, one transaction with the history and the audit row, concurrent assignments and deactivations) | `tests/managers/manager-assignment…` |
+| Phase 3: the manager assignment history through the API (every path that records, no-ops, the timeline, deactivation, immutability) | `tests/managers/manager-assignment-history…` |
+| Phase 3: what a manager sees (subtree, reassignment and moves at once, historical attendance by snapshot) | `tests/managers/manager-visibility…` |
+| Phase 3: units (audit rows, Organization isolation, moves, retrieval, concurrent moves / creates / deactivations) | `tests/org-units/unit-hierarchy-rules…` |
+| Phase 3: PostgreSQL's own guarantees (history append-only, consistent, same Organization, recorded for every writer, races; no cycle can be written by anybody) | `tests/database/manager-assignment-history…`, `tests/database/unit-hierarchy-integrity…` |
 
 ## Endpoints
 
@@ -508,21 +822,28 @@ All routes except the public ones below require `Authorization: Bearer <token>`.
 | POST | /api/auth/logout | any | Revokes **all** tokens of the user (204) |
 | POST | /api/auth/forgot-password | public | Sends a reset link; always answers 202, whether or not the e-mail exists |
 | POST | /api/auth/reset-password | public | Sets a new password with the token of the link; revokes all tokens |
-| POST | /api/users | ADMIN | Create user |
-| GET | /api/users | ADMIN, MANAGER (own tree) | List, filters: `orgUnitId, role, isActive, search, page, limit` |
-| GET | /api/users/:id | self, MANAGER (own tree), ADMIN | Get one |
-| PATCH | /api/users/:id | ADMIN (all fields), self (name, password) | Update |
-| DELETE | /api/users/:id | ADMIN | Deactivate (soft delete) |
-| POST | /api/org-units | ADMIN | Create unit (`parentId` optional) |
+| POST | /api/users | SUPER_ADMIN, ADMIN | Create user (an ADMIN only by a SUPER_ADMIN, who names `organizationId`) |
+| GET | /api/users | SUPER_ADMIN (all or `organizationId`), ADMIN (own Organization), MANAGER (own tree) | List, filters: `orgUnitId, role, isActive, search, organizationId (SUPER_ADMIN), page, limit` |
+| GET | /api/users/:id | self, MANAGER (own tree), ADMIN (own Organization), SUPER_ADMIN | Get one |
+| PATCH | /api/users/:id | SUPER_ADMIN, ADMIN (accounts they manage), self (name, password) | Update |
+| DELETE | /api/users/:id | SUPER_ADMIN, ADMIN (accounts they manage) | Deactivate (soft delete) |
+| POST | /api/org-units | SUPER_ADMIN, ADMIN | Create unit (`parentId` optional; a SUPER_ADMIN names `organizationId` for a root unit) |
 | GET | /api/org-units/tree | any (scoped) | Nested tree |
 | GET | /api/org-units/:id | any (scoped) | One unit with counts |
-| PATCH | /api/org-units/:id | ADMIN | Rename or move |
+| PATCH | /api/org-units/:id | SUPER_ADMIN, ADMIN (own Organization) | Rename or move |
 | DELETE | /api/org-units/:id | ADMIN | **Deactivate** an empty unit (204). The row is never deleted; to the API the unit is gone (see [Organizational units are deactivated](#organizational-units-are-deactivated-never-deleted)) |
-| POST | /api/attendance/check-in | any | Start a work session |
-| POST | /api/attendance/check-out | any | End the open session |
+| GET | /api/org-units/:id/managers | SUPER_ADMIN, ADMIN, MANAGER (own subtree) | The managers of a unit (Phase 3, see [Units, managers and the manager assignment history](#units-managers-and-the-manager-assignment-history-phase-3)) |
+| PUT | /api/managers/:id/assignment | SUPER_ADMIN, ADMIN | Assign a manager to a unit, `{ orgUnitId, reason? }`; one history row and one audit row for a real change, none for a no-op |
+| GET | /api/managers/:id/assignments | SUPER_ADMIN, ADMIN | The manager's assignment history, newest first (`page`, `limit`) |
+| POST | /api/organizations | SUPER_ADMIN | Create an Organization **with its first unit and its first ADMIN** (`{ name, unitName, admin: { name, email, password } }`) |
+| GET | /api/organizations, /api/organizations/:id | SUPER_ADMIN | List (`isActive`, `search`, `page`, `limit`), read |
+| PATCH | /api/organizations/:id | SUPER_ADMIN | Rename, deactivate or re-activate (`{ name, isActive }`; re-activation needs an active unit) |
+| DELETE | /api/organizations/:id | SUPER_ADMIN | Deactivate (never deleted): its people lose access, nothing is touched |
+| POST | /api/attendance/check-in | MANAGER, EMPLOYEE | Start a work session (SUPER_ADMIN and ADMIN: 403) |
+| POST | /api/attendance/check-out | MANAGER, EMPLOYEE | End the open session (SUPER_ADMIN and ADMIN: 403) |
 | GET | /api/attendance/me | any | Own records, filters `from, to` (YYYY-MM-DD) |
-| GET | /api/attendance | ADMIN, MANAGER (own tree) | Team records, filters `from, to, userId` |
-| PATCH | /api/attendance/:id | ADMIN | Correct a session's check-out, with a mandatory reason (audited) |
+| GET | /api/attendance | SUPER_ADMIN (all or `organizationId`), ADMIN (own Organization), MANAGER (own tree) | Team records, filters `from, to, userId, organizationId (SUPER_ADMIN)` |
+| PATCH | /api/attendance/:id | SUPER_ADMIN, ADMIN (own Organization) | Correct a session's check-out, with a mandatory reason (audited) |
 
 ## Database design
 
@@ -537,7 +858,7 @@ All routes except the public ones below require `Authorization: Bearer <token>`.
   triggers check both at commit. Creating an Organization and its first unit in one transaction works; deleting, deactivating or
   moving the last (active) unit fails, also under concurrency (the triggers lock the Organization row first). An inactive
   Organization may have no active unit (deactivating it does not touch its units), and it can be **re-activated only while it has an
-  active unit**. Deactivating a unit does not transfer its employees: that is an explicit operation of a later phase.
+  active unit**. Deactivating a unit does not transfer its employees: an ACTIVE employee is moved first by an explicit user update (a transfer with history is an operation of a later phase), and former employees keep their link.
 - `Attendance` keeps `organizationId`, `orgUnitId` and `timeZoneSnapshot` as written at check-in time. For history they are
   `NULL` / `NULL` / `UTC`: the unit at the time is not known and is not guessed. `legacyMultiSessionExempt` marks the old duplicate
   rows. **`workDate` is always the date of `checkInAt` in the zone of `timeZoneSnapshot`**: the trigger
@@ -562,7 +883,13 @@ All routes except the public ones below require `Authorization: Bearer <token>`.
   `Attendance(checkInAt DESC)`, `User(createdAt DESC)`, `AuditLog(requestId)`, and trigram indexes on `User(name)` and
   `User(email)` for the `search` filter (`ILIKE '%…%'`).
 - **Hierarchy changes are serialized.** Creating, moving and deleting organization units takes one transaction-level
-  advisory lock, so two administrators cannot each make a move that is valid alone and together creates a cycle.
+  advisory lock, so two administrators cannot each make a move that is valid alone and together creates a cycle. Since Phase 3 the
+  database refuses a cycle for **any** writer too (trigger `OrgUnit_parent_is_acyclic`, which takes that same lock).
+- **`ManagerAssignmentHistory`** (Phase 3): `managerId`, `organizationId`, `previousUnitId` (NULL for the first assignment), `newUnitId`, `effectiveAt`
+  (`timestamp(6)`, UTC, strictly increasing per manager, unique with the manager), `actorId`, `reason`, `createdAt`. Indexed by manager and
+  moment, by Organization and moment, and by each unit. Composite foreign keys keep the manager and both units in the row's Organization; a
+  CHECK says previous ≠ new. Written only by the trigger `User_record_manager_assignment`, guarded by `ManagerAssignmentHistory_guard`, append-only
+  by `ManagerAssignmentHistory_append_only` (see "Units, managers and the manager assignment history").
 
 ## Edge cases handled
 
@@ -606,11 +933,26 @@ password hashes never selected in responses, internal errors never leaked (singl
 - **The business zone is changed by the owner, with one statement.** Nothing in the database stops a privileged role (the owner, a superuser) from disabling a trigger, truncating `SystemConfiguration` or changing the zone: that is a deliberate act of the privileged role, like dropping the audit trigger, and visible in the database log. The application role cannot do any of it. Sessions written before a change keep their zone and are final.
 - **READ COMMITTED is required** by the Organization triggers (see "Concurrency, isolation and deadlocks"). REPEATABLE READ is refused by the database; SERIALIZABLE is unsupported. There is no automatic retry of a deadlock victim: it is answered as a retryable 409.
 - The forgotten-session rules are the audit's example numbers (16 h / 8 h), not a company policy: confirm them (and whether night shifts or per-unit hours are needed). Only the check-out can be corrected; correcting a check-in, reopening a session or an audit of the automatic closures are not implemented.
-- **One Organization per installation, for now.** The database supports several Organizations, but there is no API to create one yet:
-  root units and `ADMIN` accounts are created in "the" Organization of the installation (`src/utils/organization.js`). If a second
-  one is added by hand, creating a root unit or an `ADMIN` answers 500 until the multi-organization API exists.
-- The frontend and Postman collection still show the old behaviour of a second check-in on the same day (a second session): the
-  API now answers 409. Nothing else in the request or response shapes changed (no `organizationId` is exposed).
+- **"An active user belongs to an active unit" is kept by the services, not by a database constraint.** Before the deactivation correction the foreign key (`ON DELETE RESTRICT`) made "delete the unit" and "put a user into it" mutually exclusive; a deactivation has no such guard in PostgreSQL. The two services take paired row locks (see "What happens to the people of a deactivated unit"), measured: 119 of 120 concurrent rounds broke the rule before the locks, 0 of 120 after. A privileged operator's direct `UPDATE "OrgUnit" SET "isActive" = false` (or a future code path that does not take the lock) is **not** covered. A deferred constraint trigger on `"User"` and `"OrgUnit"`, in the style of the Organization checks, would make it a database guarantee: not done, because it is a schema change and the services already close every path of this API.
+- **Former employees and the Organization page.** `GET /api/org-units/:id` still reports `_count.users` as ALL users, former employees included, and the frontend's Organization page disables its Delete button when that count is above zero. The API deactivates a unit that has only former employees; the page will not offer it until `_count.users` counts active users only (a one-line change that alters a returned number, so it is not made without a decision) or the page changes. A manager's users list can show a former employee whose unit is deactivated: its id no longer resolves (`GET /api/org-units/:id` is 404); listing deactivated units is a later phase.
+- **Re-activating a unit is not an API operation yet.** When it is added it must check, in addition to what PostgreSQL already enforces (a free name among active units, a unit in an active Organization), that the parent unit is active: nothing in the database stops an active unit below a deactivated parent.
+- **API compatibility notes (Phase 2).** The response SHAPES did not change for an ADMIN, a MANAGER or an EMPLOYEE (no `organizationId`;
+  `GET /api/auth/me` has the same fields). What did change, on purpose: a **SUPER_ADMIN's** user answers carry `organizationId`;
+  `POST /api/attendance/check-in|check-out` answer **403** to an ADMIN or a SUPER_ADMIN (they answered 201 / 200 to an ADMIN in Phase 1); an ADMIN
+  can no longer create, change or deactivate an ADMIN (403), and a user or unit of another Organization is a **404** for them; a second
+  check-in on the same work date is a 409 (Phase 1). The frontend and the Postman collection do not use the new rules except the folder
+  "6. Organizations and SUPER_ADMIN", which was added (reviewed against the new rules but not run here: there is no Newman in this environment); the
+  85 earlier requests were left unchanged - none of them checks in as an ADMIN, and the two that send `role: ADMIN` expect 403.
+- **A SUPER_ADMIN account is made only by the bootstrap script.** The approved creation rules name ADMIN, MANAGER and EMPLOYEE for a
+  SUPER_ADMIN to create, so the API creates no second SUPER_ADMIN and moves nobody to or from the role; a second one is made by running the
+  bootstrap's own procedure on a database where none exists, or by an operator in SQL. A SUPER_ADMIN can reset the password of another
+  SUPER_ADMIN (system-wide trust). Confirm whether a SUPER_ADMIN may create SUPER_ADMINs before Phase 3.
+- **An Organization's last-ADMIN rule is a protection against loss.** PostgreSQL does not require an ADMIN to exist from the moment an
+  Organization exists in plain SQL (fixtures, a legacy Organization with none): it refuses to REMOVE the last one. Every Organization the API
+  creates starts with an ADMIN.
+- **Deactivating an Organization is a decision of this phase** (the approved text says it can be deactivated, not what it does): its people can
+  no longer authenticate and their sessions end; nothing of theirs is changed. The seed (`prisma/seed.js`) is kept for a legacy
+  single-Organization installation; with several Organizations it refuses to choose one.
 - Tokens are revoked per **user** (all tokens at once), not individually: there is no "log out this device only".
 - **Password reset needs a mail provider.** None is configured (`MAIL_TRANSPORT=none`), so no reset mail is sent until `setTransport` is connected (see [Password reset](#password-reset)).
 - The administrator organization tree is cached per instance for up to `ORG_TREE_CACHE_SECONDS`: in a multi-instance deployment another instance can show a stale tree for that long. Set it to `0` to disable the cache.

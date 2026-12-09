@@ -28,6 +28,7 @@ const listAttendanceQuerySchema = z
     from: dateString.optional(),
     to: dateString.optional(),
     userId: z.string().uuid().optional(),
+    organizationId: z.string().uuid().optional(), // a SUPER_ADMIN narrows the list to one Organization; for anybody else it must be their own
   })
   .refine((q) => !q.from || !q.to || q.from <= q.to, {
     message: '"from" must not be after "to"',

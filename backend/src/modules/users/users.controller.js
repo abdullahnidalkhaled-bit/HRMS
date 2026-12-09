@@ -2,7 +2,7 @@ const asyncHandler = require("../../utils/asyncHandler");
 const usersService = require("./users.service");
 
 const create = asyncHandler(async (req, res) => {
-  res.status(201).json(await usersService.createUser(req.body));
+  res.status(201).json(await usersService.createUser(req.user, req.body));
 });
 
 const list = asyncHandler(async (req, res) => {

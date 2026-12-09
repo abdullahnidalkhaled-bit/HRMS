@@ -2,6 +2,7 @@ const router = require("express").Router();
 const authenticate = require("../../middlewares/authenticate");
 const { userLimiter } = require("../../middlewares/rateLimit");
 const authorize = require("../../middlewares/authorize");
+const { ADMIN_ROLES, MANAGER } = require("../../utils/permissions");
 const validate = require("../../middlewares/validate");
 const controller = require("./users.controller");
 const {
@@ -13,15 +14,16 @@ const {
 
 router.use(authenticate, userLimiter);
 
+// Who may call an endpoint is decided here; what they may do to whom, and in which Organization, by the service (utils/permissions.js).
 router.post(
   "/",
-  authorize("ADMIN"),
+  authorize(...ADMIN_ROLES),
   validate(createUserSchema),
   controller.create,
 );
 router.get(
   "/",
-  authorize("ADMIN", "MANAGER"),
+  authorize(...ADMIN_ROLES, MANAGER),
   validate(listUsersQuerySchema, "query"),
   controller.list,
 );
@@ -34,7 +36,7 @@ router.patch(
 );
 router.delete(
   "/:id",
-  authorize("ADMIN"),
+  authorize(...ADMIN_ROLES),
   validate(idParams, "params"),
   controller.deactivate,
 );

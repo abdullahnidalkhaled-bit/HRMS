@@ -33,10 +33,11 @@ async function upgradeHash(user, password) {
 }
 
 async function login(email, password) {
-  const user = await prisma.user.findUnique({ where: { email } });
+  const user = await prisma.user.findUnique({ where: { email }, include: { organization: { select: { isActive: true } } } });
 
   const passwordOk = await verifyPassword(password, user ? user.passwordHash : await getDummyHash());
-  if (!user || !passwordOk || !user.isActive) {
+  // An inactive account and an account of a deactivated Organization are refused exactly like a wrong password.
+  if (!user || !passwordOk || !user.isActive || (user.organization && !user.organization.isActive)) {
     throw new AppError(401, "INVALID_CREDENTIALS", "Invalid email or password");
   }
 
@@ -51,10 +52,10 @@ async function login(email, password) {
 // Logout = revoke every token of this user (there are no per-device sessions to pick from).
 async function logout(userId) {
   await prisma.$transaction(async (tx) => {
-    const before = await tx.user.findUnique({ where: { id: userId }, select: { id: true } });
+    const before = await tx.user.findUnique({ where: { id: userId }, select: { id: true, organizationId: true } });
     if (!before) return;
     await tx.user.update({ where: { id: userId }, data: { tokenVersion: { increment: 1 } } });
-    await audit.record(tx, { action: "SESSIONS_REVOKED", entity: "User", entityId: userId, subjectUserId: userId, after: { sessionsRevoked: true } });
+    await audit.record(tx, { action: "SESSIONS_REVOKED", entity: "User", entityId: userId, organizationId: before.organizationId, subjectUserId: userId, after: { sessionsRevoked: true } });
   });
 }
 
@@ -66,15 +67,18 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 // padded to a minimum duration so the response time does not reveal it either.
 async function requestPasswordReset(email) {
   const work = (async () => {
-    const user = await prisma.user.findUnique({ where: { email }, select: { id: true, name: true, email: true, isActive: true } });
-    if (!user || !user.isActive) return null;
+    const user = await prisma.user.findUnique({
+      where: { email },
+      select: { id: true, name: true, email: true, isActive: true, organizationId: true, organization: { select: { isActive: true } } },
+    });
+    if (!user || !user.isActive || (user.organization && !user.organization.isActive)) return null;
 
     const token = crypto.randomBytes(32).toString("base64url"); // 256 bits: the mail carries it, the database never does
     const expiresAt = new Date(Date.now() + passwordReset.ttlMinutes * 60 * 1000);
     await prisma.$transaction(async (tx) => {
       await tx.passwordResetToken.deleteMany({ where: { userId: user.id } }); // a new request cancels the older ones
       await tx.passwordResetToken.create({ data: { userId: user.id, tokenHash: sha256(token), expiresAt } });
-      await audit.record(tx, { action: "PASSWORD_RESET_REQUESTED", entity: "User", entityId: user.id, actorId: null, subjectUserId: user.id });
+      await audit.record(tx, { action: "PASSWORD_RESET_REQUESTED", entity: "User", entityId: user.id, organizationId: user.organizationId, actorId: null, subjectUserId: user.id });
     });
     return { user, token };
   })().catch((err) => {
@@ -98,8 +102,14 @@ async function resetPassword(token, newPassword) {
   const tokenHash = sha256(token);
 
   // Cheap checks first: a wrong token must not make the server spend 200 ms of scrypt.
-  const preliminary = await prisma.passwordResetToken.findUnique({ where: { tokenHash }, include: { user: { select: { isActive: true } } } });
-  if (!preliminary || preliminary.usedAt || preliminary.expiresAt <= new Date() || !preliminary.user.isActive) throw invalidResetToken();
+  const preliminary = await prisma.passwordResetToken.findUnique({
+    where: { tokenHash },
+    include: { user: { select: { isActive: true, organizationId: true, organization: { select: { isActive: true } } } } },
+  });
+  const { user: owner } = preliminary ?? {};
+  if (!preliminary || preliminary.usedAt || preliminary.expiresAt <= new Date() || !owner.isActive || (owner.organization && !owner.organization.isActive)) {
+    throw invalidResetToken();
+  }
 
   const passwordHash = await hashPassword(newPassword); // slow: before the transaction
 
@@ -121,6 +131,7 @@ async function resetPassword(token, newPassword) {
       action: "PASSWORD_RESET_COMPLETED",
       entity: "User",
       entityId: preliminary.userId,
+      organizationId: owner.organizationId,
       actorId: preliminary.userId,
       subjectUserId: preliminary.userId,
       after: { passwordChanged: true, sessionsRevoked: true, mustChangePassword: false },

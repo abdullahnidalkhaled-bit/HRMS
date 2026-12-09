@@ -18,8 +18,9 @@ const PRIVILEGES = ["SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE", "REFEREN
 const MODEL = {
   Attendance: ["SELECT", "INSERT", "UPDATE"],
   AuditLog: ["SELECT", "INSERT"],
+  ManagerAssignmentHistory: ["SELECT", "INSERT"], // Phase 3: append-only; the rows are written by a trigger that runs as the invoker
   OrgUnit: ["SELECT", "INSERT", "UPDATE"], // units are DEACTIVATED (an UPDATE), never deleted: no runtime operation needs DELETE
-  Organization: ["SELECT", "INSERT"], // no UPDATE: nothing in the application updates an Organization, and the unit checks need no row lock
+  Organization: ["SELECT", "INSERT", "UPDATE"], // Phase 2: a SUPER_ADMIN renames, deactivates and re-activates Organizations (never DELETE); the unit checks need no row lock
   PasswordResetToken: ["SELECT", "INSERT", "UPDATE", "DELETE"],
   SystemConfiguration: ["SELECT"], // the business time zone: read by the application, changed only by the migration role
   User: ["SELECT", "INSERT", "UPDATE"],
@@ -46,10 +47,15 @@ describe("the application runs as a restricted database role", () => {
       const facts = await h.environment();
       t.diagnostic(`PostgreSQL: ${facts.version}`);
       t.diagnostic(`migration role: ${facts.migrationRole} (superuser: ${facts.migrationRoleIsSuperuser}) | application role: ${facts.applicationRole} (temporary: ${facts.temporaryApplicationRole}) | database: ${facts.database}`);
+      t.diagnostic(`integrity role: ${facts.integrityRole} (superuser: ${facts.integrityRoleIsSuperuser}; any role attribute: ${facts.integrityRoleIsPowerful})`);
       assert.notEqual(facts.applicationRole, facts.migrationRole);
       assert.equal(facts.applicationRole, role);
       assert.equal(facts.applicationRoleIsPowerful, false, "no superuser, CREATEDB, CREATEROLE, REPLICATION or BYPASSRLS");
       assert.match(facts.database, /_test$/);
+      // the third role, the one of the database-integrity tests: neither of the other two, and not a superuser either
+      assert.notEqual(facts.integrityRole, facts.migrationRole);
+      assert.notEqual(facts.integrityRole, facts.applicationRole);
+      assert.equal(facts.integrityRoleIsPowerful, false, "the integrity role is not a superuser and has no role attribute");
     });
 
     test("the application's OWN client (the one the HTTP app uses) connects as the application role", async () => {
@@ -133,14 +139,20 @@ describe("the application runs as a restricted database role", () => {
       assert.ok((await h.ctx.appPrisma.organization.findMany()).length >= 1);
     });
 
-    test("2. Organization: read and create (with its first unit); never update or delete (no application path updates one)", async () => {
+    test("2. Organization: read, create (with its first unit), rename, deactivate and re-activate; never delete", async () => {
       const orgId = id("org");
       await rt.$transaction(async (tx) => {
         await tx.$executeRawUnsafe(`INSERT INTO "Organization" ("id", "name", "updatedAt") VALUES ($1, 'Created by the application', now())`, orgId);
         await tx.$executeRawUnsafe(`INSERT INTO "OrgUnit" ("id", "name", "organizationId", "updatedAt") VALUES ($1, 'First', $2, now())`, id("u"), orgId);
       });
-      for (const statement of [`UPDATE "Organization" SET "name" = 'Renamed by the application' WHERE "id" = $1`, `UPDATE "Organization" SET "isActive" = false WHERE "id" = $1`, `DELETE FROM "Organization" WHERE "id" = $1`]) {
-        const denied = await h.failure(rt.$executeRawUnsafe(statement, orgId));
+      // Phase 2: what a SUPER_ADMIN does through PATCH and DELETE /api/organizations/:id is an UPDATE made by this role
+      for (const statement of [`UPDATE "Organization" SET "name" = 'Renamed by the application' WHERE "id" = $1`, `UPDATE "Organization" SET "isActive" = false WHERE "id" = $1`, `UPDATE "Organization" SET "isActive" = true WHERE "id" = $1`]) {
+        assert.equal(await h.failure(rt.$executeRawUnsafe(statement, orgId)), null, statement);
+      }
+      assert.equal((await h.sql(`SELECT "name", "isActive" FROM "Organization" WHERE "id" = $1`, orgId))[0].name, "Renamed by the application");
+      // an Organization is never deleted
+      for (const statement of [`DELETE FROM "Organization" WHERE "id" = $1`, `TRUNCATE "Organization" CASCADE`]) {
+        const denied = await h.failure(rt.$executeRawUnsafe(statement, ...(statement.startsWith("DELETE") ? [orgId] : [])));
         assert.equal(denied?.code, "42501", statement);
         assert.match(denied.message, PRIVILEGE_DENIED);
       }
@@ -148,6 +160,7 @@ describe("the application runs as a restricted database role", () => {
 
     test("3. Units: create, rename, move and DEACTIVATE (the way a unit goes away); never delete", async () => {
       const unitId = id("u");
+      assert.ok((await rt.$queryRawUnsafe(`SELECT count(*)::int AS n FROM "OrgUnit"`))[0].n >= 1, "SELECT works for the application role");
       assert.equal(await h.failure(rt.$executeRawUnsafe(`INSERT INTO "OrgUnit" ("id", "name", "organizationId", "updatedAt") VALUES ($1, 'Second', $2, now())`, unitId, org.id)), null);
       assert.equal(await h.failure(rt.$executeRawUnsafe(`UPDATE "OrgUnit" SET "name" = 'Second renamed', "parentId" = $2 WHERE "id" = $1`, unitId, unit.id)), null);
       assert.equal(await h.failure(rt.$executeRawUnsafe(`UPDATE "OrgUnit" SET "isActive" = false WHERE "id" = $1`, unitId)), null, "deactivation works for the application role");
@@ -338,11 +351,30 @@ describe("the application runs as a restricted database role", () => {
     });
   });
 
-  describe("11-12. the unit / Organization checks work for the application role WITHOUT any privilege to update an Organization", () => {
-    test("11. the application role cannot lock an Organization row (it has no UPDATE), and no check needs it to", async () => {
+  describe("11-12. the unit / Organization checks need no privilege to update an Organization (the role has one since Phase 2, for something else)", () => {
+    test("11. the application role CAN lock an Organization row (Phase 2: it has UPDATE for organization management); no check depends on it", async () => {
       const { organization } = await h.createOrganization("Lock test", "Lock unit");
       const lock = await h.failure(rt.$transaction((tx) => tx.$queryRawUnsafe(`SELECT "id" FROM "Organization" WHERE "id" = $1 FOR NO KEY UPDATE`, organization.id)));
-      assert.match(lock?.message ?? "", /permission denied for table/i);
+      assert.equal(lock, null);
+    });
+
+    test("12b. ... and WITHOUT it the checks answer exactly the same: with UPDATE on Organization withdrawn from the role for the length of this test, a unit is deactivated, the last one is refused, an administrator is protected (it is given back afterwards)", async () => {
+      const grantee = `"${role}"`;
+      await h.exec(`REVOKE UPDATE ON "Organization" FROM ${grantee}`);
+      try {
+        const { organization, unit } = await h.createOrganization("Without update", "First");
+        const second = await h.createOrgUnit({ organizationId: organization.id, name: "Second" });
+        assert.equal((await h.failure(rt.$executeRawUnsafe(`UPDATE "Organization" SET "name" = 'x' WHERE "id" = $1`, organization.id)))?.code, "42501", "(the revoke took effect)");
+        assert.equal(await h.failure(rt.$executeRawUnsafe(`UPDATE "OrgUnit" SET "isActive" = false WHERE "id" = $1`, unit.id)), null);
+        assert.equal((await h.failure(rt.$executeRawUnsafe(`UPDATE "OrgUnit" SET "isActive" = false WHERE "id" = $1`, second.id)))?.code, "23514", "the last active unit: refused by the rule, not by a missing privilege");
+        // the administrator protection of Phase 2 reads "User" and "Organization" only, too
+        const admin = await h.createUser("ADMIN", null, { organizationId: organization.id });
+        const refused = await h.failure(rt.$executeRawUnsafe(`UPDATE "User" SET "isActive" = false WHERE "id" = $1`, admin.id));
+        assert.equal(refused?.code, "23514");
+        assert.match(refused.message, /must keep at least one active administrator/);
+      } finally {
+        await h.exec(`GRANT UPDATE ON "Organization" TO ${grantee}`);
+      }
     });
 
     test("12. the checks (they run as the invoker, SELECT only) work for it: deactivate one of two units, refuse the last, move, create", async () => {

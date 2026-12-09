@@ -6,8 +6,9 @@
   "scripts": {
     "postinstall": "prisma generate",
     "start": "node src/server.js",
-    "test": "node --test",
-    "attendance:close-stale": "node src/jobs/closeStaleAttendance.js"
+    "test": "node --test --test-concurrency=6",
+    "attendance:close-stale": "node src/jobs/closeStaleAttendance.js",
+    "bootstrap:super-admin": "node prisma/bootstrap-super-admin.js"
   },
   "engines": {
     "node": ">=22"

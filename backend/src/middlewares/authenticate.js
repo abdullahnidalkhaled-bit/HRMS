@@ -21,13 +21,25 @@ module.exports = asyncHandler(async (req, res, next) => {
   if (!payload)
     throw new AppError(401, "UNAUTHENTICATED", "Invalid or expired token");
 
-  // Load the user on every request so role changes, deactivation and revocation apply immediately.
+  // Load the user on every request so role changes, deactivation and revocation apply immediately. The role, the Organization and the
+  // unit of the caller come from HERE, from the database, never from the token's claims or from anything else the client sent.
+  // ONE query, as before Phase 2: the Organization's state is a condition of the lookup (a relation filter in the same SQL statement), so a
+  // user of a DEACTIVATED Organization is "not found" exactly like a user that does not exist. A SUPER_ADMIN belongs to none.
   const user = await prisma.user.findUnique({
-    where: { id: payload.sub },
-    select: { id: true, role: true, orgUnitId: true, isActive: true, tokenVersion: true, mustChangePassword: true },
+    where: { id: payload.sub, OR: [{ organizationId: null }, { organization: { isActive: true } }] },
+    select: {
+      id: true,
+      role: true,
+      organizationId: true,
+      orgUnitId: true,
+      isActive: true,
+      tokenVersion: true,
+      mustChangePassword: true,
+    },
   });
   // The token version is what makes tokens revocable: a password change, a reset, a role change, a deactivation or
-  // a logout raises it, and every token issued before carries the old number.
+  // a logout raises it, and every token issued before carries the old number. The people of a DEACTIVATED Organization are locked out
+  // the same way (the same answer: nothing tells the caller which of the reasons it was).
   if (!user || !user.isActive || user.tokenVersion !== payload.tv) {
     throw new AppError(401, "UNAUTHENTICATED", "Invalid or expired token");
   }
@@ -37,6 +49,14 @@ module.exports = asyncHandler(async (req, res, next) => {
   }
 
   requestContext.setActor(user.id);
-  req.user = { id: user.id, role: user.role, orgUnitId: user.orgUnitId, isActive: user.isActive, mustChangePassword: user.mustChangePassword };
+  // organizationId is for the server's own use (utils/permissions.js scopes every query with it); GET /api/auth/me does not return it.
+  req.user = {
+    id: user.id,
+    role: user.role,
+    organizationId: user.organizationId,
+    orgUnitId: user.orgUnitId,
+    isActive: user.isActive,
+    mustChangePassword: user.mustChangePassword,
+  };
   next();
 });

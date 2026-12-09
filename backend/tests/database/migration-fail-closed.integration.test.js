@@ -6,6 +6,7 @@
 // data, and lets the real `migrate deploy` carry on. Needs TEST_DATABASE_URL (see README, "Testing").
 const { describe, test, before, after } = require("node:test");
 const assert = require("node:assert/strict");
+const crypto = require("node:crypto");
 const { spawnSync } = require("node:child_process");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -28,6 +29,9 @@ const [ACTIVE_UNIT, WORK_DATE, PRIVILEGES, TIME_ZONE, GATE] = [
   "20261209130100_organization_check_gate",
 ];
 const NAMES_AMONG_ACTIVE = "20261209140000_orgunit_names_among_active_units";
+const ORGANIZATION_PRIVILEGE = "20261210100000_organization_management_privilege";
+const LAST_PRIVILEGED = "20261210100100_last_privileged_account_protection";
+const [HISTORY, RECORDING, ACYCLIC] = ["20261211100000_manager_assignment_history", "20261211100100_manager_assignment_recording", "20261211100200_orgunit_hierarchy_acyclic"];
 
 const PRISMA_CLI = path.join(h.ROOT, "node_modules", "prisma", "build", "index.js");
 const migrationSql = (name) => fs.readFileSync(path.join(h.ROOT, "prisma", "migrations", name, "migration.sql"), "utf8");
@@ -231,7 +235,75 @@ describe("the Phase 1 migrations fail closed on data that breaks a new rule", ()
     assert.ok(!indexes.includes("OrgUnit_org_root_name_ci") && !indexes.includes("OrgUnit_sibling_name_ci"));
   });
 
-  test("11. the real deploy completes: every migration of the project is recorded as applied, in order", async () => {
+  test("11. Phase 2, the privilege: it writes nothing (the staged database has no application role: the grant is conditional)", async () => {
+    const fingerprint = async () => (await h.sql(`SELECT md5(string_agg(t::text, '|' ORDER BY t."id")) AS h FROM "User" t`))[0].h;
+    const before = await fingerprint();
+    assert.deepEqual(h.ctx.staged.through(ORGANIZATION_PRIVILEGE), [ORGANIZATION_PRIVILEGE]);
+    assert.equal(await fingerprint(), before);
+  });
+
+  test("12. Phase 2, the protections: two triggers are added, no row is read for a change or changed, and the last ADMIN of the legacy Organization is protected", async () => {
+    const fingerprint = async () => (await h.sql(`SELECT md5(string_agg(t::text, '|' ORDER BY t."id")) AS h FROM "User" t`))[0].h;
+    const before = await fingerprint();
+    assert.deepEqual(h.ctx.staged.through(LAST_PRIVILEGED), [LAST_PRIVILEGED]);
+    assert.equal(await fingerprint(), before, "the migration changed no user");
+    for (const name of ["User_organization_keeps_admin", "User_system_keeps_super_admin"]) {
+      const [{ n }] = await h.sql(`SELECT count(*)::int AS n FROM pg_trigger WHERE tgname = $1 AND NOT tgisinternal AND tgrelid = '"User"'::regclass`, name);
+      assert.equal(n, 1, name);
+    }
+    // what the migration promises about the DATA that was already there: every active ADMIN removed at once is refused (when there is one)
+    const [{ admins }] = await h.sql(`SELECT count(*)::int AS admins FROM "User" WHERE "role" = 'ADMIN' AND "isActive"`);
+    if (admins > 0) {
+      const error = await h.failure(h.exec(`UPDATE "User" SET "isActive" = false WHERE "role" = 'ADMIN'`));
+      assert.equal(error?.code, "23514");
+      assert.match(error.message, /must keep at least one active administrator/);
+    }
+    assert.equal(await fingerprint(), before, "and the refused statement changed nothing");
+  });
+
+  test("13. Phase 3, the history table: it is created empty, no row of any other table is read for a change or changed", async () => {
+    const fingerprint = async () => (await h.sql(`SELECT md5(string_agg(t::text, '|' ORDER BY t."id")) AS h FROM "User" t`))[0].h;
+    const before = await fingerprint();
+    assert.deepEqual(h.ctx.staged.through(HISTORY), [HISTORY]);
+    assert.equal(await tableExists("ManagerAssignmentHistory"), true);
+    assert.equal((await h.sql(`SELECT count(*)::int AS n FROM "ManagerAssignmentHistory"`))[0].n, 0);
+    assert.equal(await fingerprint(), before, "no user was touched");
+    for (const name of ["ManagerAssignmentHistory_append_only", "ManagerAssignmentHistory_guard"]) assert.equal(await triggerExists(name), true, name);
+    assert.equal(await constraintExists("ManagerAssignmentHistory_new_unit_same_organization_fkey"), true);
+  });
+
+  test("14. Phase 3, the recording trigger: ONE baseline row for each existing manager that has a unit, none for the others, and no account is changed", async () => {
+    const accounts = async () => (await h.sql(`SELECT md5(string_agg(t::text, '|' ORDER BY t."id")) AS h FROM "User" t`))[0].h;
+    const before = await accounts();
+    const managersWithUnit = (await h.sql(`SELECT "id", "orgUnitId" FROM "User" WHERE "role" = 'MANAGER' AND "orgUnitId" IS NOT NULL ORDER BY "id"`));
+    assert.deepEqual(h.ctx.staged.through(RECORDING), [RECORDING]);
+    assert.equal(await accounts(), before, "no account was changed");
+    const rows = await h.sql(`SELECT "managerId", "newUnitId", "previousUnitId", "actorId", "reason" FROM "ManagerAssignmentHistory" ORDER BY "managerId"`);
+    assert.deepEqual(rows.map((r) => [r.managerId, r.newUnitId, r.previousUnitId, r.actorId]), managersWithUnit.map((m) => [m.id, m.orgUnitId, null, null]));
+    assert.ok(rows.every((r) => /^Baseline:/.test(r.reason)));
+    assert.equal(await triggerExists("User_record_manager_assignment"), true);
+  });
+
+  test("15. Phase 3, a CYCLE that already exists in the unit hierarchy stops the migration: a count only, no trigger, nothing changed; once repaired it applies and a cycle can no longer be written", async () => {
+    const [{ id: root, organizationId: orgId }] = await h.sql(`SELECT "id", "organizationId" FROM "OrgUnit" WHERE "parentId" IS NULL ORDER BY "createdAt" LIMIT 1`);
+    const child = crypto.randomUUID();
+    await h.exec(`INSERT INTO "OrgUnit" ("id", "name", "organizationId", "parentId", "updatedAt") VALUES ($1, 'Child of the root', $2, $3, now())`, child, orgId, root);
+    await h.exec(`UPDATE "OrgUnit" SET "parentId" = $2 WHERE "id" = $1`, root, child); // root -> child -> root (no trigger exists yet: the data is forced)
+    const before = JSON.stringify(await h.sql(`SELECT "id", "parentId" FROM "OrgUnit" ORDER BY "id"`));
+    const refused = runScript(migrationSql(ACYCLIC));
+    assert.equal(refused.ok, false);
+    assert.match(refused.output, /own ancestor/);
+    assert.ok(!refused.output.includes(root) && !refused.output.includes(child), "counts only: no id is named");
+    assert.equal(await triggerExists("OrgUnit_parent_is_acyclic"), false, "no trigger was created");
+    assert.equal(JSON.stringify(await h.sql(`SELECT "id", "parentId" FROM "OrgUnit" ORDER BY "id"`)), before, "nothing was repaired or guessed");
+
+    await h.exec(`UPDATE "OrgUnit" SET "parentId" = NULL WHERE "id" = $1`, root); // the operator repairs the data
+    assert.deepEqual(h.ctx.staged.through(ACYCLIC), [ACYCLIC]);
+    assert.equal(await triggerExists("OrgUnit_parent_is_acyclic"), true);
+    assert.equal((await h.failure(h.exec(`UPDATE "OrgUnit" SET "parentId" = $2 WHERE "id" = $1`, root, child)))?.code, "23514");
+  });
+
+  test("16. the real deploy completes: every migration of the project is recorded as applied, in order", async () => {
     assert.deepEqual(h.ctx.staged.through(h.migrationNames().at(-1)), [], "nothing is left to apply");
     const recorded = await h.sql("SELECT migration_name FROM _prisma_migrations WHERE finished_at IS NOT NULL ORDER BY started_at");
     assert.deepEqual(recorded.map((r) => r.migration_name), h.migrationNames());

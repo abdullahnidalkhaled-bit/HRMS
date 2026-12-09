@@ -30,6 +30,10 @@ const REMEDIATION = [
   "20261209130100_organization_check_gate",
   "20261209140000_orgunit_names_among_active_units",
 ];
+// Phase 2 (roles and account management): a privilege and the two protections of the last administrators
+const PHASE_2 = ["20261210100000_organization_management_privilege", "20261210100100_last_privileged_account_protection"];
+// Phase 3 (units, managers and assignment history): the history table, the trigger that records it (with a baseline row per existing manager), the acyclic hierarchy
+const PHASE_3 = ["20261211100000_manager_assignment_history", "20261211100100_manager_assignment_recording", "20261211100200_orgunit_hierarchy_acyclic"];
 
 // A NEW session, written the way the attendance service writes it (workDate = the date of the check-in in the zone it names; closed
 // here, so only the work-date rule can refuse it).
@@ -74,8 +78,8 @@ describe("upgrading a legacy installation to the Phase 1 foundation", () => {
       assert.equal(legacy.expected.users, 12);
     });
 
-    test("exactly the six Phase 1 migrations, the five remediation migrations and the final correction were applied, in order, and the five originals were not touched", async () => {
-      assert.deepEqual(applied, [...PHASE_1, ...REMEDIATION]);
+    test("exactly the six Phase 1 migrations, the five remediation migrations, the final correction, the two of Phase 2 and the three of Phase 3 were applied, in order, and the five originals were not touched", async () => {
+      assert.deepEqual(applied, [...PHASE_1, ...REMEDIATION, ...PHASE_2, ...PHASE_3]);
       const recorded = await h.sql("SELECT migration_name, finished_at IS NOT NULL AS done, rolled_back_at IS NOT NULL AS rolled_back FROM _prisma_migrations ORDER BY started_at");
       assert.deepEqual(recorded.map((r) => r.migration_name), h.migrationNames());
       assert.ok(recorded.every((r) => r.done && !r.rolled_back));
@@ -381,6 +385,26 @@ describe("upgrading a legacy installation to the Phase 1 foundation", () => {
   });
 
   describe("legacy users and the role / organization / unit rule", () => {
+    test("Phase 3: the legacy ACTIVE manager has exactly ONE history row - a labelled baseline - the inactive manager without a unit has none, and nobody else has any", async () => {
+      const rows = await h.sql(`SELECT * FROM "ManagerAssignmentHistory" ORDER BY "effectiveAt"`);
+      assert.equal(rows.length, 1, "one existing manager with a unit, one row");
+      const [row] = rows;
+      const [manager] = await h.sql(`SELECT "orgUnitId", "organizationId" FROM "User" WHERE "id" = $1`, legacy.users.manager);
+      assert.deepEqual([row.managerId, row.newUnitId, row.organizationId, row.previousUnitId, row.actorId], [legacy.users.manager, manager.orgUnitId, manager.organizationId, null, null]);
+      assert.match(row.reason, /^Baseline: the manager assignment history starts here/, "it says it is a baseline, not the date of the real assignment");
+      assert.equal((await h.sql(`SELECT count(*)::int AS n FROM "ManagerAssignmentHistory" WHERE "managerId" = $1`, legacy.users.inactiveManager))[0].n, 0);
+    });
+
+    test("Phase 3: giving the legacy inactive manager a unit records an INITIAL assignment, continuing from nothing; the baseline of the other is untouched", async () => {
+      const [unit] = await h.sql(`SELECT "id" FROM "OrgUnit" WHERE "isActive" ORDER BY "createdAt" LIMIT 1`);
+      const baseline = (await h.sql(`SELECT * FROM "ManagerAssignmentHistory" WHERE "managerId" = $1`, legacy.users.manager))[0];
+      assert.equal(await h.failure(h.exec(`UPDATE "User" SET "orgUnitId" = $2 WHERE "id" = $1`, legacy.users.inactiveManager, unit.id)), null);
+      const rows = await h.sql(`SELECT "previousUnitId", "newUnitId" FROM "ManagerAssignmentHistory" WHERE "managerId" = $1`, legacy.users.inactiveManager);
+      assert.deepEqual(rows, [{ previousUnitId: null, newUnitId: unit.id }]);
+      assert.deepEqual((await h.sql(`SELECT * FROM "ManagerAssignmentHistory" WHERE "managerId" = $1`, legacy.users.manager))[0], baseline);
+      await h.exec(`UPDATE "User" SET "orgUnitId" = NULL WHERE "id" = $1`, legacy.users.inactiveManager); // as it was: the legacy account stays a legacy account
+    });
+
     test("an inactive legacy EMPLOYEE or MANAGER without a unit stays valid and can still be edited", async () => {
       assert.equal(await h.failure(h.exec(`UPDATE "User" SET "name" = 'Renamed legacy employee' WHERE "id" = $1`, legacy.users.inactiveNoUnit[0])), null);
       assert.equal(await h.failure(h.exec(`UPDATE "User" SET "name" = 'Renamed legacy manager' WHERE "id" = $1`, legacy.users.inactiveManager)), null);

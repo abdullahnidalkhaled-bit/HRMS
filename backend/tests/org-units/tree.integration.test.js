@@ -216,8 +216,19 @@ describe("organizational tree: role-specific queries and the admin cache", () =>
       const { getSubtreeIds, getSubtreeRows } = require(path.join(ROOT, "src/utils/orgTree"));
       const { sales } = w.units;
       const emea = await h.ctx.prisma.orgUnit.findFirst({ where: { name: "EMEA" } });
-      // Sales -> EMEA -> Sales: impossible through the API (hierarchy tests), forced here
-      await h.ctx.prisma.$executeRawUnsafe(`UPDATE "${h.ctx.schema}"."OrgUnit" SET "parentId" = '${emea.id}' WHERE "id" = '${sales.id}'`);
+      // Sales -> EMEA -> Sales: impossible through the API (hierarchy tests) and, since Phase 3, impossible for ANY writer: the trigger
+      // "OrgUnit_parent_is_acyclic" refuses it. The recursive queries must STILL terminate on a cycle that exists anyway (a restore of a damaged copy, an owner
+      // who switched the trigger off): that is what this test is about, so the OWNER switches the trigger off for the length of it - and the write is first
+      // shown to be refused while it is on.
+      const cycle = `UPDATE "${h.ctx.schema}"."OrgUnit" SET "parentId" = '${emea.id}' WHERE "id" = '${sales.id}'`;
+      const refused = await h.failure(h.ctx.prisma.$executeRawUnsafe(cycle));
+      assert.equal(refused?.code, "23514", "with the trigger on, the cycle cannot be written");
+      await h.ctx.prisma.$executeRawUnsafe(`ALTER TABLE "OrgUnit" DISABLE TRIGGER "OrgUnit_parent_is_acyclic"`);
+      try {
+        await h.ctx.prisma.$executeRawUnsafe(cycle);
+      } finally {
+        await h.ctx.prisma.$executeRawUnsafe(`ALTER TABLE "OrgUnit" ENABLE TRIGGER "OrgUnit_parent_is_acyclic"`);
+      }
 
       const withTimeout = (promise) => Promise.race([promise, new Promise((_, reject) => setTimeout(() => reject(new Error("recursive query did not terminate")), 5000))]);
       const ids = await withTimeout(getSubtreeIds(sales.id));

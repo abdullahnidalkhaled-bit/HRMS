@@ -3,7 +3,7 @@
 // transaction touches, there is a single lock order (there is only one lock), and the checks cannot deadlock with each other.
 //
 // What these tests establish, with real transactions on separate connections of the restricted application role (and, where
-// an Organization is updated, of the migration role):
+// an Organization is updated, of the INTEGRITY role: temporary, not a superuser, h.integrityClient()):
 //   - the checks take exactly that one lock, and nothing else on "Organization";
 //   - N-way races (3 and 4 transactions) end with exactly the commits the invariant allows, never with a violation;
 //   - overlapping moves between 3 Organizations, in cycles and in opposite directions, with several moves per transaction,
@@ -36,12 +36,12 @@ function random(seed) {
 
 describe("lock ordering, N-way concurrency and isolation of the Organization / unit checks", () => {
   let clients; // the application role: one connection pool per concurrent transaction
-  let admins; // the migration role: for updating Organizations
+  let admins; // the integrity role (not a superuser): for updating Organizations, which the application role may not
 
   before(async () => {
     await h.start({ app: false });
     clients = Array.from({ length: 6 }, (_, n) => h.runtimeClient(`rt${n}`));
-    admins = Array.from({ length: 2 }, (_, n) => h.migrationClient(`admin${n}`));
+    admins = [await h.integrityClient("integrity0"), await h.integrityClient("integrity1")];
   });
   after(() => h.stop());
 

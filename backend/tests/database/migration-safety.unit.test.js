@@ -61,8 +61,26 @@ const REMEDIATION_EXECUTABLE = {
   "20261209130100_organization_check_gate": "29deba683621e16aa59857b4a159f14a5adb9a226fbadf74387b3406acff9a42",
 };
 
-// The final correction ("units are deactivated, never deleted"): a migration of its own, never an edit of one above.
+// The final correction ("units are deactivated, never deleted"): a migration of its own, never an edit of one above. Committed since,
+// so it is sealed like the others.
 const CORRECTION = ["20261209140000_orgunit_names_among_active_units"];
+const CORRECTION_EXECUTABLE = { "20261209140000_orgunit_names_among_active_units": "b3f878451a81dcc91d4c02fd36b667c71f1610546b51fa5f27fe6e71f77b49ec" };
+
+// Phase 2 (roles, authorization, account management): two forward-only migrations, a privilege and two protections. Their executable SQL is
+// sealed from the day they were written (they are final): a later change is a NEW migration, never an edit of these.
+const PHASE_2 = ["20261210100000_organization_management_privilege", "20261210100100_last_privileged_account_protection"];
+// Phase 3 (units, managers and assignment history): the history table with its constraints, the trigger that records it (and the baseline), and the acyclic
+// hierarchy. Their executable SQL is sealed from here on, like every migration before them: a later change is a NEW migration, never an edit of these.
+const PHASE_3 = ["20261211100000_manager_assignment_history", "20261211100100_manager_assignment_recording", "20261211100200_orgunit_hierarchy_acyclic"];
+const PHASE_3_EXECUTABLE = {
+  "20261211100000_manager_assignment_history": "237848f26dc751134123aea3d3bf644e70176d3be6cafd72a6a6ca21e6ffe4b3",
+  "20261211100100_manager_assignment_recording": "330f8f7d6712a6717204c57de13d4a7b3e20814f7b134b8c71ff052b021dfc36",
+  "20261211100200_orgunit_hierarchy_acyclic": "d47c85d231893e6338be7d839c123c3c00db098ed10ea4cd7bff62c24f0f31b6",
+};
+const PHASE_2_EXECUTABLE = {
+  "20261210100000_organization_management_privilege": "16e2025819360531f69aceef09bf557e92e0655a1929cd3443cc89614600040a",
+  "20261210100100_last_privileged_account_protection": "28c51180f8b2384091c0675e94c07fa2ead4f00809af448f56b8a970a581dbcf",
+};
 
 const read = (name) => fs.readFileSync(path.join(MIGRATIONS, name, "migration.sql"), "utf8").replace(/\r\n/g, "\n");
 // The statements without comments: what is left to analyse.
@@ -72,14 +90,32 @@ const statements = (sql) => code(sql).replace(/'(?:[^']|'')*'/g, "''");
 const executable = (sql) => code(sql).replace(/\s+/g, " ").trim();
 
 describe("migration files", () => {
-  test("the migrations of the project are exactly the sealed originals, the six Phase 1 migrations, the five remediation migrations and the one of the final correction", () => {
+  test("the migrations of the project are exactly the sealed originals, the six Phase 1 migrations, the five remediation migrations, the one of the final correction, the two of Phase 2 and the three of Phase 3", () => {
     const names = fs
       .readdirSync(MIGRATIONS, { withFileTypes: true })
       .filter((entry) => entry.isDirectory())
       .map((entry) => entry.name)
       .sort();
-    assert.deepEqual(names, [...Object.keys(SEALED), ...PHASE_1, ...REMEDIATION, ...CORRECTION]);
+    assert.deepEqual(names, [...Object.keys(SEALED), ...PHASE_1, ...REMEDIATION, ...CORRECTION, ...PHASE_2, ...PHASE_3]);
   });
+
+  for (const [name, expected] of Object.entries(PHASE_3_EXECUTABLE)) {
+    test(`the executable SQL of Phase 3 migration ${name} is unchanged (later changes are NEW migrations)`, () => {
+      assert.equal(crypto.createHash("sha256").update(executable(read(name))).digest("hex"), expected, "add a new forward-only migration instead of editing this one");
+    });
+  }
+
+  for (const [name, expected] of Object.entries(PHASE_2_EXECUTABLE)) {
+    test(`the executable SQL of Phase 2 migration ${name} is unchanged (later changes are NEW migrations)`, () => {
+      assert.equal(crypto.createHash("sha256").update(executable(read(name))).digest("hex"), expected, "add a new forward-only migration instead of editing this one");
+    });
+  }
+
+  for (const [name, expected] of Object.entries(CORRECTION_EXECUTABLE)) {
+    test(`the executable SQL of the final correction migration ${name} is unchanged (later changes are NEW migrations)`, () => {
+      assert.equal(crypto.createHash("sha256").update(executable(read(name))).digest("hex"), expected, "add a new forward-only migration instead of editing this one");
+    });
+  }
 
   for (const [name, expected] of Object.entries(PHASE_1_EXECUTABLE)) {
     test(`the executable SQL of Phase 1 migration ${name} is unchanged (only its comments may be corrected)`, () => {
@@ -258,6 +294,160 @@ describe("migration files", () => {
       const text = read(name);
       assert.match(text, /^-- Phase 1 final correction, migration \d+:/);
       assert.match(text, /Recovery:/);
+    });
+  });
+
+  describe("the Phase 2 migrations add a privilege and two protections, and change no data", () => {
+    const [privilege, protection] = PHASE_2;
+
+    test("neither writes, removes or restructures anything: no row written, no DROP, no ALTER, no TRUNCATE, no RENAME, no trigger switched off", () => {
+      for (const name of PHASE_2) {
+        const sql = statements(read(name));
+        for (const [pattern, label] of [
+          [/\bDROP\b/i, "DROP"],
+          [/\bTRUNCATE\b/i, "TRUNCATE"],
+          [/\bDISABLE\s+TRIGGER\b/i, "DISABLE TRIGGER"],
+          [/\bDELETE\s+FROM\b/i, "DELETE FROM"],
+          [/\bINSERT\s+INTO\b/i, "INSERT INTO"],
+          [/\bUPDATE\s+"/i, "UPDATE of a table"],
+          [/\bALTER\b/i, "ALTER"],
+          [/\bRENAME\b/i, "RENAME"],
+          [/\bCREATE\s+OR\s+REPLACE\b/i, "CREATE OR REPLACE (nothing existing is replaced)"],
+          [/\bCREATE\s+(TABLE|INDEX|UNIQUE|TYPE)\b/i, "a new table, index or type"],
+        ]) {
+          assert.ok(!pattern.test(sql), `${name} contains ${label}`);
+        }
+      }
+    });
+
+    test("the privilege migration grants exactly SELECT, INSERT, UPDATE on Organization to hr_app, only when that role exists, and never DELETE or TRUNCATE", () => {
+      const sql = statements(read(privilege)).replace(/\s+/g, " ");
+      assert.match(sql, /IF EXISTS \(SELECT 1 FROM pg_roles WHERE rolname = ''\) THEN REVOKE ALL ON "Organization" FROM hr_app; GRANT SELECT, INSERT, UPDATE ON "Organization" TO hr_app; END IF;/);
+      assert.ok(!/\b(DELETE|TRUNCATE|REFERENCES|TRIGGER)\b/i.test(sql), "no other privilege");
+      assert.deepEqual([...sql.matchAll(/\bON\s+("?\w+"?)/gi)].map((m) => m[1]), ['"Organization"', '"Organization"'], "it touches no other table");
+    });
+
+    test("the protection migration adds exactly two NEW functions and two NEW deferred constraint triggers on User, and both take THE gate lock first", () => {
+      const sql = code(read(protection));
+      assert.deepEqual([...sql.matchAll(/CREATE\s+FUNCTION\s+("?\w+"?)/gi)].map((m) => m[1]), ['"organization_keeps_admin"', '"system_keeps_super_admin"']);
+      assert.deepEqual(
+        [...sql.matchAll(/CREATE\s+CONSTRAINT\s+TRIGGER\s+("?\w+"?)\s+AFTER\s+([\s\S]*?)\s+ON\s+"User"\s+DEFERRABLE\s+INITIALLY\s+DEFERRED\s+FOR\s+EACH\s+ROW/gi)].map((m) => [m[1], m[2].replace(/\s+/g, " ").trim()]),
+        [
+          ['"User_organization_keeps_admin"', 'DELETE OR UPDATE OF "role", "isActive", "organizationId"'],
+          ['"User_system_keeps_super_admin"', 'DELETE OR UPDATE OF "role", "isActive"'],
+        ],
+      );
+      assert.equal([...sql.matchAll(/PERFORM\s+"organization_check_gate"\(TG_TABLE_SCHEMA\)/g)].length, 2, "each takes the one lock of the organization checks");
+      for (const body of sql.split(/CREATE\s+FUNCTION/i).slice(1)) {
+        assert.ok(body.indexOf('"organization_check_gate"') < body.indexOf("NOT EXISTS"), "the lock is taken BEFORE the check reads");
+      }
+    });
+
+    test("both refuse with SQLSTATE 23514 and name their constraint, and do nothing for a change that cannot break the rule", () => {
+      const sql = statements(read(protection));
+      assert.equal([...read(protection).matchAll(/USING ERRCODE = '23514', CONSTRAINT = '(\w+)'/g)].map((m) => m[1]).join(), "User_organization_keeps_admin,User_system_keeps_super_admin");
+      assert.match(sql, /OLD\."role" <> ''\s+OR NOT OLD\."isActive"/, "only an ACTIVE administrator that is removed needs a check");
+      assert.match(sql, /RETURN NULL;\s+END IF;\s+PERFORM "organization_check_gate"/, "an unrelated change returns before it locks anything");
+    });
+
+    test("each documents its purpose and its recovery", () => {
+      for (const name of PHASE_2) {
+        const sql = read(name);
+        assert.match(sql, /^-- Phase 2, migration \d:/, `${name} starts with its purpose`);
+        assert.match(sql, /Recovery:/, `${name} documents how to recover`);
+      }
+    });
+  });
+
+  describe("the Phase 3 migrations: one new table with its guards, one recording trigger, one hierarchy guard - and no existing data is changed", () => {
+    const [history, recording, acyclic] = PHASE_3;
+
+    test("none of them drops, truncates, deletes, renames or alters anything that exists, switches a trigger off, or replaces a function", () => {
+      for (const name of PHASE_3) {
+        const sql = statements(read(name));
+        for (const [pattern, label] of [
+          [/\bDROP\b/i, "DROP"],
+          [/\bTRUNCATE\b/i, "TRUNCATE"],
+          [/\bDISABLE\s+TRIGGER\b/i, "DISABLE TRIGGER"],
+          [/\bDELETE\s+FROM\b/i, "DELETE FROM"],
+          [/\bUPDATE\s+"/i, "UPDATE of a table"],
+          [/\bRENAME\b/i, "RENAME"],
+          [/\bCREATE\s+OR\s+REPLACE\b/i, "CREATE OR REPLACE (nothing existing is replaced)"],
+          [/\bSECURITY\s+DEFINER\b/i, "SECURITY DEFINER (every trigger of this project runs as the invoker)"],
+        ]) {
+          assert.ok(!pattern.test(sql), `${name} contains ${label}`);
+        }
+        // the only ALTER TABLE is on the table this phase creates (its own foreign keys)
+        for (const m of sql.matchAll(/\bALTER\s+TABLE\s+("?\w+"?)/gi)) assert.equal(m[1], '"ManagerAssignmentHistory"', `${name} alters ${m[1]}`);
+      }
+    });
+
+    test("the only INSERT is the baseline of the existing managers, into the history table, and it is in the recording migration alone", () => {
+      assert.deepEqual([...statements(read(history)).matchAll(/\bINSERT\s+INTO\s+("?\w+"?)/gi)].map((m) => m[1]), []);
+      assert.deepEqual([...statements(read(acyclic)).matchAll(/\bINSERT\s+INTO\s+("?\w+"?)/gi)].map((m) => m[1]), []);
+      const inserts = [...statements(read(recording)).matchAll(/\bINSERT\s+INTO\s+("?\w+"?)/gi)].map((m) => m[1]);
+      assert.deepEqual(inserts, ['"ManagerAssignmentHistory"', '"ManagerAssignmentHistory"'], "the baseline, and the row the trigger writes");
+    });
+
+    test("the history migration creates exactly one table, its indexes and constraints, the unique index on User that its foreign key needs, two triggers on its own table, and a conditional SELECT / INSERT grant", () => {
+      const sql = statements(read(history));
+      assert.deepEqual([...sql.matchAll(/\bCREATE\s+TABLE\s+("?\w+"?)/gi)].map((m) => m[1]), ['"ManagerAssignmentHistory"']);
+      assert.deepEqual([...sql.matchAll(/\bCREATE\s+(?:UNIQUE\s+)?INDEX\s+("?\w+"?)\s+ON\s+("?\w+"?)/gi)].map((m) => m[2]), ['"User"', '"ManagerAssignmentHistory"', '"ManagerAssignmentHistory"', '"ManagerAssignmentHistory"', '"ManagerAssignmentHistory"']);
+      assert.deepEqual([...sql.matchAll(/CREATE\s+TRIGGER\s+("?\w+"?)\s+(BEFORE[^;]*?ON\s+"ManagerAssignmentHistory")/gi)].map((m) => m[1]), ['"ManagerAssignmentHistory_append_only"', '"ManagerAssignmentHistory_guard"']);
+      assert.match(sql.replace(/\s+/g, " "), /IF EXISTS \(SELECT 1 FROM pg_roles WHERE rolname = ''\) THEN REVOKE ALL ON "ManagerAssignmentHistory" FROM hr_app; GRANT SELECT, INSERT ON "ManagerAssignmentHistory" TO hr_app; END IF;/);
+      assert.ok(!/GRANT[^;]*\b(UPDATE|DELETE|TRUNCATE)\b/i.test(sql), "the application role never gets UPDATE, DELETE or TRUNCATE on it");
+    });
+
+    test("the history is append-only for everybody (42501, like the audit table), and every row is checked: current unit, unbroken chain, strictly later, same Organization", () => {
+      const raw = read(history);
+      assert.match(raw, /RAISE EXCEPTION 'ManagerAssignmentHistory is append-only: % is not allowed', TG_OP USING ERRCODE = '42501'/);
+      for (const constraint of ["ManagerAssignmentHistory_describes_current_unit", "ManagerAssignmentHistory_continuous", "ManagerAssignmentHistory_in_order"]) assert.ok(raw.includes(constraint), constraint);
+      for (const fk of ["manager_same_organization_fkey", "previous_unit_same_organization_fkey", "new_unit_same_organization_fkey"]) assert.ok(raw.includes(`ManagerAssignmentHistory_${fk}`), fk);
+      assert.match(code(raw), /CHECK \("previousUnitId" IS DISTINCT FROM "newUnitId"\)/, "a no-op never leaves a row");
+      assert.match(code(raw), /FOR NO KEY UPDATE/, "the guard locks the manager's row before it reads the last one");
+    });
+
+    test("the recording trigger fires AFTER an INSERT or an UPDATE of role / orgUnitId of an account, as the invoker, and writes a row only for a MANAGER whose unit changed", () => {
+      const sql = code(read(recording));
+      assert.match(sql, /CREATE TRIGGER "User_record_manager_assignment"\s+AFTER INSERT OR UPDATE OF "role", "orgUnitId" ON "User"\s+FOR EACH ROW/);
+      assert.match(sql, /NEW\."role" <> 'MANAGER' OR NEW\."orgUnitId" IS NULL THEN\s+RETURN NULL/);
+      assert.match(sql, /IF FOUND AND last_unit = NEW\."orgUnitId" THEN\s+RETURN NULL/, "the unit did not change: no row");
+      assert.match(sql, /nullif\(current_setting\('hr\.actor_id', true\), ''\)/);
+      assert.match(sql, /nullif\(current_setting\('hr\.assignment_reason', true\), ''\)/);
+      assert.match(sql, /moment := last_at \+ interval '1 microsecond'/, "effectiveAt moves strictly forward whatever the clock did");
+      assert.match(sql, /\(clock_timestamp\(\) AT TIME ZONE 'UTC'\)/, "the database clock, in UTC like every timestamp of the project");
+    });
+
+    test("the baseline is written BEFORE the trigger exists (so it cannot be counted twice), one row per MANAGER that has a unit, labelled as a baseline, with no actor", () => {
+      const raw = read(recording);
+      const sql = code(raw);
+      assert.ok(sql.indexOf("INSERT INTO") < sql.indexOf("CREATE TRIGGER"), "baseline first, trigger after");
+      assert.match(sql, /WHERE u\."role" = 'MANAGER' AND u\."orgUnitId" IS NOT NULL/);
+      assert.match(raw, /'Baseline: the manager assignment history starts here\. The assignment before this moment was not recorded\.'/);
+    });
+
+    test("the hierarchy migration checks the data first (a count, no id), then adds one trigger that takes THE hierarchy lock of the service", () => {
+      const raw = read(acyclic);
+      const sql = code(raw);
+      assert.ok(sql.indexOf("$check$") < sql.indexOf("CREATE FUNCTION"), "the data check comes first");
+      assert.match(sql, /RAISE EXCEPTION 'Cannot enforce an acyclic unit hierarchy: % unit\(s\) are their own ancestor/);
+      assert.match(sql, /CREATE TRIGGER "OrgUnit_parent_is_acyclic"\s+BEFORE UPDATE OF "parentId" ON "OrgUnit"\s+FOR EACH ROW/);
+      assert.match(sql, /pg_advisory_xact_lock\(71540210\)/, "the same key as HIERARCHY_LOCK of org-units.service.js");
+      assert.ok(sql.indexOf("pg_advisory_xact_lock") < sql.indexOf("WITH RECURSIVE ancestors"), "the lock is taken before the walk");
+      assert.match(sql, /ERRCODE = '23514', CONSTRAINT = 'OrgUnit_parent_is_acyclic'/);
+    });
+
+    test("the lock key of the trigger is the one the service really uses", () => {
+      const service = fs.readFileSync(path.resolve(__dirname, "..", "..", "src", "modules", "org-units", "org-units.service.js"), "utf8");
+      assert.match(service, /const HIERARCHY_LOCK = 71_540_210;/);
+    });
+
+    test("each documents its purpose and its recovery", () => {
+      for (const name of PHASE_3) {
+        const sql = read(name);
+        assert.match(sql, /^-- Phase 3, migration \d:/, `${name} starts with its purpose`);
+        assert.match(sql, /Recovery:/, `${name} documents how to recover`);
+      }
     });
   });
 

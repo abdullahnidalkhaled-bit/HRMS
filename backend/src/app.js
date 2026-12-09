@@ -22,6 +22,8 @@ app.use(express.json({ limit: '10kb' }));
 
 app.use('/api/auth', require('./modules/auth/auth.routes'));
 app.use('/api/users', require('./modules/users/users.routes'));
+app.use('/api/organizations', require('./modules/organizations/organizations.routes'));
+app.use('/api/managers', require('./modules/manager-assignments/manager-assignments.routes'));
 app.use('/api/org-units', require('./modules/org-units/org-units.routes'));
 app.use('/api/attendance', require('./modules/attendance/attendance.routes'));
 

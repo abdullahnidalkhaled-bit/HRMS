@@ -5,7 +5,8 @@
 //   Ops         (outsider, outsiderManager)
 //   Empty       (nobody, no children: safe to delete)
 //
-// admin has no unit (an ADMIN never has one). With { passwords: true } everyone can really log in with PASSWORD
+// admin has no unit (an ADMIN never has one); superAdmin has neither a unit nor an Organization (Phase 2). seedOtherOrganization() adds a
+// SECOND Organization with its own people, for the isolation tests. With { passwords: true } everyone can really log in with PASSWORD
 // (scrypt makes that slower, so it is only used by the tests that need it).
 const h = require("./db");
 
@@ -27,6 +28,7 @@ async function seedWorld({ passwords = false } = {}) {
     organization,
     units: { hq, sales, ops, empty },
     admin: await h.createUser("ADMIN", null, opts),
+    superAdmin: await h.createUser("SUPER_ADMIN", null, opts),
     manager: await h.createUser("MANAGER", sales.id, opts),
     employee: await h.createUser("EMPLOYEE", sales.id, opts),
     peer: await h.createUser("EMPLOYEE", sales.id, opts),
@@ -35,4 +37,20 @@ async function seedWorld({ passwords = false } = {}) {
   };
 }
 
-module.exports = { PASSWORD, seedWorld };
+// A SECOND, independent Organization (Phase 2): "Other Organization" with its own units (Other HQ > Other Team), its own ADMIN, MANAGER and
+// EMPLOYEE, and one extra ADMIN so that its administrators can be removed one at a time. Nothing in it is reachable from the first one.
+async function seedOtherOrganization({ passwords = false } = {}) {
+  const { organization, unit: root } = await h.createOrganization("Other Organization", "Other HQ");
+  const team = await h.createOrgUnit({ organizationId: organization.id, name: "Other Team", parentId: root.id });
+  const opts = passwords ? { password: PASSWORD } : {};
+  return {
+    organization,
+    units: { root, team },
+    admin: await h.createUser("ADMIN", null, { ...opts, organizationId: organization.id }),
+    secondAdmin: await h.createUser("ADMIN", null, { ...opts, organizationId: organization.id }),
+    manager: await h.createUser("MANAGER", team.id, opts),
+    employee: await h.createUser("EMPLOYEE", team.id, opts),
+  };
+}
+
+module.exports = { PASSWORD, seedWorld, seedOtherOrganization };

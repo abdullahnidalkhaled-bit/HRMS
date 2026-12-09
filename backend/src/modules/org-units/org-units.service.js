@@ -1,9 +1,11 @@
+const { Prisma } = require("@prisma/client");
 const prisma = require("../../config/db");
 const { orgTreeCacheSeconds } = require("../../config/env");
 const AppError = require("../../utils/AppError");
 const audit = require("../../utils/audit");
 const { getSubtreeIds, getSubtreeRows, getVisibleUnitIds } = require("../../utils/orgTree");
-const { getInstallationOrganizationId } = require("../../utils/organization");
+const permissions = require("../../utils/permissions");
+const { toPrisma, buildMeta } = require("../../utils/pagination");
 
 const UNIT_SELECT = {
   id: true,
@@ -41,27 +43,30 @@ async function withHierarchyLock(operation) {
   }
 }
 
-// ---- the admin's full tree is cached for a short time (PERF-1) -------------------------------------
-// Only the complete tree, which only an ADMIN receives, is cached: it is identical for every admin, so there is no
-// per-user data to leak. Every hierarchy change clears it; other application instances see a change after at most
-// ORG_TREE_CACHE_SECONDS. Managers and employees are never served from this cache.
-let treeCache = { expiresAt: 0, tree: null };
+// ---- the administrators' full trees are cached for a short time (PERF-1) ------------------------------
+// Only a COMPLETE tree, which only an administrator receives, is cached: one per Organization (the key is the Organization an ADMIN
+// belongs to, or the one a SUPER_ADMIN asked for, or "*" for all of them), and it is identical for every administrator who gets it, so
+// there is no per-user data to leak - and one Organization's tree can never be served for another's key. Every hierarchy change clears
+// all of them; other application instances see a change after at most ORG_TREE_CACHE_SECONDS. Managers and employees are never served
+// from this cache.
+let treeCache = new Map(); // key -> { expiresAt, tree }
 // Counts invalidations. A read that STARTED before a hierarchy change committed may finish after the cache was cleared;
 // without this counter it would put its stale tree back into the cache for the whole TTL.
 let treeGeneration = 0;
 
 function invalidateTreeCache() {
   treeGeneration += 1;
-  treeCache = { expiresAt: 0, tree: null };
+  treeCache = new Map();
 }
 
 // A DEACTIVATED unit is gone as far as this API is concerned (DELETE /api/org-units/:id deactivates, it never deletes a row: see
 // deleteUnit). So every lookup below asks for ACTIVE units: a deactivated unit is not found, cannot be a parent and does not block a name.
 
-// Returns the parent with its Organization: a child always belongs to its parent's Organization.
-async function assertParentExists(db, parentId) {
+// Returns the parent with its Organization: a child always belongs to its parent's Organization. `scope` is the caller's
+// (permissions.organizationScope): a parent of ANOTHER Organization does not exist for an ADMIN - the same 400 as for an unknown id.
+async function assertParentExists(db, parentId, scope = {}) {
   const parent = await db.orgUnit.findFirst({
-    where: { id: parentId, isActive: true },
+    where: { id: parentId, isActive: true, ...scope },
     select: { id: true, organizationId: true },
   });
   if (!parent)
@@ -91,18 +96,30 @@ async function assertNameFree(db, organizationId, parentId, name, excludeId) {
     );
 }
 
-async function createUnit({ name, parentId }) {
+// A child belongs to its parent's Organization. A ROOT unit belongs to the caller's: an ADMIN's own, which they cannot change by naming
+// another (403); a SUPER_ADMIN, who has none, names the Organization of a root unit (organizationId, required for them).
+async function createUnit(actor, { name, parentId, organizationId: named }) {
   const parent = parentId ?? null;
+  const requested = permissions.resolveOrganization(actor, named);
+  const scope = permissions.organizationScope(actor);
   return withHierarchyLock(async (tx) => {
-    const parentUnit = parent ? await assertParentExists(tx, parent) : null;
-    // A child belongs to its parent's Organization; a root unit to the installation's (Phase 1: exactly one, see utils/organization.js).
-    const organizationId = parentUnit ? parentUnit.organizationId : await getInstallationOrganizationId(tx);
+    const parentUnit = parent ? await assertParentExists(tx, parent, scope) : null;
+    if (parentUnit && requested && requested !== parentUnit.organizationId) {
+      throw new AppError(400, "INVALID_HIERARCHY", "The parent unit belongs to another organization");
+    }
+    const organizationId = parentUnit ? parentUnit.organizationId : requested;
+    if (!organizationId) {
+      throw new AppError(400, "INVALID_ORGANIZATION", "organizationId is required to create a root unit");
+    }
+    if (!parentUnit && !(await tx.organization.findUnique({ where: { id: organizationId }, select: { id: true } }))) {
+      throw new AppError(400, "INVALID_ORGANIZATION", "Organization does not exist");
+    }
     await assertNameFree(tx, organizationId, parent, name);
     const unit = await tx.orgUnit.create({
       data: { name, parentId: parent, organizationId },
       select: UNIT_SELECT,
     });
-    await audit.record(tx, { action: "ORG_UNIT_CREATED", entity: "OrgUnit", entityId: unit.id, after: unit });
+    await audit.record(tx, { action: "ORG_UNIT_CREATED", entity: "OrgUnit", entityId: unit.id, organizationId, after: unit });
     return unit;
   });
 }
@@ -120,21 +137,25 @@ function nest(rows) {
 }
 
 // Each role gets its data with its own query, so nobody pays for (or receives) rows they may not see:
-//   ADMIN    the whole table (cached for a few seconds)
-//   MANAGER  only their own subtree (recursive CTE)
-//   EMPLOYEE only their own unit (one row)
-async function getTree(actor) {
-  if (actor.role === "ADMIN") {
-    if (treeCache.tree && treeCache.expiresAt > Date.now()) return treeCache.tree;
+//   SUPER_ADMIN every Organization's units, or the one they ask for (organizationId)
+//   ADMIN       all the units of their own Organization (cached for a few seconds)
+//   MANAGER     only their own subtree (recursive CTE)
+//   EMPLOYEE    only their own unit (one row)
+async function getTree(actor, { organizationId: named } = {}) {
+  const organizationId = permissions.resolveOrganization(actor, named); // an ADMIN naming another Organization is refused (403)
+  if (permissions.isAdministrator(actor)) {
+    const key = organizationId ?? "*";
+    const cached = treeCache.get(key);
+    if (cached && cached.expiresAt > Date.now()) return cached.tree;
     const generation = treeGeneration;
     const tree = nest(
       await prisma.orgUnit.findMany({
-        where: { isActive: true },
+        where: { isActive: true, ...(organizationId ? { organizationId } : {}) },
         select: { id: true, name: true, parentId: true },
         orderBy: { name: "asc" },
       }),
     );
-    if (orgTreeCacheSeconds > 0 && generation === treeGeneration) treeCache = { expiresAt: Date.now() + orgTreeCacheSeconds * 1000, tree };
+    if (orgTreeCacheSeconds > 0 && generation === treeGeneration) treeCache.set(key, { expiresAt: Date.now() + orgTreeCacheSeconds * 1000, tree });
     return tree;
   }
 
@@ -149,9 +170,11 @@ async function getTree(actor) {
   return own ? [{ ...own, children: [] }] : [];
 }
 
+// A unit of another Organization does not exist for an ADMIN (404, the answer for an unknown id); a manager or an employee is refused
+// (403) a unit outside their own subtree, as before.
 async function getUnit(actor, id) {
   const unit = await prisma.orgUnit.findFirst({
-    where: { id, isActive: true },
+    where: { id, isActive: true, ...permissions.organizationScope(actor) },
     select: {
       ...UNIT_SELECT,
       parent: { select: { id: true, name: true } },
@@ -172,10 +195,28 @@ async function getUnit(actor, id) {
   return unit;
 }
 
-async function updateUnit(id, data) {
+// The MANAGERS of one unit - the accounts whose unit it is; there may be several (Phase 3). Whoever may read the unit may read this (an ADMIN: their
+// Organization's; a MANAGER: a unit of their own subtree, so they see their fellow managers); an EMPLOYEE is refused by the route. By default the inactive
+// managers are listed as well, as in GET /api/users: isActive narrows it. It is a separate resource on purpose: GET /api/org-units/:id keeps its contract.
+async function listUnitManagers(actor, id, query) {
+  const unit = await prisma.orgUnit.findFirst({ where: { id, isActive: true, ...permissions.organizationScope(actor) }, select: { id: true } });
+  if (!unit) throw new AppError(404, "NOT_FOUND", "Organizational unit not found");
+  const visible = await getVisibleUnitIds(actor);
+  if (visible && !visible.includes(id)) throw new AppError(403, "FORBIDDEN", "You are not allowed to view this unit");
+
+  const where = { orgUnitId: id, role: "MANAGER", ...(query.isActive !== undefined ? { isActive: query.isActive } : {}) };
+  const [data, total] = await Promise.all([
+    prisma.user.findMany({ where, select: { id: true, name: true, email: true, isActive: true }, orderBy: [{ name: "asc" }, { id: "asc" }], ...toPrisma(query) }),
+    prisma.user.count({ where }),
+  ]);
+  return { data, meta: buildMeta(query, total) };
+}
+
+async function updateUnit(actor, id, data) {
+  const scope = permissions.organizationScope(actor);
   return withHierarchyLock(async (tx) => {
-    // Everything below is read AFTER the lock was taken, through `tx`, so it cannot be stale.
-    const unit = await tx.orgUnit.findFirst({ where: { id, isActive: true }, select: { ...UNIT_SELECT, organizationId: true } });
+    // Everything below is read AFTER the lock was taken, through `tx`, so it cannot be stale. A unit of another Organization is not found.
+    const unit = await tx.orgUnit.findFirst({ where: { id, isActive: true, ...scope }, select: { ...UNIT_SELECT, organizationId: true } });
     if (!unit)
       throw new AppError(404, "NOT_FOUND", "Organizational unit not found");
 
@@ -190,7 +231,7 @@ async function updateUnit(id, data) {
           "A unit cannot be its own parent",
         );
       }
-      const newParent = await assertParentExists(tx, newParentId);
+      const newParent = await assertParentExists(tx, newParentId, scope);
       // PostgreSQL refuses it too (composite foreign key "OrgUnit_parent_same_organization_fkey"); this is the clear answer.
       if (newParent.organizationId !== unit.organizationId) {
         throw new AppError(
@@ -220,7 +261,7 @@ async function updateUnit(id, data) {
     const moved = updated.parentId !== unit.parentId;
     const renamed = updated.name !== unit.name;
     for (const action of [moved && "ORG_UNIT_MOVED", renamed && "ORG_UNIT_RENAMED"].filter(Boolean)) {
-      await audit.record(tx, { action, entity: "OrgUnit", entityId: id, before: unit, after: updated });
+      await audit.record(tx, { action, entity: "OrgUnit", entityId: id, organizationId: unit.organizationId, before: unit, after: updated });
     }
     return updated;
   });
@@ -230,15 +271,37 @@ async function updateUnit(id, data) {
 // and the audit trail keep pointing at them for ever. So this operation sets "isActive" = false and nothing else: the row, its
 // parent, its name and every reference stay as they are. To every endpoint of this API a deactivated unit is simply gone (the
 // tree, GET /:id, being a parent, a user's unit, a name that is taken), which is what the physical delete used to look like, so the
-// answers are the same as before: 204; 404; 409 UNIT_NOT_EMPTY (active children or any users: employees are NOT moved
-// automatically, moving them is an explicit operation of a later phase); 409 LAST_ORG_UNIT. The application role has no DELETE
+// answers are the same as before: 204; 404; 409 UNIT_NOT_EMPTY; 409 LAST_ORG_UNIT. The application role has no DELETE
 // privilege on "OrgUnit" any more (prisma/db-roles.sql). A later phase may add listing and re-activating deactivated units; it must
 // not bring physical deletion back as the normal operation.
-async function deleteUnit(id) {
+//
+// WHAT KEEPS A UNIT FROM BEING DEACTIVATED (UNIT_NOT_EMPTY) is what would have to be MOVED: its ACTIVE child units and its ACTIVE
+// users. Employees are never transferred automatically - moving them is an explicit operation (an ordinary user update today, a
+// proper transfer in a later phase) - so the unit stays until an administrator has done it. What is only HISTORY never blocks: a
+// former (inactive) employee's link to the unit they worked in is kept as it is, and the unit can be deactivated around it. Making
+// that link disappear (setting it to null, or to another unit) would rewrite history, which is the one thing a deactivation must not do.
+//
+// CONCURRENCY. With a physical delete the foreign key (ON DELETE RESTRICT) made "delete the unit" and "put a user into it" mutually
+// exclusive; a deactivation has no such guard in PostgreSQL. So the two take PAIRED row locks on the unit (users.service.js,
+// assertUnitActive): this one takes FOR NO KEY UPDATE BEFORE it counts the users, a user entering the unit takes FOR SHARE and checks
+// that the unit is still active. Whichever comes first, the other waits for it to commit and then sees its result: the deactivation
+// finds the new user (409), or the assignment finds the unit deactivated (400). Without the pair, both pass on a stale state and an
+// active user is left in a deactivated unit (measured: 119 of 120 concurrent rounds).
+async function deleteUnit(actor, id) {
+  const { organizationId: ownOrganizationId } = permissions.organizationScope(actor); // undefined for a SUPER_ADMIN: any Organization
+  // A unit of another Organization is not found - and not even locked: the Organization is part of the locked read.
+  const inOrganization = ownOrganizationId ? Prisma.sql` AND "organizationId" = ${ownOrganizationId}` : Prisma.empty;
   await withHierarchyLock(async (tx) => {
+    const locked = await tx.$queryRaw`SELECT "id" FROM "OrgUnit" WHERE "id" = ${id} AND "isActive"${inOrganization} FOR NO KEY UPDATE`;
+    if (locked.length === 0)
+      throw new AppError(404, "NOT_FOUND", "Organizational unit not found");
     const unit = await tx.orgUnit.findFirst({
       where: { id, isActive: true },
-      select: { ...UNIT_SELECT, organizationId: true, _count: { select: { children: { where: { isActive: true } }, users: true } } },
+      select: {
+        ...UNIT_SELECT,
+        organizationId: true,
+        _count: { select: { children: { where: { isActive: true } }, users: { where: { isActive: true } } } },
+      },
     });
     if (!unit)
       throw new AppError(404, "NOT_FOUND", "Organizational unit not found");
@@ -273,10 +336,11 @@ async function deleteUnit(id) {
       action: "ORG_UNIT_DEACTIVATED",
       entity: "OrgUnit",
       entityId: id,
+      organizationId: unit.organizationId,
       before: { ...unit, isActive: true },
       after: { ...unit, isActive: false },
     });
   });
 }
 
-module.exports = { createUnit, getTree, getUnit, updateUnit, deleteUnit, invalidateTreeCache, HIERARCHY_LOCK };
+module.exports = { createUnit, getTree, getUnit, listUnitManagers, updateUnit, deleteUnit, invalidateTreeCache, HIERARCHY_LOCK };

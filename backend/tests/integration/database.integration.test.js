@@ -24,7 +24,7 @@ describe("integration harness: real database, real migrations, real app", () => 
     const tables = await h.sql("SELECT table_name FROM information_schema.tables WHERE table_schema = current_schema() AND table_type = 'BASE TABLE' ORDER BY 1");
     assert.deepEqual(
       tables.map((r) => r.table_name),
-      ["Attendance", "AuditLog", "OrgUnit", "Organization", "PasswordResetToken", "SystemConfiguration", "User", "_prisma_migrations"],
+      ["Attendance", "AuditLog", "ManagerAssignmentHistory", "OrgUnit", "Organization", "PasswordResetToken", "SystemConfiguration", "User", "_prisma_migrations"],
     );
   });
 

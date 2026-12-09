@@ -9,10 +9,10 @@ datasource db {
 }
 
 enum Role {
-  SUPER_ADMIN // system level: no Organization, no unit. Present in the database since Phase 1; the application does not use it before Phase 2.
-  ADMIN
-  MANAGER
-  EMPLOYEE
+  SUPER_ADMIN // system level: no Organization, no unit. Creates Organizations and ADMIN accounts. The first one comes from the bootstrap script (README), never from the API.
+  ADMIN // one Organization, no unit. Manages MANAGER and EMPLOYEE accounts and the units of ITS Organization only.
+  MANAGER // one Organization, one unit. Sees the people of the unit subtree; manages nothing.
+  EMPLOYEE // one Organization, one unit.
 }
 
 // One independent company. Organizations are deactivated, never deleted (isActive). Every Organization must contain at least
@@ -26,6 +26,7 @@ model Organization {
   users       User[]
   attendances Attendance[]
   auditLogs   AuditLog[]
+  managerAssignments ManagerAssignmentHistory[]
   createdAt   DateTime     @default(now())
   updatedAt   DateTime     @updatedAt
 }
@@ -41,10 +42,15 @@ model OrgUnit {
   parent         OrgUnit?     @relation("OrgUnitTree", fields: [parentId], references: [id], onDelete: Restrict)
   children       OrgUnit[]    @relation("OrgUnitTree")
   users          User[]
+  // the managers that were put into this unit / taken out of it (Phase 3); the unit and its history are never deleted
+  assignmentsInto ManagerAssignmentHistory[] @relation("ManagerAssignmentNewUnit")
+  assignmentsFrom ManagerAssignmentHistory[] @relation("ManagerAssignmentPreviousUnit")
   // Units are DEACTIVATED, never deleted: DELETE /api/org-units/:id sets this to false, and to every endpoint of the API a
   // deactivated unit is gone. The application role has no DELETE privilege on this table. The database refuses to deactivate, delete
-  // or move the last ACTIVE unit of an active Organization. Listing and re-activating deactivated units, and what happens to the
-  // employees of a deactivated unit (they are never moved automatically), are for a later phase.
+  // or move the last ACTIVE unit of an active Organization. Employees are never moved automatically: a unit with ACTIVE users or
+  // ACTIVE children cannot be deactivated (UNIT_NOT_EMPTY), a former employee keeps their link to it (history), and an active user is
+  // never put into a deactivated unit (services, under paired row locks on this row). Listing and re-activating deactivated units are
+  // for a later phase.
   isActive       Boolean      @default(true)
   createdAt      DateTime     @default(now())
   updatedAt      DateTime     @updatedAt
@@ -73,6 +79,9 @@ model User {
   auditsAsActor       AuditLog[]           @relation("AuditActor")
   auditsAsSubject     AuditLog[]           @relation("AuditSubject")
   passwordResetTokens PasswordResetToken[]
+  // The timeline of the unit of a MANAGER (Phase 3), and the assignments this user made as an administrator.
+  managerAssignments  ManagerAssignmentHistory[] @relation("ManagerAssignmentManager")
+  assignmentsMade     ManagerAssignmentHistory[] @relation("ManagerAssignmentActor")
   // Raised by every security-sensitive change (password change or reset, role change, deactivation, logout).
   // A token carries the version it was issued with, so raising it revokes every older token at once.
   tokenVersion        Int                  @default(0)
@@ -83,6 +92,7 @@ model User {
   // Trigram indexes on name and email (for the ILIKE search) are in the migration: Prisma cannot express them.
   // The unit a user is given must belong to the user's Organization: composite foreign key "User_unit_same_organization_fkey".
 
+  @@unique([id, organizationId]) // the target of the composite foreign key of ManagerAssignmentHistory (the manager is in the row's Organization)
   @@index([orgUnitId])
   @@index([organizationId])
   @@index([createdAt(sort: Desc)]) // GET /api/users is sorted by createdAt desc
@@ -120,11 +130,13 @@ model Attendance {
 }
 
 // Append-only trail of changes that matter (written inside the same transaction as the change).
-// A trigger created by the migration refuses UPDATE and DELETE on it (append-only).
+// A trigger created by the migration refuses UPDATE and DELETE on it (append-only). Since Phase 2 every row carries the Organization it is about
+// (NULL for what is in none: an action of or on a SUPER_ADMIN, the bootstrap, the system itself) and the refusals of the authorization policy are rows too
+// (action *_DENIED, reason = the name of the rule).
 model AuditLog {
   id             String        @id @default(uuid())
   // NULL for rows written before organizations existed (the table is append-only: they are never rewritten) and for
-  // system-level actions. Organization-aware audit writes arrive in a later phase.
+  // system-level actions. Written by every audit.record() call since Phase 2.
   organizationId String?
   organization   Organization? @relation(fields: [organizationId], references: [id], onDelete: Restrict)
   actorId        String? // who did it; null = the system itself
@@ -158,6 +170,35 @@ model PasswordResetToken {
   createdAt DateTime  @default(now())
 
   @@index([userId])
+}
+
+// The timeline of the unit of a MANAGER (Phase 3). One row for the first unit a manager was given and one for every real change after it; never
+// updated, never deleted (a trigger refuses both; the application role can only SELECT and INSERT). The application does not insert rows: PostgreSQL
+// does, in the same statement that changes the manager's account (trigger "User_record_manager_assignment"), from who/why the service set for the
+// transaction. It is separate from AuditLog and from any employee transfer history. The Organization-scoped composite foreign keys, the rule that a
+// row describes the manager's current unit, the unbroken chain (previousUnitId = the last newUnitId) and the strictly increasing effectiveAt are
+// raw SQL (migration manager_assignment_history), so they are not all visible here.
+model ManagerAssignmentHistory {
+  id             String       @id @default(uuid())
+  managerId      String
+  manager        User         @relation("ManagerAssignmentManager", fields: [managerId], references: [id], onDelete: Restrict)
+  organizationId String
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  previousUnitId String? // NULL for the first assignment
+  previousUnit   OrgUnit?     @relation("ManagerAssignmentPreviousUnit", fields: [previousUnitId], references: [id], onDelete: Restrict)
+  newUnitId      String
+  newUnit        OrgUnit      @relation("ManagerAssignmentNewUnit", fields: [newUnitId], references: [id], onDelete: Restrict)
+  // The database clock (UTC), strictly increasing per manager. For a manager that existed before the history, the time of the baseline row.
+  effectiveAt    DateTime     @db.Timestamp(6)
+  actorId        String? // who assigned; NULL for the baseline, a fixture, or a writer that set none
+  actor          User?        @relation("ManagerAssignmentActor", fields: [actorId], references: [id], onDelete: Restrict)
+  reason         String?
+  createdAt      DateTime     @default(now())
+
+  @@unique([managerId, effectiveAt])
+  @@index([organizationId, effectiveAt(sort: Desc)])
+  @@index([newUnitId])
+  @@index([previousUnitId])
 }
 
 // The installation's settings that the DATABASE itself must know: today exactly one, the business time zone. ONE row (id = 1: a
@@ -201,6 +242,18 @@ model SystemConfiguration {
 //   Phase 1 final correction:
 //   orgunit_names_among_active_units      "OrgUnit_org_root_name_active_ci",        unique, partial, case-insensitive, ACTIVE units only
 //                                         "OrgUnit_sibling_name_active_ci"          (they replace the two earlier name indexes, which counted every row)
+//   Phase 2 (roles, authorization, account management):
+//   organization_management_privilege     GRANT UPDATE ON "Organization" for the application role (a SUPER_ADMIN renames / deactivates / re-activates)
+//   last_privileged_account_protection    "User_organization_keeps_admin",          deferred constraint triggers: an Organization keeps its last
+//                                         "User_system_keeps_super_admin"           active ADMIN, the system its last active SUPER_ADMIN
+//   Phase 3 (units, managers and assignment history):
+//   manager_assignment_history            "ManagerAssignmentHistory_*_same_organization_fkey"  composite FKs: manager, previous and new unit in the row's Organization
+//                                         "ManagerAssignmentHistory_unit_changed_check", "..._reason_check"   CHECKs
+//                                         "ManagerAssignmentHistory_append_only", "..._guard"  triggers: never updated or deleted; a row is the manager's CURRENT unit,
+//                                                                                  continuous with the last row, strictly later
+//   manager_assignment_recording          "User_record_manager_assignment"          trigger: PostgreSQL writes the row when a MANAGER's unit really changes
+//                                         (+ one baseline row for each manager that existed)
+//   orgunit_hierarchy_acyclic             "OrgUnit_parent_is_acyclic"               trigger: no unit under itself or a descendant, serialized by the hierarchy lock
 //
 // `prisma migrate diff` against this schema therefore lists these objects as "to be dropped": that output is expected and must
 // never be turned into a migration (see README, "Database migrations").

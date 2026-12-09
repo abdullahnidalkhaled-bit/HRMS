@@ -3,15 +3,18 @@ const assert = require("node:assert/strict");
 const h = require("../support/db");
 const { seedWorld } = require("../support/world");
 
-// ONE table for the whole API: every route x every kind of caller (anonymous, EMPLOYEE, MANAGER, ADMIN) with
+// ONE table for the whole API: every route x every kind of caller (anonymous, EMPLOYEE, MANAGER, ADMIN, SUPER_ADMIN) with
 // the status it must answer. Each case starts from a fresh database and calls the real route over HTTP.
-// A refused request (401/403/...) must also leave the database exactly as it was.
+// A refused request (401/403/...) must also leave the database exactly as it was - except that a refused PRIVILEGED operation is written to
+// the audit trail (Phase 2): the rows that record a refusal (*_DENIED) are the one thing a refusal may add, and at most one per request.
 //
 //   path / body   functions of (world, actor): `world` is the organisation of tests/support/world.js
 //   prepare       extra data the case needs
 //   expect        status per caller;  verify  what a permitted call must have done
-const ok = (status) => ({ anonymous: 401, employee: status, manager: status, admin: status });
-const adminOnly = (status) => ({ anonymous: 401, employee: 403, manager: 403, admin: status });
+const ok = (status) => ({ anonymous: 401, employee: status, manager: status, admin: status, superAdmin: status });
+const adminOnly = (status) => ({ anonymous: 401, employee: 403, manager: 403, admin: status, superAdmin: status });
+// Phase 2: attendance is recorded by the people who work in a unit; an ADMIN and a SUPER_ADMIN do not check in or out
+const membersOnly = (status) => ({ anonymous: 401, employee: status, manager: status, admin: 403, superAdmin: 403 });
 
 const hours = (session, n) => new Date(session.checkInAt.getTime() + n * h.HOUR).toISOString();
 
@@ -32,10 +35,10 @@ const MATRIX = [
       assert.equal(created.orgUnitId, w.units.sales.id);
     },
   },
-  { route: "GET /api/users", method: "get", path: () => "/api/users", expect: { anonymous: 401, employee: 403, manager: 200, admin: 200 } },
-  { route: "GET /api/users/:id (a colleague)", method: "get", path: (w) => `/api/users/${w.peer.id}`, expect: { anonymous: 401, employee: 403, manager: 200, admin: 200 } },
+  { route: "GET /api/users", method: "get", path: () => "/api/users", expect: { anonymous: 401, employee: 403, manager: 200, admin: 200, superAdmin: 200 } },
+  { route: "GET /api/users/:id (a colleague)", method: "get", path: (w) => `/api/users/${w.peer.id}`, expect: { anonymous: 401, employee: 403, manager: 200, admin: 200, superAdmin: 200 } },
   { route: "GET /api/users/:id (themselves)", method: "get", path: (w, actor) => `/api/users/${(actor ?? w.employee).id}`, expect: ok(200) },
-  { route: "GET /api/users/:id (outside the manager's unit)", method: "get", path: (w) => `/api/users/${w.outsider.id}`, expect: { anonymous: 401, employee: 403, manager: 403, admin: 200 } },
+  { route: "GET /api/users/:id (outside the manager's unit)", method: "get", path: (w) => `/api/users/${w.outsider.id}`, expect: { anonymous: 401, employee: 403, manager: 403, admin: 200, superAdmin: 200 } },
   {
     route: "PATCH /api/users/:id (a colleague)",
     method: "patch",
@@ -64,13 +67,14 @@ const MATRIX = [
     route: "POST /api/org-units",
     method: "post",
     path: () => "/api/org-units",
-    body: () => ({ name: "Brand New Unit" }),
+    // a SUPER_ADMIN has no Organization of their own: for a root unit they name it (an ADMIN's is their own)
+    body: (w, actor) => ({ name: "Brand New Unit", ...(actor?.role === "SUPER_ADMIN" ? { organizationId: w.organization.id } : {}) }),
     expect: adminOnly(201),
     verify: async () => assert.ok(await h.ctx.prisma.orgUnit.findFirst({ where: { name: "Brand New Unit" } })),
   },
   { route: "GET /api/org-units/tree", method: "get", path: () => "/api/org-units/tree", expect: ok(200) },
   { route: "GET /api/org-units/:id (own unit)", method: "get", path: (w) => `/api/org-units/${w.units.sales.id}`, expect: ok(200) },
-  { route: "GET /api/org-units/:id (another unit)", method: "get", path: (w) => `/api/org-units/${w.units.ops.id}`, expect: { anonymous: 401, employee: 403, manager: 403, admin: 200 } },
+  { route: "GET /api/org-units/:id (another unit)", method: "get", path: (w) => `/api/org-units/${w.units.ops.id}`, expect: { anonymous: 401, employee: 403, manager: 403, admin: 200, superAdmin: 200 } },
   {
     route: "PATCH /api/org-units/:id",
     method: "patch",
@@ -92,12 +96,54 @@ const MATRIX = [
     },
   },
 
+  // ---- managers: assignment and its history (Phase 3) ------------------------------------------------------
+  {
+    route: "GET /api/org-units/:id/managers (the caller's own unit)",
+    method: "get",
+    path: (w) => `/api/org-units/${w.units.sales.id}/managers`,
+    // an EMPLOYEE has no business with the list of managers (the route refuses them), a MANAGER reads their unit's
+    expect: { anonymous: 401, employee: 403, manager: 200, admin: 200, superAdmin: 200 },
+  },
+  {
+    route: "GET /api/org-units/:id/managers (a unit outside the manager's subtree)",
+    method: "get",
+    path: (w) => `/api/org-units/${w.units.ops.id}/managers`,
+    expect: { anonymous: 401, employee: 403, manager: 403, admin: 200, superAdmin: 200 },
+  },
+  {
+    route: "PUT /api/managers/:id/assignment",
+    method: "put",
+    path: (w) => `/api/managers/${w.outsiderManager.id}/assignment`,
+    body: (w) => ({ orgUnitId: w.units.empty.id, reason: "Matrix test assignment" }),
+    expect: adminOnly(200),
+    verify: async (w, res, actor) => {
+      assert.equal((await h.ctx.prisma.user.findUnique({ where: { id: w.outsiderManager.id } })).orgUnitId, w.units.empty.id);
+      const [last] = await h.ctx.prisma.managerAssignmentHistory.findMany({ where: { managerId: w.outsiderManager.id }, orderBy: { effectiveAt: "desc" }, take: 1 });
+      assert.deepEqual([last.previousUnitId, last.newUnitId, last.actorId, last.reason], [w.units.ops.id, w.units.empty.id, actor.id, "Matrix test assignment"]);
+      assert.equal(await h.ctx.prisma.auditLog.count({ where: { action: "MANAGER_REASSIGNED", entityId: last.id } }), 1, "and exactly one audit entry that points at the history row");
+    },
+  },
+  {
+    route: "PUT /api/managers/:id/assignment (a manager assigning themselves)",
+    method: "put",
+    path: (w, actor) => `/api/managers/${(actor ?? w.manager).id}/assignment`,
+    body: (w) => ({ orgUnitId: w.units.empty.id }),
+    // a MANAGER or an EMPLOYEE never gets past the route (403); an administrator who names themselves is let in and refused by the policy: nobody assigns themselves (400)
+    expect: { anonymous: 401, employee: 403, manager: 403, admin: 400, superAdmin: 400 },
+  },
+  {
+    route: "GET /api/managers/:id/assignments",
+    method: "get",
+    path: (w) => `/api/managers/${w.manager.id}/assignments`,
+    expect: adminOnly(200),
+  },
+
   // ---- attendance -----------------------------------------------------------------------------------------
   {
     route: "POST /api/attendance/check-in",
     method: "post",
     path: () => "/api/attendance/check-in",
-    expect: ok(201),
+    expect: membersOnly(201),
     verify: async (w, res, actor) => assert.equal((await h.rows(actor.id)).length, 1),
   },
   {
@@ -105,11 +151,11 @@ const MATRIX = [
     method: "post",
     path: () => "/api/attendance/check-out",
     prepare: (w, actor) => (actor ? h.seedSession(actor, { checkedInHoursAgo: 1 }) : null),
-    expect: ok(200),
+    expect: membersOnly(200),
     verify: async (w, res, actor) => assert.ok((await h.rows(actor.id))[0].checkOutAt),
   },
   { route: "GET /api/attendance/me", method: "get", path: () => "/api/attendance/me", expect: ok(200) },
-  { route: "GET /api/attendance (team records)", method: "get", path: () => "/api/attendance", expect: { anonymous: 401, employee: 403, manager: 200, admin: 200 } },
+  { route: "GET /api/attendance (team records)", method: "get", path: () => "/api/attendance", expect: { anonymous: 401, employee: 403, manager: 200, admin: 200, superAdmin: 200 } },
   {
     route: "PATCH /api/attendance/:id (admin correction)",
     method: "patch",
@@ -131,9 +177,10 @@ const CALLERS = [
   ["EMPLOYEE", "employee"],
   ["MANAGER", "manager"],
   ["ADMIN", "admin"],
+  ["SUPER_ADMIN", "superAdmin"],
 ];
 
-describe("authorization matrix: every route x anonymous / EMPLOYEE / MANAGER / ADMIN", () => {
+describe("authorization matrix: every route x anonymous / EMPLOYEE / MANAGER / ADMIN / SUPER_ADMIN", () => {
   before(h.start);
   after(h.stop);
   beforeEach(h.reset);
@@ -146,13 +193,16 @@ describe("authorization matrix: every route x anonymous / EMPLOYEE / MANAGER / A
           const world = await seedWorld();
           const actor = key ? world[key] : null;
           if (row.prepare) await row.prepare(world, actor);
-          const before = await h.snapshot();
+          const before = await h.snapshot({ ignoreDenials: true });
+          const denialsBefore = await h.ctx.prisma.auditLog.count({ where: { action: { endsWith: "_DENIED" } } });
 
           const res = await h.req(actor, row.method, row.path(world, actor), row.body?.(world, actor));
 
           assert.equal(res.status, expected, JSON.stringify(res.body));
           if (expected >= 400) {
-            assert.equal(await h.snapshot(), before, "a refused request must not change anything");
+            assert.equal(await h.snapshot({ ignoreDenials: true }), before, "a refused request must not change anything");
+            const denials = (await h.ctx.prisma.auditLog.count({ where: { action: { endsWith: "_DENIED" } } })) - denialsBefore;
+            assert.ok(denials <= 1, `a refusal is recorded at most once (${denials} rows)`);
           } else if (row.verify) {
             await row.verify(world, res, actor);
           }
@@ -170,6 +220,27 @@ describe("authorization matrix: every route x anonymous / EMPLOYEE / MANAGER / A
       const res = await h.req(null, "get", "/api/does-not-exist");
       assert.equal(res.status, 404);
       assert.equal(res.body.error.code, "NOT_FOUND");
+    });
+  });
+
+  describe("Phase 2: a SUPER_ADMIN is system-level, and administrators do not check in", () => {
+    test("GET /api/auth/me tells a SUPER_ADMIN apart: no unit, and no Organization in the answer", async () => {
+      const w = await seedWorld();
+      const res = await h.req(w.superAdmin, "get", "/api/auth/me");
+      assert.equal(res.status, 200);
+      assert.deepEqual(Object.keys(res.body.user).sort(), ["id", "isActive", "mustChangePassword", "orgUnitId", "role"], "the shape did not change");
+      assert.equal(res.body.user.role, "SUPER_ADMIN");
+      assert.equal(res.body.user.orgUnitId, null);
+    });
+
+    test("an ADMIN and a SUPER_ADMIN who send the check-in anyway are refused (403) and nothing is recorded", async () => {
+      const w = await seedWorld();
+      for (const actor of [w.admin, w.superAdmin]) {
+        const res = await h.req(actor, "post", "/api/attendance/check-in");
+        assert.equal(res.status, 403);
+        assert.equal(res.body.error.code, "FORBIDDEN");
+        assert.equal((await h.rows(actor.id)).length, 0);
+      }
     });
   });
 

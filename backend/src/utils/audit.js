@@ -1,11 +1,22 @@
+const prisma = require("../config/db");
+const { logger } = require("../config/logger");
 const requestContext = require("./requestContext");
+const permissions = require("./permissions");
+const { describeError } = require("./safeError");
 
 // The audit trail of sensitive operations (SEC-5).
 //
-//   await audit.record(tx, { action, entity, entityId, before, after, ... })
+//   await audit.record(tx, { action, entity, entityId, organizationId, before, after, ... })
 //
 // `tx` is the transaction client of the business operation: the audit row is written in the SAME transaction, so
 // it exists if and only if the operation did. Nothing is logged by hand anywhere else.
+//
+// `organizationId` is the Organization the row is about (the Organization of the unit, the user, the session...): NULL only for what is
+// not inside one - an action of or on a SUPER_ADMIN, the bootstrap, a system job. It is what lets an ADMIN's audit trail be told from
+// another Organization's.
+//
+// A REFUSED privileged operation has no transaction to share (it was refused before it wrote anything): recordDenied() writes its row on
+// its own, best effort - the refusal is the answer, and a failure to log it must never turn it into an error.
 //
 // What goes in is controlled twice:
 //   1. an ALLOWLIST per entity: only the listed fields are ever copied from a row;
@@ -13,6 +24,8 @@ const requestContext = require("./requestContext");
 // Passwords, hashes, tokens and reset tokens therefore cannot be written, whatever a caller passes in.
 const ALLOWED_FIELDS = {
   User: ["name", "email", "role", "isActive", "orgUnitId", "mustChangePassword", "passwordChanged", "sessionsRevoked"],
+  Organization: ["name", "isActive", "sessionsRevoked"],
+  ManagerAssignment: ["unitId"], // the unit a MANAGER was put into (after) and taken out of (before): ManagerAssignmentHistory has the full row
   OrgUnit: ["name", "parentId", "isActive"], // isActive: a unit is deactivated, never deleted (ORG_UNIT_DEACTIVATED)
   Attendance: ["checkInAt", "checkOutAt", "autoClosed", "correctedAt"],
 };
@@ -44,9 +57,10 @@ function snapshot(entity, row) {
   return out;
 }
 
-async function record(tx, { action, entity, entityId, actorId, subjectUserId, before, after, reason, at }) {
+async function record(tx, { action, entity, entityId, organizationId, actorId, subjectUserId, before, after, reason, at }) {
   return tx.auditLog.create({
     data: {
+      organizationId: organizationId ?? null,
       actorId: actorId === undefined ? requestContext.actorId() : actorId, // null = the system / an anonymous caller
       subjectUserId: subjectUserId ?? null,
       action,
@@ -61,4 +75,33 @@ async function record(tx, { action, entity, entityId, actorId, subjectUserId, be
   });
 }
 
-module.exports = { record, snapshot, ALLOWED_FIELDS };
+// A privileged operation that the policy REFUSED (utils/permissions.js): who asked, about what, and which rule said no. Nothing of the
+// request is copied - not its body, which may carry a password - only the rule's name goes in `reason`. Never throws.
+async function recordDenied(actor, { action, entity = "User", entityId, subjectUserId, reason }) {
+  try {
+    await record(prisma, {
+      action,
+      entity,
+      entityId: entityId ?? actor.id,
+      organizationId: actor.organizationId ?? null,
+      actorId: actor.id,
+      subjectUserId: subjectUserId ?? null,
+      reason,
+    });
+  } catch (err) {
+    logger.warn({ err: describeError(err), action }, "audit: a refused operation could not be recorded");
+  }
+}
+
+// Runs a policy check; a refusal that is a DECISION of utils/permissions.js (the error carries `auditReason`) is written to the audit trail before it is
+// answered: who tried what about whom, and which rule said no. Anything else that is thrown is not a decision and is not recorded.
+async function guarded(actor, { action, entity, entityId, subjectUserId }, check) {
+  try {
+    return await check();
+  } catch (err) {
+    if (permissions.isDenial(err)) await recordDenied(actor, { action, entity, entityId, subjectUserId, reason: err.auditReason });
+    throw err;
+  }
+}
+
+module.exports = { record, recordDenied, guarded, snapshot, ALLOWED_FIELDS };

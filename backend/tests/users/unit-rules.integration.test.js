@@ -1,7 +1,9 @@
 // The role / organization / unit rule through the HTTP API (Phase 1). PostgreSQL enforces it with a CHECK constraint and composite
 // foreign keys (tests/database/*); the service answers with a clear 400 INVALID_ORG_UNIT first, so a client never sees a database
 // error. The existing code is reused on purpose: the frontend already shows it on the unit field. The response shapes did not
-// change: a user JSON has no organization field. Needs TEST_DATABASE_URL (see README, "Testing").
+// change for an ADMIN: a user JSON has no organization field (a SUPER_ADMIN's answers carry it, Phase 2). Since Phase 2 only a SUPER_ADMIN creates,
+// promotes or demotes an ADMIN ACCOUNT (and names its Organization), so the cases about ADMIN accounts are made by one; the rules they prove are
+// the same. Needs TEST_DATABASE_URL (see README, "Testing").
 const { describe, test, before, after } = require("node:test");
 const assert = require("node:assert/strict");
 const h = require("../support/db");
@@ -14,7 +16,10 @@ describe("users: an ADMIN has no unit, an ACTIVE MANAGER or EMPLOYEE has one", (
   let sales;
   let ops;
   let admin;
+  let superAdmin;
 
+  const createAsSuper = (body) => h.req(superAdmin, "POST", "/api/users", { name: "Test User", email: `rule${++counter}@hr.test`, password: PASSWORD, ...body });
+  const patchAsSuper = (id, body) => h.req(superAdmin, "PATCH", `/api/users/${id}`, body);
   const create = (body) => h.req(admin, "POST", "/api/users", { name: "Test User", email: `rule${++counter}@hr.test`, password: PASSWORD, ...body });
   const patch = (id, body) => h.req(admin, "PATCH", `/api/users/${id}`, body);
   const row = (id) => h.ctx.prisma.user.findUnique({ where: { id } });
@@ -25,6 +30,7 @@ describe("users: an ADMIN has no unit, an ACTIVE MANAGER or EMPLOYEE has one", (
     sales = await h.createOrgUnit({ organizationId: organization.id, name: "Sales" });
     ops = await h.createOrgUnit({ organizationId: organization.id, name: "Ops" });
     admin = await h.createUser("ADMIN", null, { password: PASSWORD });
+    superAdmin = await h.createUser("SUPER_ADMIN", null, { password: PASSWORD });
   });
   after(h.stop);
 
@@ -46,11 +52,24 @@ describe("users: an ADMIN has no unit, an ACTIVE MANAGER or EMPLOYEE has one", (
       assert.equal(ok.body.role, "EMPLOYEE");
     });
 
-    test("an ADMIN without a unit is created in the installation's Organization", async () => {
-      const res = await create({ role: "ADMIN" });
+    test("an ADMIN without a unit is created, by a SUPER_ADMIN, in the Organization the SUPER_ADMIN names (an ADMIN cannot create one)", async () => {
+      const res = await createAsSuper({ role: "ADMIN", organizationId: organization.id });
       assert.equal(res.status, 201, JSON.stringify(res.body));
       assert.equal(res.body.orgUnitId, null);
       assert.equal((await row(res.body.id)).organizationId, organization.id);
+      assert.equal(res.body.organizationId, organization.id, "a SUPER_ADMIN's answer says which Organization");
+      const byAdmin = await create({ role: "ADMIN" });
+      assert.equal(byAdmin.status, 403);
+      assert.equal(byAdmin.body.error.code, "FORBIDDEN");
+    });
+
+    test("an ADMIN account needs an Organization named: 400 INVALID_ORGANIZATION without one, and for an Organization that does not exist", async () => {
+      const without = await createAsSuper({ role: "ADMIN" });
+      assert.equal(without.status, 400);
+      assert.equal(without.body.error.code, "INVALID_ORGANIZATION");
+      const unknown = await createAsSuper({ role: "ADMIN", organizationId: "00000000-0000-4000-8000-000000000000" });
+      assert.equal(unknown.status, 400);
+      assert.equal(unknown.body.error.code, "INVALID_ORGANIZATION");
     });
 
     test("a MANAGER or EMPLOYEE WITHOUT a unit (omitted or null) is refused with INVALID_ORG_UNIT", async () => {
@@ -63,7 +82,7 @@ describe("users: an ADMIN has no unit, an ACTIVE MANAGER or EMPLOYEE has one", (
     });
 
     test("an ADMIN WITH a unit is refused with INVALID_ORG_UNIT", async () => {
-      const res = await create({ role: "ADMIN", orgUnitId: sales.id });
+      const res = await createAsSuper({ role: "ADMIN", orgUnitId: sales.id, organizationId: organization.id });
       assert.equal(res.status, 400);
       assert.equal(res.body.error.code, "INVALID_ORG_UNIT");
       assert.match(res.body.error.message, /ADMIN does not belong to an organizational unit/);
@@ -79,7 +98,8 @@ describe("users: an ADMIN has no unit, an ACTIVE MANAGER or EMPLOYEE has one", (
     test("a refused request creates nothing", async () => {
       const before = await h.ctx.prisma.user.count();
       await create({ role: "MANAGER" });
-      await create({ role: "ADMIN", orgUnitId: sales.id });
+      await create({ role: "ADMIN", orgUnitId: sales.id }); // refused by the policy: an ADMIN creates no ADMIN
+      await createAsSuper({ role: "ADMIN", orgUnitId: sales.id, organizationId: organization.id }); // refused by the unit rule
       assert.equal(await h.ctx.prisma.user.count(), before);
     });
   });
@@ -87,12 +107,13 @@ describe("users: an ADMIN has no unit, an ACTIVE MANAGER or EMPLOYEE has one", (
   describe("changing a user", () => {
     test("promoting an EMPLOYEE to ADMIN must clear the unit in the same request; both together work", async () => {
       const employee = (await create({ role: "EMPLOYEE", orgUnitId: sales.id })).body;
-      const bad = await patch(employee.id, { role: "ADMIN" });
+      const bad = await patchAsSuper(employee.id, { role: "ADMIN" });
       assert.equal(bad.status, 400);
       assert.equal(bad.body.error.code, "INVALID_ORG_UNIT");
       assert.equal((await row(employee.id)).role, "EMPLOYEE", "nothing was changed");
+      assert.equal((await patch(employee.id, { role: "ADMIN", orgUnitId: null })).status, 403, "an ADMIN cannot promote anyone to ADMIN");
 
-      const ok = await patch(employee.id, { role: "ADMIN", orgUnitId: null });
+      const ok = await patchAsSuper(employee.id, { role: "ADMIN", orgUnitId: null });
       assert.equal(ok.status, 200, JSON.stringify(ok.body));
       assert.equal(ok.body.role, "ADMIN");
       assert.equal(ok.body.orgUnitId, null);
@@ -100,11 +121,11 @@ describe("users: an ADMIN has no unit, an ACTIVE MANAGER or EMPLOYEE has one", (
 
     test("demoting an ADMIN to MANAGER or EMPLOYEE needs a unit in the same request", async () => {
       for (const role of ["MANAGER", "EMPLOYEE"]) {
-        const target = (await create({ role: "ADMIN" })).body;
-        const bad = await patch(target.id, { role });
+        const target = (await createAsSuper({ role: "ADMIN", organizationId: organization.id })).body;
+        const bad = await patchAsSuper(target.id, { role });
         assert.equal(bad.status, 400, role);
         assert.equal(bad.body.error.code, "INVALID_ORG_UNIT");
-        const ok = await patch(target.id, { role, orgUnitId: ops.id });
+        const ok = await patchAsSuper(target.id, { role, orgUnitId: ops.id });
         assert.equal(ok.status, 200, JSON.stringify(ok.body));
         assert.equal(ok.body.orgUnitId, ops.id);
       }
@@ -177,18 +198,22 @@ describe("users: an ADMIN has no unit, an ACTIVE MANAGER or EMPLOYEE has one", (
     });
   });
 
-  describe("with a SECOND Organization (added with SQL: there is no API for it before Phase 2)", () => {
+  describe("with a SECOND Organization", () => {
     let foreignUnit;
     before(async () => {
       foreignUnit = (await h.createOrganization("Another organization", "Foreign unit")).unit;
     });
 
-    test("a unit of ANOTHER Organization is refused, and the user keeps their unit", async () => {
+    test("a unit of ANOTHER Organization is refused, and the user keeps their unit: the SUPER_ADMIN is told why, an ADMIN is told it does not exist", async () => {
       const employee = (await create({ role: "EMPLOYEE", orgUnitId: sales.id })).body;
-      const res = await patch(employee.id, { orgUnitId: foreignUnit.id });
-      assert.equal(res.status, 400);
-      assert.equal(res.body.error.code, "INVALID_ORG_UNIT");
-      assert.match(res.body.error.message, /belongs to another organization/);
+      const asSuper = await patchAsSuper(employee.id, { orgUnitId: foreignUnit.id });
+      assert.equal(asSuper.status, 400);
+      assert.equal(asSuper.body.error.code, "INVALID_ORG_UNIT");
+      assert.match(asSuper.body.error.message, /belongs to another organization/);
+      const asAdmin = await patch(employee.id, { orgUnitId: foreignUnit.id });
+      assert.equal(asAdmin.status, 400);
+      assert.equal(asAdmin.body.error.code, "INVALID_ORG_UNIT");
+      assert.match(asAdmin.body.error.message, /does not exist/, "another Organization's unit does not exist for an ADMIN: its id cannot be probed");
       assert.equal((await row(employee.id)).orgUnitId, sales.id);
     });
 
@@ -200,10 +225,19 @@ describe("users: an ADMIN has no unit, an ACTIVE MANAGER or EMPLOYEE has one", (
       assert.equal((await row(legacy.id)).isActive, false);
     });
 
-    test("a new user of the foreign Organization is created through its unit (the Organization comes from the unit)", async () => {
-      const res = await create({ role: "EMPLOYEE", orgUnitId: foreignUnit.id });
+    test("a new user of the foreign Organization is created, by a SUPER_ADMIN, through its unit (the Organization comes from the unit); an ADMIN cannot", async () => {
+      const res = await createAsSuper({ role: "EMPLOYEE", orgUnitId: foreignUnit.id });
       assert.equal(res.status, 201, JSON.stringify(res.body));
       assert.notEqual((await row(res.body.id)).organizationId, organization.id);
+      const byAdmin = await create({ role: "EMPLOYEE", orgUnitId: foreignUnit.id });
+      assert.equal(byAdmin.status, 400);
+      assert.equal(byAdmin.body.error.code, "INVALID_ORG_UNIT");
+    });
+
+    test("naming an Organization that is not the unit's is refused (SUPER_ADMIN): the unit decides, and a mismatch is a 400", async () => {
+      const res = await createAsSuper({ role: "EMPLOYEE", orgUnitId: foreignUnit.id, organizationId: organization.id });
+      assert.equal(res.status, 400);
+      assert.equal(res.body.error.code, "INVALID_ORG_UNIT");
     });
   });
 });

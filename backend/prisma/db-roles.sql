@@ -27,16 +27,20 @@
 --   "User"                SELECT, INSERT, UPDATE           users are deactivated, never deleted
 --   "OrgUnit"             SELECT, INSERT, UPDATE           units are DEACTIVATED, never deleted: DELETE /api/org-units/:id sets
 --                                                          "isActive" = false (an UPDATE). No runtime operation deletes a unit.
---   "Organization"        SELECT, INSERT                   INSERT: the first-run seed (and Organization creation later). NO UPDATE:
---                                                          nothing in the application updates an Organization, and the "at least
---                                                          one (active) unit" triggers take no row lock on it any more (they take
---                                                          one advisory lock, see migration organization_check_gate; they run as
---                                                          the invoker and only READ it). A later phase that renames, deactivates
---                                                          or reactivates Organizations adds UPDATE here. Never DELETE: deactivated.
+--   "Organization"        SELECT, INSERT, UPDATE           INSERT: the first-run seed and POST /api/organizations. UPDATE (Phase 2,
+--                                                          migration organization_management_privilege): a SUPER_ADMIN renames,
+--                                                          deactivates and re-activates Organizations. The "at least one (active)
+--                                                          unit" and "at least one active ADMIN" triggers need none of it: they take
+--                                                          one advisory lock (migration organization_check_gate), run as the invoker
+--                                                          and only READ. Never DELETE: Organizations are deactivated.
 --   "SystemConfiguration" SELECT                           the business time zone, which the attendance service READS and which the
 --                                                          trigger of "Attendance" compares every new session with. Only the
 --                                                          migration role changes it: the application role can NEVER change it.
 --   "Attendance"          SELECT, INSERT, UPDATE           attendance history is never deleted
+--   "ManagerAssignmentHistory" SELECT, INSERT              APPEND-ONLY (Phase 3): the timeline of each manager's unit. PostgreSQL writes the rows (trigger
+--                                                          "User_record_manager_assignment", as the invoker, so INSERT is needed) and a guard refuses any
+--                                                          row that is not exactly that; no UPDATE, no DELETE, no TRUNCATE (a trigger refuses the first two
+--                                                          for everybody, the privilege all three for this role).
 --   "AuditLog"            SELECT, INSERT                   APPEND-ONLY: no UPDATE, no DELETE, no TRUNCATE. The trigger
 --                                                          "AuditLog_append_only" refuses them for everybody as well; both stay.
 --   "PasswordResetToken"  SELECT, INSERT, UPDATE, DELETE   created, marked used, cleaned up
@@ -63,10 +67,11 @@ DECLARE
   model      jsonb := '{
     "User":               "SELECT, INSERT, UPDATE",
     "OrgUnit":            "SELECT, INSERT, UPDATE",
-    "Organization":       "SELECT, INSERT",
+    "Organization":       "SELECT, INSERT, UPDATE",
     "SystemConfiguration": "SELECT",
     "Attendance":         "SELECT, INSERT, UPDATE",
     "AuditLog":           "SELECT, INSERT",
+    "ManagerAssignmentHistory": "SELECT, INSERT",
     "PasswordResetToken": "SELECT, INSERT, UPDATE, DELETE"
   }';
   app_oid    oid;

@@ -4,6 +4,7 @@ const { attendance: policy } = require("../../config/env");
 const AppError = require("../../utils/AppError");
 const audit = require("../../utils/audit");
 const { getVisibleUnitIds } = require("../../utils/orgTree");
+const permissions = require("../../utils/permissions");
 const { toPrisma, buildMeta } = require("../../utils/pagination");
 
 const ATTENDANCE_SELECT = {
@@ -127,7 +128,8 @@ async function databaseClock(db) {
   return now;
 }
 
-// ADMIN correction of a session's check-out (also how an admin closes a session that is still open).
+// ADMIN (or SUPER_ADMIN) correction of a session's check-out (also how an admin closes a session that is still open). A session of
+// ANOTHER Organization does not exist for an ADMIN: the answer is the same 404 as for an unknown id.
 // The update and its audit record are one transaction: either both exist or neither does.
 // The update is a compare-and-swap on the values that were read, so two admins (or an admin and the
 // employee, or the cleanup job) changing the same record cannot overwrite each other unnoticed:
@@ -137,6 +139,8 @@ async function correctAttendance(actor, id, { checkOutAt, reason }) {
     const now = await databaseClock(tx);
     const current = await tx.attendance.findUnique({ where: { id }, select: ATTENDANCE_SELECT });
     if (!current) throw new AppError(404, "NOT_FOUND", "Attendance record not found");
+    const owner = await tx.user.findUnique({ where: { id: current.userId }, select: { organizationId: true } });
+    permissions.assertSameOrganization(actor, owner.organizationId, "Attendance record not found");
 
     if (checkOutAt < current.checkInAt) {
       throw invalidInterval("checkOutAt cannot be earlier than the check-in", {
@@ -186,6 +190,7 @@ async function correctAttendance(actor, id, { checkOutAt, reason }) {
       action: "ATTENDANCE_CORRECTED",
       entity: "Attendance",
       entityId: id,
+      organizationId: owner.organizationId,
       subjectUserId: current.userId,
       before: snapshot(current),
       after: snapshot(updated),
@@ -258,14 +263,26 @@ function listMine(actor, query) {
   return findPage({ userId: actor.id, ...dateCondition(query) }, query);
 }
 
-// ADMIN: everyone. MANAGER: self + users inside their unit tree.
+// SUPER_ADMIN: everyone (or one Organization). ADMIN: everyone of their own Organization. MANAGER: self + users inside their unit tree.
 async function listTeam(actor, query) {
   const conditions = [dateCondition(query)];
 
+  const organizationId = permissions.resolveOrganization(actor, query.organizationId); // naming another Organization is refused (403)
+  if (organizationId) conditions.push({ user: { organizationId } });
+
   if (actor.role === "MANAGER") {
+    // A manager's access to HISTORY is decided by the CURRENT scope intersected with the unit recorded on the session: a session is visible when the unit it
+    // was recorded in (the snapshot, never altered) is in the manager's CURRENT subtree - so a manager keeps no access to a unit they were once assigned to
+    // and left, and loses none by the employee moving elsewhere afterwards. A session that has no snapshot (the column is written from Phase 5 on, and is
+    // unknown for every older row) falls back to where its employee is NOW, which is what the rule was before the snapshot existed. Their own sessions
+    // are always theirs.
     const visible = await getVisibleUnitIds(actor);
     conditions.push({
-      OR: [{ userId: actor.id }, { user: { orgUnitId: { in: visible } } }],
+      OR: [
+        { userId: actor.id },
+        { orgUnitId: { in: visible } },
+        { orgUnitId: null, user: { orgUnitId: { in: visible } } },
+      ],
     });
   }
   if (query.userId) conditions.push({ userId: query.userId });

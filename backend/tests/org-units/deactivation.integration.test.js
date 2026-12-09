@@ -7,7 +7,8 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const h = require("../support/db");
-const { seedWorld } = require("../support/world");
+const { seedWorld, PASSWORD } = require("../support/world");
+const { sleep, deferred, attempt } = require("../support/concurrency");
 
 const ROOT = path.resolve(__dirname, "..", "..");
 
@@ -275,5 +276,265 @@ describe("units are deactivated, never deleted", () => {
       assert.equal((await h.req(w.admin, "delete", "/api/org-units/00000000-0000-4000-8000-000000000000")).status, 404);
       assert.equal((await h.req(w.admin, "delete", "/api/org-units/not-a-uuid")).status, 400);
     });
+  });
+
+  // ---- what keeps a unit from being deactivated -----------------------------------------------------------------------------------
+  // Architecture v1.0: units are deactivated, not deleted; deactivating a unit never transfers its employees (transfers are explicit
+  // operations); historical relationships are preserved. So what blocks a deactivation is what would have to be MOVED - active users and
+  // active child units - and never what is only HISTORY: a former employee's link to the unit they worked in.
+  describe("what keeps a unit from being deactivated: active users and active child units, never history", () => {
+    const create = async (admin, name, parentId) => (await h.req(admin, "post", "/api/org-units", parentId ? { name, parentId } : { name })).body;
+    const leave = (admin, user) => h.req(admin, "delete", `/api/users/${user.id}`); // users are deactivated, never deleted
+    const history = async () => ({
+      users: JSON.stringify(await h.ctx.prisma.user.findMany({ orderBy: { id: "asc" } })),
+      attendance: JSON.stringify(await h.ctx.prisma.attendance.findMany({ orderBy: { id: "asc" } })),
+      audit: await h.ctx.prisma.auditLog.findMany({ orderBy: [{ createdAt: "asc" }, { id: "asc" }] }),
+    });
+
+    test("a unit whose only users are INACTIVE (former employees) can be deactivated: 204, and their link to the unit is kept exactly as it was", async () => {
+      const w = await seedWorld();
+      const unit = await create(w.admin, "Former staff only");
+      const former = await h.createUser("EMPLOYEE", unit.id);
+      await h.seedSession(former, { checkedInHoursAgo: 50, workedHours: 8 });
+      await leave(w.admin, former);
+      assert.equal((await h.ctx.prisma.user.findUnique({ where: { id: former.id } })).isActive, false);
+      const before = await history();
+
+      assert.equal((await remove(w.admin, unit)).status, 204);
+
+      const after = await history();
+      assert.equal(after.users, before.users, "no user row was rewritten (not even the former employee's unit)");
+      assert.equal(after.attendance, before.attendance);
+      assert.equal(after.audit.length, before.audit.length + 1, "exactly one audit row was added: ORG_UNIT_DEACTIVATED");
+      assert.equal(JSON.stringify(after.audit.slice(0, before.audit.length)), JSON.stringify(before.audit));
+      assert.equal(after.audit.at(-1).action, "ORG_UNIT_DEACTIVATED");
+      const row = await h.ctx.prisma.user.findUnique({ where: { id: former.id } });
+      assert.equal(row.orgUnitId, unit.id, "the former employee still belongs, historically, to the deactivated unit");
+      assert.equal((await rowOf(unit)).isActive, false);
+    });
+
+    test("an ACTIVE user keeps the unit occupied (409, and details count active users only); an explicit transfer - an ordinary user update - frees it; the former employee stays where they were", async () => {
+      const w = await seedWorld();
+      const unit = await create(w.admin, "Mixed");
+      const former = await h.createUser("EMPLOYEE", unit.id);
+      const current = await h.createUser("EMPLOYEE", unit.id);
+      await leave(w.admin, former);
+
+      const refused = await remove(w.admin, unit);
+      assert.equal(refused.status, 409);
+      assert.equal(refused.body.error.code, "UNIT_NOT_EMPTY");
+      assert.deepEqual(refused.body.error.details, { children: 0, users: 1 });
+      assert.equal((await rowOf(unit)).isActive, true);
+      assert.equal((await h.ctx.prisma.user.findUnique({ where: { id: current.id } })).orgUnitId, unit.id, "nobody was moved automatically");
+
+      assert.equal((await h.req(w.admin, "patch", `/api/users/${current.id}`, { orgUnitId: w.units.ops.id })).status, 200); // the explicit transfer
+      assert.equal((await remove(w.admin, unit)).status, 204);
+      assert.equal((await h.ctx.prisma.user.findUnique({ where: { id: former.id } })).orgUnitId, unit.id);
+      assert.equal((await h.ctx.prisma.user.findUnique({ where: { id: current.id } })).orgUnitId, w.units.ops.id);
+    });
+
+    test("a former employee of a deactivated unit cannot be re-activated while they still belong to it (400 INVALID_ORG_UNIT, nothing changes); with an active unit in the same request it works", async () => {
+      const w = await seedWorld();
+      const unit = await create(w.admin, "Closed down");
+      const former = await h.createUser("EMPLOYEE", unit.id);
+      await leave(w.admin, former);
+      assert.equal((await remove(w.admin, unit)).status, 204);
+
+      const before = await h.snapshot();
+      const refused = await h.req(w.admin, "patch", `/api/users/${former.id}`, { isActive: true });
+      assert.equal(refused.status, 400);
+      assert.equal(refused.body.error.code, "INVALID_ORG_UNIT");
+      const sameUnit = await h.req(w.admin, "patch", `/api/users/${former.id}`, { isActive: true, orgUnitId: unit.id });
+      assert.equal(sameUnit.status, 400);
+      assert.equal(sameUnit.body.error.code, "INVALID_ORG_UNIT");
+      assert.equal(await h.snapshot(), before, "no user, unit or audit row changed");
+
+      const ok = await h.req(w.admin, "patch", `/api/users/${former.id}`, { isActive: true, orgUnitId: w.units.ops.id });
+      assert.equal(ok.status, 200);
+      assert.deepEqual([ok.body.isActive, ok.body.orgUnitId], [true, w.units.ops.id]);
+    });
+
+    test("other changes of a former employee of a deactivated unit still work (rename): only ENTERING a deactivated unit is refused", async () => {
+      const w = await seedWorld();
+      const unit = await create(w.admin, "Closed down");
+      const former = await h.createUser("EMPLOYEE", unit.id);
+      await leave(w.admin, former);
+      assert.equal((await remove(w.admin, unit)).status, 204);
+      const renamed = await h.req(w.admin, "patch", `/api/users/${former.id}`, { name: "Renamed former employee" });
+      assert.equal(renamed.status, 200);
+      assert.equal(renamed.body.orgUnitId, unit.id);
+    });
+
+    test("a MANAGER keeps seeing the former employees - and their attendance - of a deactivated unit below theirs, while the tree no longer lists the unit", async () => {
+      const w = await seedWorld();
+      const team = await create(w.admin, "Team Alpha", w.units.sales.id);
+      const former = await h.createUser("EMPLOYEE", team.id);
+      await h.seedSession(former, { checkedInHoursAgo: 30, workedHours: 8 });
+      await leave(w.admin, former);
+      assert.equal((await remove(w.admin, team)).status, 204);
+
+      assert.ok(!names(await tree(w.manager)).includes("Team Alpha"), "the unit is gone from the tree");
+      const users = await h.req(w.manager, "get", "/api/users?isActive=false&limit=100");
+      assert.equal(users.status, 200);
+      assert.ok(users.body.data.some((u) => u.id === former.id), "the former employee is still listed for the manager above");
+      const attendance = await h.req(w.manager, "get", "/api/attendance?limit=100");
+      assert.equal(attendance.status, 200);
+      assert.ok(attendance.body.data.some((row) => (row.userId ?? row.user?.id) === former.id), "and so is their attendance history");
+      assert.equal((await h.req(w.outsiderManager, "get", `/api/users/${former.id}`)).status, 403, "a manager of ANOTHER branch still does not");
+    });
+
+    test("an operator can leave users in a deactivated unit (the API never does): they are not locked out, they only lose the unit in the tree, and an admin can move them", async () => {
+      const w = await seedWorld({ passwords: true });
+      await h.exec(`UPDATE "OrgUnit" SET "isActive" = false WHERE "id" = $1`, w.units.sales.id); // privileged direct SQL, not an API operation
+      const login = await h.req(null, "post", "/api/auth/login", { email: w.employee.email, password: PASSWORD });
+      assert.equal(login.status, 200);
+      assert.equal((await h.req(w.employee, "get", "/api/auth/me")).status, 200);
+      assert.equal((await h.req(w.employee, "post", "/api/attendance/check-in")).status, 201);
+      assert.equal((await h.req(w.employee, "post", "/api/attendance/check-out")).status, 200);
+      assert.deepEqual(await tree(w.employee), [], "the deactivated unit is not in their tree");
+      assert.equal((await h.req(w.admin, "patch", `/api/users/${w.employee.id}`, { orgUnitId: w.units.ops.id })).status, 200);
+      assert.deepEqual(names(await tree(w.employee)), ["Ops"]);
+    });
+  });
+
+  // ---- re-activation ---------------------------------------------------------------------------------------------------------------
+  describe("re-activation is not an operation of this API (a later phase); the database keeps it safe", () => {
+    test("PATCH /api/org-units/:id does not accept isActive: 400 VALIDATION_ERROR, the unit stays deactivated", async () => {
+      const w = await seedWorld();
+      await remove(w.admin, w.units.empty);
+      const res = await h.req(w.admin, "patch", `/api/org-units/${w.units.empty.id}`, { isActive: true });
+      assert.equal(res.status, 400);
+      assert.equal(res.body.error.code, "VALIDATION_ERROR");
+      assert.equal((await rowOf(w.units.empty)).isActive, false);
+    });
+  });
+
+  // ---- concurrency: a unit cannot be deactivated under a user who is being put into it ---------------------------------------------
+  // With physical deletion the foreign key (ON DELETE RESTRICT) made "delete the unit" and "put a user into it" mutually exclusive.
+  // Deactivation has no such guard in PostgreSQL, so the two services take PAIRED row locks on the unit: the deactivation takes
+  // FOR NO KEY UPDATE BEFORE it counts the users, a user entering the unit takes FOR SHARE and re-checks that the unit is still active.
+  // Whichever comes first, the other waits for it to commit and then sees its result. (Measured before the locks existed: 119 of 120
+  // concurrent rounds ended with an ACTIVE user in a DEACTIVATED unit.)
+  describe("deactivating a unit and putting a user into it, at the same moment", () => {
+    const orphans = () =>
+      h.sql(`SELECT u."id" FROM "User" u JOIN "OrgUnit" o ON o."id" = u."orgUnitId" WHERE u."isActive" AND NOT o."isActive"`);
+
+    // The request is started and left running; `state.done` tells whether it finished.
+    const start = (promise) => {
+      const state = { done: false };
+      state.result = promise.then((value) => {
+        state.done = true;
+        return value;
+      });
+      return state;
+    };
+
+    test("an assignment that is IN FLIGHT (it holds the unit) makes the deactivation wait; the deactivation then sees the user: 409 UNIT_NOT_EMPTY", async () => {
+      const w = await seedWorld();
+      const holder = h.runtimeClient("assigner");
+      const locked = deferred();
+      const release = deferred();
+      // What the user service does to put an active user into a unit: lock the ACTIVE unit row, then write the user.
+      const holderRun = attempt(holder, async (tx) => {
+        const rows = await tx.$queryRaw`SELECT "id" FROM "OrgUnit" WHERE "id" = ${w.units.empty.id} AND "isActive" FOR SHARE`;
+        assert.equal(rows.length, 1);
+        await tx.$executeRaw`UPDATE "User" SET "orgUnitId" = ${w.units.empty.id}, "updatedAt" = now() WHERE "id" = ${w.outsider.id}`;
+        locked.resolve();
+        await release.promise;
+      });
+      await locked.promise;
+
+      const deactivation = start(remove(w.admin, w.units.empty));
+      await sleep(400);
+      assert.equal(deactivation.done, false, "the deactivation waits for the transaction that holds the unit");
+      release.resolve();
+      assert.equal((await holderRun).ok, true);
+
+      const res = await deactivation.result;
+      assert.equal(res.status, 409);
+      assert.equal(res.body.error.code, "UNIT_NOT_EMPTY");
+      assert.deepEqual(res.body.error.details, { children: 0, users: 1 });
+      assert.equal((await rowOf(w.units.empty)).isActive, true);
+      assert.deepEqual(await orphans(), []);
+    });
+
+    test("a deactivation that is IN FLIGHT (it holds the unit) makes the assignment wait; the assignment then finds the unit deactivated: 400 INVALID_ORG_UNIT", async () => {
+      const w = await seedWorld();
+      const holder = h.runtimeClient("deactivator");
+      const locked = deferred();
+      const release = deferred();
+      // What the unit service does: lock the unit row, check, deactivate - and commit later.
+      const holderRun = attempt(holder, async (tx) => {
+        await tx.$queryRaw`SELECT "id" FROM "OrgUnit" WHERE "id" = ${w.units.empty.id} AND "isActive" FOR NO KEY UPDATE`;
+        await tx.$executeRaw`UPDATE "OrgUnit" SET "isActive" = false, "updatedAt" = now() WHERE "id" = ${w.units.empty.id}`;
+        locked.resolve();
+        await release.promise;
+      });
+      await locked.promise;
+
+      // The request's early check reads committed state, in which the unit is still active: only the locked re-check can refuse it.
+      const assignment = start(h.req(w.admin, "patch", `/api/users/${w.outsider.id}`, { orgUnitId: w.units.empty.id }));
+      await sleep(400);
+      assert.equal(assignment.done, false, "the assignment waits for the transaction that holds the unit");
+      release.resolve();
+      assert.equal((await holderRun).ok, true);
+
+      const res = await assignment.result;
+      assert.equal(res.status, 400);
+      assert.equal(res.body.error.code, "INVALID_ORG_UNIT");
+      assert.equal((await h.ctx.prisma.user.findUnique({ where: { id: w.outsider.id } })).orgUnitId, w.units.ops.id, "the user did not move");
+      assert.equal((await rowOf(w.units.empty)).isActive, false);
+      assert.deepEqual(await orphans(), []);
+    });
+
+    test("the same for CREATING a user into the unit, and for RE-ACTIVATING a former employee of it", async () => {
+      const w = await seedWorld();
+      const creator = await h.createUser("EMPLOYEE", w.units.ops.id); // an employee to re-activate later
+      await h.req(w.admin, "delete", `/api/users/${creator.id}`);
+      const holder = h.runtimeClient("deactivator2");
+      const locked = deferred();
+      const release = deferred();
+      const holderRun = attempt(holder, async (tx) => {
+        await tx.$queryRaw`SELECT "id" FROM "OrgUnit" WHERE "id" = ${w.units.empty.id} AND "isActive" FOR NO KEY UPDATE`;
+        await tx.$executeRaw`UPDATE "OrgUnit" SET "isActive" = false, "updatedAt" = now() WHERE "id" = ${w.units.empty.id}`;
+        locked.resolve();
+        await release.promise;
+      });
+      await locked.promise;
+      const newUser = start(h.req(w.admin, "post", "/api/users", { name: "Newcomer", email: "newcomer@hr.test", password: "Passw0rd-1", role: "EMPLOYEE", orgUnitId: w.units.empty.id }));
+      const moveAndActivate = start(h.req(w.admin, "patch", `/api/users/${creator.id}`, { isActive: true, orgUnitId: w.units.empty.id }));
+      await sleep(400);
+      assert.equal(newUser.done || moveAndActivate.done, false, "both wait for the transaction that holds the unit");
+      release.resolve();
+      await holderRun;
+      for (const state of [newUser, moveAndActivate]) {
+        const res = await state.result;
+        assert.equal(res.status, 400);
+        assert.equal(res.body.error.code, "INVALID_ORG_UNIT");
+      }
+      assert.equal(await h.ctx.prisma.user.count({ where: { email: "newcomer@hr.test" } }), 0);
+      assert.deepEqual(await orphans(), []);
+    });
+
+    test("FREE-RUNNING: deactivation and assignment of the same unit at the same moment, repeatedly - exactly one of them wins every time, and no active user is ever left in a deactivated unit", async () => {
+      const w = await seedWorld();
+      const ROUNDS = 40;
+      const pool = [];
+      for (let i = 0; i < ROUNDS; i += 1) pool.push(await h.createUser("EMPLOYEE", w.units.ops.id));
+      const outcomes = { "deactivated, the user stayed": 0, "the user moved in, the unit stayed": 0 };
+      for (let i = 0; i < ROUNDS; i += 1) {
+        const unit = await create(w.admin, `Race ${i}`);
+        const [del, patch] = await Promise.all([remove(w.admin, unit), h.req(w.admin, "patch", `/api/users/${pool[i].id}`, { orgUnitId: unit.id })]);
+        if (del.status === 204 && patch.status === 400) outcomes["deactivated, the user stayed"] += 1;
+        else if (del.status === 409 && patch.status === 200) outcomes["the user moved in, the unit stayed"] += 1;
+        else assert.fail(`round ${i}: DELETE ${del.status} ${del.body?.error?.code ?? ""} | PATCH ${patch.status} ${patch.body?.error?.code ?? ""}`);
+        assert.deepEqual(await orphans(), [], `round ${i}`);
+      }
+      assert.equal(outcomes["deactivated, the user stayed"] + outcomes["the user moved in, the unit stayed"], ROUNDS);
+    });
+
+    async function create(admin, name) {
+      return (await h.req(admin, "post", "/api/org-units", { name })).body;
+    }
   });
 });
