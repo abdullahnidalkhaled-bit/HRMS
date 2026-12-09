@@ -1,4 +1,4 @@
-// The Phase 1 migrations FAIL CLOSED: when the existing data would break a new rule they stop with an explanation and change
+// The Phase 1 migrations (and the remediation migrations that follow them) FAIL CLOSED: when the existing data would break a new rule they stop with an explanation and change
 // NOTHING - they never rename, delete, deactivate, assign or guess to make the rule fit.
 //
 // Each scenario runs the SQL of one migration, atomically, against a database whose data is deliberately wrong (through
@@ -20,6 +20,7 @@ const [ENUM, BACKFILL, INTEGRITY, ROLE_CHECKS, REQUIRES_UNIT, ATTENDANCE] = [
   "20261209090400_organization_requires_unit",
   "20261209090500_attendance_snapshots_and_one_session_per_workdate",
 ];
+const [ACTIVE_UNIT, WORK_DATE] = ["20261209120000_active_unit_invariant", "20261209120100_attendance_work_date_consistency"];
 
 const PRISMA_CLI = path.join(h.ROOT, "node_modules", "prisma", "build", "index.js");
 const migrationSql = (name) => fs.readFileSync(path.join(h.ROOT, "prisma", "migrations", name, "migration.sql"), "utf8");
@@ -136,10 +137,57 @@ describe("the Phase 1 migrations fail closed on data that breaks a new rule", ()
     assert.equal(row.workDate, "2026-12-02", "the historical workDate is untouched (never recalculated)");
   });
 
-  test("5. once the data is consistent, the real deploy completes and the schema is the full Phase 1 schema", async () => {
+  test("5. once the data is consistent, the real deploy of the Phase 1 migrations completes", async () => {
     await h.exec(`DELETE FROM "Attendance" WHERE "id" = 'non-utc-session'`);
     assert.deepEqual(h.ctx.staged.through(ATTENDANCE), [ATTENDANCE]);
     assert.equal(await columnExists("Attendance", "legacyMultiSessionExempt"), true);
+  });
+
+  test("6. an ACTIVE Organization without an active unit: the active-unit triggers are not created, no unit is activated for it", async () => {
+    // every unit inactive while the Organization is active: possible before the rule exists (the column has existed since Phase 1)
+    await h.exec(`UPDATE "OrgUnit" SET "isActive" = false`);
+    const [{ active }] = await h.sql(`SELECT count(*) FILTER (WHERE "isActive")::int AS active FROM "Organization"`);
+    assert.equal(active, 1);
+
+    const result = runScript(migrationSql(ACTIVE_UNIT));
+    assert.equal(result.ok, false);
+    assert.match(result.output, /1 active organization\(s\) have no active unit/);
+    assert.match(result.output, /Activate a unit of each of them \(or deactivate the organization\)/);
+    assert.equal(await triggerExists("Organization_requires_unit_active"), false);
+    assert.equal(await triggerExists("OrgUnit_organization_keeps_unit_active"), false);
+    const [{ n }] = await h.sql(`SELECT count(*)::int AS n FROM pg_proc WHERE proname IN ('organization_requires_active_unit', 'organization_keeps_active_unit') AND pronamespace = current_schema()::regnamespace`);
+    assert.equal(n, 0, "the functions were rolled back with the rest");
+    const [{ stillInactive }] = await h.sql(`SELECT count(*) FILTER (WHERE NOT "isActive")::int AS "stillInactive" FROM "OrgUnit"`);
+    assert.ok(stillInactive > 0, "nothing was activated, deactivated or deleted to make the rule fit");
+
+    // repair (by the operator): the real deploy then succeeds
+    await h.exec(`UPDATE "OrgUnit" SET "isActive" = true`);
+    assert.deepEqual(h.ctx.staged.through(ACTIVE_UNIT), [ACTIVE_UNIT]);
+    assert.equal(await triggerExists("Organization_requires_unit_active"), true);
+    assert.equal(await triggerExists("OrgUnit_organization_keeps_unit_active"), true);
+  });
+
+  test("7. an attendance row without a time-zone snapshot: the snapshot is not made NOT NULL, nothing is guessed or filled in", async () => {
+    await h.exec(`INSERT INTO "Attendance" ("id", "userId", "workDate", "checkInAt", "createdAt") VALUES ('no-snapshot', $1, '2026-12-03', '2026-12-03 10:00', now())`, admin);
+
+    const result = runScript(migrationSql(WORK_DATE));
+    assert.equal(result.ok, false);
+    assert.match(result.output, /1 attendance row\(s\) have none/);
+    const [{ nullable }] = await h.sql(`SELECT is_nullable = 'YES' AS nullable FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'Attendance' AND column_name = 'timeZoneSnapshot'`);
+    assert.equal(nullable, true, "the column is still nullable");
+    assert.equal(await triggerExists("Attendance_work_date_consistency"), false);
+    const [row] = await h.sql(`SELECT "timeZoneSnapshot" FROM "Attendance" WHERE "id" = 'no-snapshot'`);
+    assert.equal(row.timeZoneSnapshot, null, "the row was not touched");
+
+    // repair (by the operator, who knows the history of this row): the real deploy then succeeds
+    await h.exec(`UPDATE "Attendance" SET "timeZoneSnapshot" = 'UTC' WHERE "id" = 'no-snapshot'`);
+    assert.deepEqual(h.ctx.staged.through(WORK_DATE), [WORK_DATE]);
+    assert.equal(await triggerExists("Attendance_work_date_consistency"), true);
+  });
+
+  test("8. the real deploy completes: every migration of the project is recorded as applied, in order", async () => {
+    const last = h.migrationNames().at(-1);
+    assert.deepEqual(h.ctx.staged.through(last), ["20261209120200_runtime_role_privileges"]);
     const recorded = await h.sql("SELECT migration_name FROM _prisma_migrations WHERE finished_at IS NOT NULL ORDER BY started_at");
     assert.deepEqual(recorded.map((r) => r.migration_name), h.migrationNames());
   });

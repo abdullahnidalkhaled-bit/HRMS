@@ -7,7 +7,7 @@
 const { describe, test, before, after } = require("node:test");
 const assert = require("node:assert/strict");
 const h = require("../support/db");
-const { BASELINE, D1, D2, D3, seedLegacyInstallation, fingerprint } = require("../support/legacy");
+const { BASELINE, D1, D2, D3, D4, seedLegacyInstallation, fingerprint } = require("../support/legacy");
 
 // The columns of the unique indexes, as PostgreSQL reports them in a violation (see failure() in tests/support/db.js).
 const WORKDATE_KEY = '"userId", "workDate"';
@@ -21,12 +21,19 @@ const PHASE_1 = [
   "20261209090400_organization_requires_unit",
   "20261209090500_attendance_snapshots_and_one_session_per_workdate",
 ];
+// the forward-only migrations added after Phase 1 was committed (tests/database/migration-safety.unit.test.js lists them too)
+const REMEDIATION = [
+  "20261209120000_active_unit_invariant",
+  "20261209120100_attendance_work_date_consistency",
+  "20261209120200_runtime_role_privileges",
+];
 
-// A NEW session, written the way the attendance service writes it (closed here, so only the work-date rule can refuse it).
+// A NEW session, written the way the attendance service writes it (workDate = the date of the check-in in the zone it names; closed
+// here, so only the work-date rule can refuse it).
 const insertNewSession = (userId, checkIn, checkOut, { autoClosed = false } = {}) =>
   h.exec(
-    `INSERT INTO "Attendance" ("id", "userId", "workDate", "checkInAt", "checkOutAt", "autoClosed", "createdAt")
-     VALUES (gen_random_uuid()::text, $1, ($2::timestamp)::date, $2::timestamp, $3::timestamp, $4, $2::timestamp)`,
+    `INSERT INTO "Attendance" ("id", "userId", "workDate", "checkInAt", "checkOutAt", "autoClosed", "timeZoneSnapshot", "createdAt")
+     VALUES (gen_random_uuid()::text, $1, ($2::timestamp)::date, $2::timestamp, $3::timestamp, $4, 'UTC', $2::timestamp)`,
     userId,
     checkIn,
     checkOut,
@@ -64,8 +71,8 @@ describe("upgrading a legacy installation to the Phase 1 foundation", () => {
       assert.equal(legacy.expected.users, 12);
     });
 
-    test("exactly the six Phase 1 migrations were applied, in order, and the five originals were not touched", async () => {
-      assert.deepEqual(applied, PHASE_1);
+    test("exactly the six Phase 1 migrations and the three remediation migrations were applied, in order, and the five originals were not touched", async () => {
+      assert.deepEqual(applied, [...PHASE_1, ...REMEDIATION]);
       const recorded = await h.sql("SELECT migration_name, finished_at IS NOT NULL AS done, rolled_back_at IS NOT NULL AS rolled_back FROM _prisma_migrations ORDER BY started_at");
       assert.deepEqual(recorded.map((r) => r.migration_name), h.migrationNames());
       assert.ok(recorded.every((r) => r.done && !r.rolled_back));
@@ -114,7 +121,15 @@ describe("upgrading a legacy installation to the Phase 1 foundation", () => {
       const triggers = (
         await h.sql(`SELECT t.tgname FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid WHERE NOT t.tgisinternal AND c.relnamespace = current_schema()::regnamespace`)
       ).map((r) => r.tgname);
-      for (const name of ["AuditLog_append_only", "Organization_requires_unit", "OrgUnit_organization_keeps_unit", "Attendance_legacy_exemption_guard"]) {
+      for (const name of [
+        "AuditLog_append_only",
+        "Organization_requires_unit",
+        "OrgUnit_organization_keeps_unit",
+        "Organization_requires_unit_active",
+        "OrgUnit_organization_keeps_unit_active",
+        "Attendance_legacy_exemption_guard",
+        "Attendance_work_date_consistency",
+      ]) {
         assert.ok(triggers.includes(name), `missing trigger ${name}`);
       }
     });
@@ -273,10 +288,42 @@ describe("upgrading a legacy installation to the Phase 1 foundation", () => {
       assert.equal(n, 1);
     });
 
+    test("history cannot be re-dated: a historical row's workDate or check-in cannot be changed to another day, and nothing changed", async () => {
+      const before = (await fingerprint()).attendance;
+      // a zone that surely moves the date of this check-in: UTC+14 does when it is 10:00 UTC or later, UTC-11 when it is earlier than 11:00
+      const [row] = await h.sql(
+        `SELECT "id", CASE WHEN "hr_work_date"("checkInAt", 'Pacific/Kiritimati') <> "workDate" THEN 'Pacific/Kiritimati' ELSE 'Pacific/Pago_Pago' END AS "otherZone"
+           FROM "Attendance" WHERE "legacyMultiSessionExempt" LIMIT 1`,
+      );
+      for (const change of [`"workDate" = '2026-12-30'`, `"checkInAt" = '2026-12-30 10:00'`, `"timeZoneSnapshot" = '${row.otherZone}'`]) {
+        const error = await h.failure(h.exec(`UPDATE "Attendance" SET ${change} WHERE "id" = $1`, row.id));
+        assert.equal(error?.code, "23514", change);
+        assert.match(error.message, /workDate must be the date of checkInAt in the time zone of timeZoneSnapshot/);
+      }
+      assert.deepEqual((await fingerprint()).attendance, before, "every historical value is intact");
+    });
+
+    test("the consistency rule closes the dodge: a new session on a historical duplicate day under ANOTHER workDate is refused", async () => {
+      // e1 has nine sessions on D1. A new session CHECKED IN on D1 but dated D4 would not collide with them in the unique index.
+      const error = await h.failure(
+        h.exec(
+          `INSERT INTO "Attendance" ("id", "userId", "workDate", "checkInAt", "checkOutAt", "timeZoneSnapshot", "createdAt")
+           VALUES (gen_random_uuid()::text, $1, $2::date, $3::timestamp, $4::timestamp, 'UTC', $3::timestamp)`,
+          legacy.users.e1,
+          D4,
+          `${D1} 21:00:00`,
+          `${D1} 22:00:00`,
+        ),
+      );
+      assert.equal(error?.code, "23514");
+      const [{ n }] = await h.sql(`SELECT count(*)::int AS n FROM "Attendance" WHERE "userId" = $1`, legacy.users.e1);
+      assert.ok(n >= 9, "no row was added");
+    });
+
     test("the existing one-open-session rule still holds", async () => {
       // e1 already has an open session (2026-12-03): a second OPEN session on another day is refused by its own index.
       const error = await h.failure(
-        h.exec(`INSERT INTO "Attendance" ("id", "userId", "workDate", "checkInAt", "createdAt") VALUES (gen_random_uuid()::text, $1, '2026-12-20', '2026-12-20 09:00', '2026-12-20 09:00')`, legacy.users.e1),
+        h.exec(`INSERT INTO "Attendance" ("id", "userId", "workDate", "checkInAt", "timeZoneSnapshot", "createdAt") VALUES (gen_random_uuid()::text, $1, '2026-12-20', '2026-12-20 09:00', 'UTC', '2026-12-20 09:00')`, legacy.users.e1),
       );
       assert.equal(error?.code, "23505");
       assert.equal(error.key, OPEN_SESSION_KEY);

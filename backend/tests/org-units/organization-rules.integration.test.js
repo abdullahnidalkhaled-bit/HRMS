@@ -163,6 +163,25 @@ describe("org units and Organizations (Phase 1)", () => {
       assert.equal(res.body.error.code, "LAST_ORG_UNIT");
     });
 
+    test("deleting the last ACTIVE unit of an active Organization is a clean 409 LAST_ORG_UNIT (inactive units remain): the database would refuse it too", async () => {
+      const fresh = await h.createOrganization("Organization for the active-unit rule", "Its only active unit");
+      await h.ctx.prisma.orgUnit.create({ data: { name: "Dormant unit", organizationId: fresh.organization.id, isActive: false } });
+      const res = await h.req(admin, "DELETE", `/api/org-units/${fresh.unit.id}`);
+      assert.equal(res.status, 409, JSON.stringify(res.body));
+      assert.equal(res.body.error.code, "LAST_ORG_UNIT");
+      assert.match(res.body.error.message, /active organization must keep at least one active organizational unit/);
+      assert.ok(await row(fresh.unit.id), "the unit stays");
+    });
+
+    test("... but an INACTIVE Organization may lose its last active unit through the API (it keeps another unit row)", async () => {
+      const dormant = await h.createOrganization("Dormant organization", "Its active unit");
+      await h.ctx.prisma.orgUnit.create({ data: { name: "Dormant unit", organizationId: dormant.organization.id, isActive: false } });
+      await h.ctx.prisma.organization.update({ where: { id: dormant.organization.id }, data: { isActive: false } });
+      const res = await h.req(admin, "DELETE", `/api/org-units/${dormant.unit.id}`);
+      assert.equal(res.status, 204, JSON.stringify(res.body));
+      assert.equal(await row(dormant.unit.id), null);
+    });
+
     test("root creation with several Organizations is not supported before Phase 2: a clean 500, nothing is created", async () => {
       const before = await h.ctx.prisma.orgUnit.count();
       const res = await create({ name: "Ambiguous root" });

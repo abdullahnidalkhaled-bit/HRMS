@@ -43,11 +43,13 @@ const alreadyCheckedIn = (details) => new AppError(409, "ALREADY_CHECKED_IN", "Y
 const notCheckedIn = () => new AppError(409, "NOT_CHECKED_IN", "You have no open check-in");
 
 // The day an attendance session belongs to is the calendar day in the COMPANY's time zone (BIZ-2): see the SQL
-// function hr_work_date (migration attendance_user_indexes_and_work_date) and COMPANY_TIMEZONE.
+// function hr_work_date (migration attendance_user_indexes_and_work_date) and COMPANY_TIMEZONE. The zone is stored with the
+// session ("timeZoneSnapshot"): the database checks that workDate really is the date of checkInAt in that zone (trigger
+// "Attendance_work_date_consistency", migration attendance_work_date_consistency).
 async function insertSession(db, userId) {
   const rows = await db.$queryRaw`
-    INSERT INTO "Attendance" ("id", "userId", "checkInAt", "workDate", "createdAt")
-    VALUES (gen_random_uuid()::text, ${userId}, ${NOW}, "hr_work_date"(${NOW}, ${companyTimezone}), ${NOW})
+    INSERT INTO "Attendance" ("id", "userId", "checkInAt", "workDate", "timeZoneSnapshot", "createdAt")
+    VALUES (gen_random_uuid()::text, ${userId}, ${NOW}, "hr_work_date"(${NOW}, ${companyTimezone}), ${companyTimezone}, ${NOW})
     RETURNING ${COLUMNS}`;
   return rows[0];
 }

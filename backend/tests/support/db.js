@@ -1,6 +1,16 @@
 // Harness of the integration tests: the REAL Express app (called through built-in fetch on an ephemeral port), the REAL Prisma
 // client and a REAL PostgreSQL database with the REAL migrations applied by the Prisma CLI (`prisma migrate deploy`).
 //
+// TWO DATABASE ROLES, as in a real deployment:
+//   migration role   TEST_DATABASE_URL. Owns the tables, runs `prisma migrate deploy`, creates and drops the test schemas and
+//                    builds the fixtures (ctx.prisma, h.sql, h.exec: PRIVILEGED).
+//   application role a RESTRICTED role that the application itself connects with (DATABASE_URL of the app under test, ctx.appPrisma,
+//                    h.runtime()). It is given its privileges by the real prisma/db-roles.sql, like in production. It is either
+//                    the role of TEST_APP_DATABASE_URL (an existing restricted role, README "Testing") or, when that is not set,
+//                    a TEMPORARY role this harness creates (needs CREATEROLE: the usual development superuser has it), with a
+//                    random password that is never printed, valid for two hours, and dropped when the test file ends.
+//                    A superuser, or the migration role itself, is never accepted as the application role.
+//
 // Which database: TEST_DATABASE_URL, always explicit. There is no default, so a forgotten variable can never point the tests at
 // something else. Safety rules (the tests apply migrations and empty tables, so a wrong URL would be a disaster):
 //   - the database name must end with "_test";
@@ -96,6 +106,30 @@ function resolveBaseUrl(env = process.env, applications = applicationTargets(env
   }
   // On Windows every NEW connection through the name "localhost" costs about 2 s (measured), which makes timing-sensitive tests
   // flaky. A local PostgreSQL listens on 127.0.0.1, so the address is used; elsewhere the URL is used as given.
+  if (process.platform === "win32" && url.hostname === "localhost") url.hostname = "127.0.0.1";
+  return url;
+}
+
+// The OPTIONAL existing application role of the tests: TEST_APP_DATABASE_URL. It must name the very same test database as
+// TEST_DATABASE_URL (so every safety rule above already holds for it), a DIFFERENT user, and carry a password. Returns the URL, or
+// null when the harness has to create a temporary role. The error never contains the URL.
+function resolveRuntimeUrl(env, base) {
+  const raw = env.TEST_APP_DATABASE_URL;
+  if (!raw) return null;
+  let url;
+  try {
+    url = new URL(raw);
+  } catch {
+    throw new Error("TEST_APP_DATABASE_URL is not a valid PostgreSQL URL (postgresql://user:password@host:port/database)");
+  }
+  if (url.protocol !== "postgresql:" && url.protocol !== "postgres:") throw new Error("TEST_APP_DATABASE_URL must be a postgresql:// URL");
+  if (!sameTarget(url, base)) {
+    throw new Error("Refusing to run: TEST_APP_DATABASE_URL must point at the same test database as TEST_DATABASE_URL (same host, port and database).");
+  }
+  if (decodeURIComponent(url.username) === decodeURIComponent(base.username)) {
+    throw new Error("Refusing to run: TEST_APP_DATABASE_URL uses the same role as TEST_DATABASE_URL. The application role must be a different, restricted role.");
+  }
+  if (!url.username || !url.password) throw new Error("TEST_APP_DATABASE_URL needs a user and a password.");
   if (process.platform === "win32" && url.hostname === "localhost") url.hostname = "127.0.0.1";
   return url;
 }
@@ -209,11 +243,14 @@ async function prepare(options = {}) {
     RATE_LIMIT_USER_PER_MINUTE: "100000",
     // Real scrypt at the production cost takes 200 ms per hash: the tests use a cheap cost so that creating users stays fast.
     PASSWORD_SCRYPT_LOG2_N: "12",
+    // Until the schema is migrated, both are the migration role. Once the application role exists, DATABASE_URL (the connection
+    // of everything that runs the application: the app under test, the seed script in a child process) becomes the
+    // RESTRICTED role; MIGRATE_DATABASE_URL stays the migration role, exactly as in a deployment.
     DATABASE_URL: url.href,
     MIGRATE_DATABASE_URL: url.href,
     ...options.env,
   });
-  ctx.databaseUrl = url.href;
+  ctx.adminUrl = url.href;
   ctx.baseDatabaseUrl = base.href;
 
   if (options.staged) {
@@ -222,15 +259,91 @@ async function prepare(options = {}) {
     applyAllMigrations(); // also what proves the migrations work from scratch
   }
 
-  ctx.prisma = require(path.join(ROOT, "src/config/db"));
+  // PRIVILEGED client: fixtures and assertions. It is NOT the application's client (that one is ctx.appPrisma, restricted).
+  const { PrismaClient } = require("@prisma/client");
+  ctx.prisma = new PrismaClient({ datasources: { db: { url: ctx.adminUrl } } });
+
+  // A staged (upgrade) test migrates step by step and never runs the application: it has no application role.
+  if (!options.staged) await provisionApplicationRole(base);
+
   if (options.app !== false) {
+    process.env.DATABASE_URL = ctx.runtimeUrl; // BEFORE the application loads its client
+    ctx.appPrisma = require(path.join(ROOT, "src/config/db"));
     ctx.createToken = require(path.join(ROOT, "src/utils/token")).createToken;
     ctx.hashPassword = require(path.join(ROOT, "src/utils/password")).hashPassword;
     ctx.app = require(path.join(ROOT, "src/app"));
     ctx.server = http.createServer(ctx.app);
     await new Promise((resolve) => ctx.server.listen(0, "127.0.0.1", resolve));
     ctx.baseUrl = `http://127.0.0.1:${ctx.server.address().port}`;
+  } else if (ctx.runtimeUrl) {
+    process.env.DATABASE_URL = ctx.runtimeUrl; // nothing of the application runs, but a child process must still not get more
   }
+}
+
+// Roles and the privileges on the DATABASE (GRANT CONNECT) live in SHARED catalogs (pg_authid, pg_database) that every test file -
+// a separate process, running in parallel - updates. PostgreSQL does not serialize two updates of the same catalog row: one of them
+// fails with "tuple concurrently updated". Seen for real: a temporary role was left behind because its DROP failed that way. So all
+// of that work (creating and dropping roles, running the grants script) takes ONE advisory lock of the test database.
+const ROLE_WORK_LOCK = 4170217;
+function exclusiveRoleWork(fn, client = ctx.prisma) {
+  return client.$transaction(
+    async (tx) => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(${ROLE_WORK_LOCK})`;
+      return fn(tx);
+    },
+    { timeout: 60_000, maxWait: 60_000 },
+  );
+}
+
+// Gives the application a RESTRICTED role with exactly the privileges of prisma/db-roles.sql (the script of the deployment, run
+// by the migration role on this test schema). Fails closed: a role that is a superuser, or the migration role, is refused.
+async function provisionApplicationRole(base) {
+  const external = resolveRuntimeUrl(process.env, base);
+  let role;
+  let password;
+  if (external) {
+    role = decodeURIComponent(external.username);
+    password = decodeURIComponent(external.password);
+  } else {
+    role = `hr_it_${crypto.randomBytes(5).toString("hex")}`;
+    password = crypto.randomBytes(24).toString("base64url"); // URL-safe: no quote, no character that needs escaping
+  }
+
+  // The deployment's own script, for THIS role, in THIS schema. It verifies the privileges it grants and fails if they differ.
+  const script = fs.readFileSync(path.join(ROOT, "prisma", "db-roles.sql"), "utf8");
+  const expires = new Date(Date.now() + 2 * HOUR).toISOString(); // a role left behind by a crash cannot be used for long
+  // ONE transaction: the role (when temporary), the check that it is restricted, and its privileges. If anything fails, nothing is left.
+  await exclusiveRoleWork(async (tx) => {
+    if (!external) {
+      try {
+        await tx.$executeRawUnsafe(`CREATE ROLE "${role}" LOGIN PASSWORD '${password}' NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS VALID UNTIL '${expires}'`);
+      } catch {
+        throw new Error(
+          [
+            "The integration tests need a RESTRICTED application role and could not create a temporary one:",
+            "  the role of TEST_DATABASE_URL lacks CREATEROLE. Either use a role that has it for TEST_DATABASE_URL (the usual development",
+            "  superuser does), or create a restricted role once and give its URL in TEST_APP_DATABASE_URL (README, \"Testing\").",
+            "  The tests never fall back to running the application as the migration role or as a superuser.",
+          ].join("\n"),
+        );
+      }
+    }
+    const [{ powerful }] = await tx.$queryRaw`
+      SELECT coalesce(bool_or(rolsuper OR rolcreatedb OR rolcreaterole OR rolreplication OR rolbypassrls), false) AS powerful
+        FROM pg_roles WHERE rolname = ${role}`;
+    if (powerful) throw new Error("Refusing to run: the application role of the tests has superuser, CREATEDB, CREATEROLE, REPLICATION or BYPASSRLS.");
+    await tx.$queryRaw`SELECT set_config('hr.app_role', ${role}, true)`;
+    await tx.$executeRawUnsafe(script);
+  });
+  if (!external) ctx.temporaryRole = role; // it exists only now that the transaction committed
+
+  const runtime = new URL(base);
+  runtime.username = role;
+  runtime.password = password;
+  runtime.searchParams.set("schema", ctx.schema);
+  runtime.searchParams.set("connection_limit", "10");
+  ctx.runtimeRole = role;
+  ctx.runtimeUrl = runtime.href;
 }
 
 // If preparing fails half way (migration error, client not generated...), the schema that was already created is removed, so a
@@ -260,15 +373,58 @@ async function dropSchema() {
   });
 }
 
+// The temporary application role (not an existing one from TEST_APP_DATABASE_URL, which is never touched) goes away with the test:
+// its privileges in the test database first (DROP OWNED), then the role. Best effort: a leftover role expires on its own.
+async function dropTemporaryRole() {
+  if (!ctx.temporaryRole || !ctx.prisma) return;
+  const role = `"${ctx.temporaryRole}"`;
+  try {
+    await exclusiveRoleWork(async (tx) => {
+      await tx.$executeRawUnsafe(`DROP OWNED BY ${role}`);
+      await tx.$executeRawUnsafe(`DROP ROLE IF EXISTS ${role}`);
+    });
+    ctx.temporaryRole = undefined;
+  } catch (err) {
+    // The role has VALID UNTIL two hours after its creation, so a leftover cannot be used for long - but it is reported, not hidden.
+    process.stderr.write(`harness: could not drop the temporary role ${ctx.temporaryRole}: ${String(err.meta?.message ?? err.message).split("\n")[0]}\n`);
+  }
+}
+
 async function stop() {
   if (ctx.server) await new Promise((resolve) => ctx.server.close(resolve));
   ctx.server = undefined;
   try {
     await dropSchema();
   } finally {
+    // Every connection of the restricted role is closed before the role is dropped.
+    for (const client of [ctx.appPrisma, ...(ctx.extraClients ?? [])]) if (client) await client.$disconnect().catch(() => {});
+    ctx.extraClients = [];
+    await dropTemporaryRole();
     if (ctx.prisma) await ctx.prisma.$disconnect();
     if (ctx.staged) ctx.staged.dispose();
   }
+}
+
+// A NEW client with its own connection pool, connected as the RESTRICTED application role (never the migration role). Tests that
+// need real concurrency open several: every client is a separate database connection.
+function runtimeClient() {
+  if (!ctx.runtimeUrl) throw new Error("This test has no application role (staged tests never run the application)");
+  const { PrismaClient } = require("@prisma/client");
+  const client = new PrismaClient({ datasources: { db: { url: ctx.runtimeUrl } } });
+  (ctx.extraClients ??= []).push(client);
+  return client;
+}
+
+// What the test connections really are, asked of PostgreSQL itself (SELECT version(), current_user ...), for the test report.
+async function environment() {
+  const [admin] = await ctx.prisma.$queryRaw`
+    SELECT version() AS version, current_setting('server_version_num')::int AS "versionNum", current_user AS "migrationRole",
+           current_database() AS database, (SELECT rolsuper FROM pg_roles WHERE rolname = current_user) AS "migrationRoleIsSuperuser"`;
+  const client = runtimeClient();
+  const [app] = await client.$queryRaw`
+    SELECT current_user AS "applicationRole", current_database() AS database, version() AS version,
+           (SELECT rolsuper OR rolcreatedb OR rolcreaterole OR rolreplication OR rolbypassrls FROM pg_roles WHERE rolname = current_user) AS "applicationRoleIsPowerful"`;
+  return { ...admin, ...app, temporaryApplicationRole: Boolean(ctx.temporaryRole) };
 }
 
 // Empties every table of this test's schema (never another schema: the connection's search_path is the test schema).
@@ -374,6 +530,7 @@ async function seedSession(user, { checkedInHoursAgo, workedHours = null, autoCl
     data: {
       userId: user.id,
       workDate: startOfUtcDay(checkInAt),
+      timeZoneSnapshot: "UTC", // the test application runs with the default business time zone (COMPANY_TIMEZONE is unset)
       checkInAt,
       checkOutAt: workedHours === null ? null : new Date(checkInAt.getTime() + workedHours * HOUR),
       autoClosed,
@@ -431,11 +588,15 @@ module.exports = {
   HOUR,
   JWT_SECRET,
   resolveBaseUrl,
+  resolveRuntimeUrl,
   applicationTargets,
   sameTarget,
   migrationNames,
   start,
   stop,
+  runtimeClient,
+  environment,
+  exclusiveRoleWork,
   reset,
   sql,
   exec,

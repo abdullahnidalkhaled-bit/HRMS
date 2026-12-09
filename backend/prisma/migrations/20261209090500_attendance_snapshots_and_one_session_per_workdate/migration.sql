@@ -5,13 +5,19 @@
 --   "orgUnitId"           the unit at check-in. UNKNOWN for historical rows: the database has no reliable record of which unit
 --                         an employee belonged to on a past day, so it stays NULL instead of being filled with the CURRENT unit.
 --   "timeZoneSnapshot"    the IANA time zone used to compute "workDate".
--- They stay NULLABLE in this phase because the unchanged service still inserts rows without them. Phase 5 makes the service fill
--- them, and can then make "organizationId" and "timeZoneSnapshot" NOT NULL (every historical row is backfilled below); only
--- "orgUnitId" keeps a legitimate historical NULL. Making the snapshots immutable is also a Phase 5 task.
+-- They stay NULLABLE in THIS migration because the service still inserted rows without them when it was written. (Later, the
+-- migration attendance_work_date_consistency makes "timeZoneSnapshot" NOT NULL, and the service writes it with every new session;
+-- Phase 5 fills "organizationId" and can make it NOT NULL too, since every historical row is backfilled below.) Only "orgUnitId"
+-- keeps a legitimate historical NULL. Making the snapshots immutable is also a Phase 5 task.
 --   Backfill: "organizationId" = the employee's Organization (the single default one for the existing installation).
---   "timeZoneSnapshot" = 'UTC'. Basis: the installation's COMPANY_TIMEZONE is UTC, and this migration VERIFIES it against the
---   data: if any existing "workDate" differs from the UTC date of its "checkInAt", the history was NOT computed in UTC and the
---   migration stops (it never guesses a time zone). "workDate" itself is never recalculated.
+--   "timeZoneSnapshot" = 'UTC' for every historical row. This is EVIDENCE, NOT PROOF. Historical UTC is strongly supported by the
+--   available source code, configuration and data (the first versions of the attendance service computed the work date with
+--   startOfUtcDay(); the later database function defaults to COMPANY_TIMEZONE = UTC, which the installation's configuration also
+--   states; every stored "workDate" is the UTC date of its check-in), but it cannot be conclusively proven for every historical
+--   record: the process environment at the time of each write is unavailable, and the stored values alone cannot tell UTC from a
+--   zone between UTC+0 and UTC+3. What this migration VERIFIES is CONSISTENCY WITH UTC, nothing more: if any existing "workDate"
+--   differs from the UTC date of its "checkInAt", the history cannot have been computed in UTC and the migration stops (it never
+--   guesses a time zone). "workDate" itself is never recalculated, and no snapshot is ever rewritten by a later migration.
 --
 -- ONE SESSION PER USER PER WORK DATE (approved policy): a user cannot get a second session for a work date, even when the first
 -- one is closed or was closed automatically. A UNIQUE index enforces it for every row that is not marked as legacy:

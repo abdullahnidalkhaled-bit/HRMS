@@ -1,0 +1,357 @@
+// What the application can and cannot do as its RESTRICTED database role (the role of DATABASE_URL), against a real PostgreSQL whose
+// privileges were set by the real prisma/db-roles.sql. The migration role (TEST_DATABASE_URL) owns the tables and builds fixtures;
+// everything under test below is executed by the application role through its own connection (h.runtimeClient()).
+//
+// A denied statement is never accepted as "denied" on its own: each denial says WHERE it came from. "permission denied for ..." is
+// the privilege rule; "AuditLog is append-only" is the trigger. Both are SQLSTATE 42501, so the code alone proves nothing.
+// Needs TEST_DATABASE_URL (see README, "Testing").
+const { describe, test, before, after } = require("node:test");
+const assert = require("node:assert/strict");
+const { spawnSync } = require("node:child_process");
+const crypto = require("node:crypto");
+const path = require("node:path");
+const h = require("../support/db");
+
+const PRIVILEGES = ["SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER"];
+// The permission model, written down independently of the script that applies it (prisma/db-roles.sql). A table that is not
+// listed must have NO privilege: adding a table to the schema without deciding its permissions fails the test below.
+const MODEL = {
+  Attendance: ["SELECT", "INSERT", "UPDATE"],
+  AuditLog: ["SELECT", "INSERT"],
+  OrgUnit: ["SELECT", "INSERT", "UPDATE", "DELETE"],
+  Organization: ["SELECT", "INSERT", "UPDATE"],
+  PasswordResetToken: ["SELECT", "INSERT", "UPDATE", "DELETE"],
+  User: ["SELECT", "INSERT", "UPDATE"],
+  _prisma_migrations: [],
+};
+
+const PRIVILEGE_DENIED = /permission denied for (table|schema|database)|must be owner of/i;
+const TRIGGER_DENIED = /AuditLog is append-only: (UPDATE|DELETE) is not allowed/;
+const id = (prefix) => `${prefix}-${crypto.randomUUID()}`;
+
+describe("the application runs as a restricted database role", () => {
+  let rt;
+  let role;
+
+  before(async () => {
+    await h.start(); // the real application too: it runs as the same restricted role
+    rt = h.runtimeClient();
+    role = h.ctx.runtimeRole;
+  });
+  after(() => h.stop());
+
+  describe("the two roles", () => {
+    test("the migration role and the application role are different roles, and the application role is not powerful", async (t) => {
+      const facts = await h.environment();
+      t.diagnostic(`PostgreSQL: ${facts.version}`);
+      t.diagnostic(`migration role: ${facts.migrationRole} (superuser: ${facts.migrationRoleIsSuperuser}) | application role: ${facts.applicationRole} (temporary: ${facts.temporaryApplicationRole}) | database: ${facts.database}`);
+      assert.notEqual(facts.applicationRole, facts.migrationRole);
+      assert.equal(facts.applicationRole, role);
+      assert.equal(facts.applicationRoleIsPowerful, false, "no superuser, CREATEDB, CREATEROLE, REPLICATION or BYPASSRLS");
+      assert.match(facts.database, /_test$/);
+    });
+
+    test("the application's OWN client (the one the HTTP app uses) connects as the application role", async () => {
+      const [row] = await h.ctx.appPrisma.$queryRaw`SELECT current_user AS "user"`;
+      assert.equal(row.user, role);
+    });
+
+    test("the application role owns nothing in the schema and is a member of no other role", async () => {
+      const [row] = await h.sql(
+        `SELECT (SELECT count(*)::int FROM pg_class WHERE relnamespace = current_schema()::regnamespace AND relowner = r.oid) AS owned,
+                (SELECT count(*)::int FROM pg_auth_members WHERE member = r.oid) AS memberships
+           FROM pg_roles r WHERE r.rolname = $1`,
+        role,
+      );
+      assert.deepEqual({ ...row }, { owned: 0, memberships: 0 });
+    });
+
+    test("its timeouts are set for THIS database only, and the migration role is not limited", async () => {
+      const settings = await h.sql(
+        `SELECT s.setconfig::text AS config, s.setdatabase <> 0 AS "forThisDatabaseOnly"
+           FROM pg_db_role_setting s WHERE s.setrole = (SELECT oid FROM pg_roles WHERE rolname = $1)`,
+        role,
+      );
+      assert.equal(settings.length, 1);
+      assert.equal(settings[0].forThisDatabaseOnly, true, "a role setting without IN DATABASE would follow the role into every database");
+      assert.match(settings[0].config, /statement_timeout=5s/);
+      assert.match(settings[0].config, /lock_timeout=3s/);
+      assert.match(settings[0].config, /idle_in_transaction_session_timeout=10s/);
+
+      const [app] = await rt.$queryRaw`SELECT current_setting('statement_timeout') AS st, current_setting('lock_timeout') AS lt, current_setting('idle_in_transaction_session_timeout') AS it`;
+      assert.deepEqual({ ...app }, { st: "5s", lt: "3s", it: "10s" }, "as the application role connects, the timeouts are in force");
+      const [admin] = await h.ctx.prisma.$queryRaw`SELECT current_setting('statement_timeout') AS st, current_setting('lock_timeout') AS lt`;
+      assert.deepEqual({ ...admin }, { st: "0", lt: "0" }, "the migration role has no timeout");
+    });
+  });
+
+  describe("the permission model: what the role may do to each table", () => {
+    test("every table of the schema is in the model, and the role has EXACTLY the modelled privileges on it (nothing more, nothing less)", async () => {
+      const rows = await h.sql(
+        `SELECT c.relname AS "table", p.privilege, has_table_privilege($1, c.oid, p.privilege) AS granted
+           FROM pg_class c CROSS JOIN (VALUES ${PRIVILEGES.map((p) => `('${p}')`).join(", ")}) AS p(privilege)
+          WHERE c.relnamespace = current_schema()::regnamespace AND c.relkind IN ('r', 'p') ORDER BY 1, 2`,
+        role,
+      );
+      const tables = [...new Set(rows.map((r) => r.table))].sort();
+      assert.deepEqual(tables, Object.keys(MODEL).sort(), "a new table needs an entry in the model (and in prisma/db-roles.sql)");
+      for (const row of rows) {
+        assert.equal(row.granted, MODEL[row.table].includes(row.privilege), `${row.table}: ${row.privilege} should be ${MODEL[row.table].includes(row.privilege) ? "granted" : "denied"}`);
+      }
+    });
+
+    test("no column-level privilege adds anything, no sequence is reachable, and the role cannot create objects in the schema", async () => {
+      const [columns] = await h.sql(`SELECT count(*)::int AS n FROM information_schema.column_privileges WHERE grantee = $1 AND table_schema = current_schema() AND table_name = '_prisma_migrations'`, role);
+      assert.equal(columns.n, 0);
+      const [schema] = await h.sql(`SELECT has_schema_privilege($1, current_schema(), 'USAGE') AS usage, has_schema_privilege($1, current_schema(), 'CREATE') AS "create"`, role);
+      assert.deepEqual({ ...schema }, { usage: true, create: false });
+      const [database] = await h.sql(`SELECT has_database_privilege($1, current_database(), 'CONNECT') AS connect, has_database_privilege($1, current_database(), 'CREATE') AS "create"`, role);
+      assert.deepEqual({ ...database }, { connect: true, create: false }, "it cannot create schemas either");
+    });
+
+    test("default privileges would hand the role NO future table", async () => {
+      const rows = await h.sql(`SELECT defaclobjtype::text AS kind FROM pg_default_acl WHERE defaclnamespace = current_schema()::regnamespace AND defaclacl::text LIKE '%' || $1 || '=%'`, role);
+      assert.deepEqual(rows, []);
+    });
+  });
+
+  describe("1-6. ordinary operations work for the application role", () => {
+    let org;
+    let unit;
+    let employee;
+
+    before(async () => {
+      ({ organization: org, unit } = await h.createOrganization("Role test organization", "Role test unit"));
+      employee = await h.createUser("EMPLOYEE", unit.id);
+    });
+
+    test("1. reads: every table that the application reads (the model API too: the Prisma client of the application)", async () => {
+      for (const table of ["User", "OrgUnit", "Organization", "Attendance", "AuditLog", "PasswordResetToken"]) {
+        assert.equal(await h.failure(rt.$queryRawUnsafe(`SELECT count(*) FROM "${table}"`)), null, table);
+      }
+      assert.ok((await h.ctx.appPrisma.organization.findMany()).length >= 1);
+    });
+
+    test("2. Organization: read, create (with its first unit), update and rename; never delete", async () => {
+      const orgId = id("org");
+      await rt.$transaction(async (tx) => {
+        await tx.$executeRawUnsafe(`INSERT INTO "Organization" ("id", "name", "updatedAt") VALUES ($1, 'Created by the application', now())`, orgId);
+        await tx.$executeRawUnsafe(`INSERT INTO "OrgUnit" ("id", "name", "organizationId", "updatedAt") VALUES ($1, 'First', $2, now())`, id("u"), orgId);
+      });
+      assert.equal(await h.failure(rt.$executeRawUnsafe(`UPDATE "Organization" SET "name" = 'Renamed by the application' WHERE "id" = $1`, orgId)), null);
+      const denied = await h.failure(rt.$executeRawUnsafe(`DELETE FROM "Organization" WHERE "id" = $1`, orgId));
+      assert.equal(denied?.code, "42501");
+      assert.match(denied.message, PRIVILEGE_DENIED);
+    });
+
+    test("3. Units: create, rename, move, delete an empty one", async () => {
+      const unitId = id("u");
+      assert.equal(await h.failure(rt.$executeRawUnsafe(`INSERT INTO "OrgUnit" ("id", "name", "organizationId", "updatedAt") VALUES ($1, 'Second', $2, now())`, unitId, org.id)), null);
+      assert.equal(await h.failure(rt.$executeRawUnsafe(`UPDATE "OrgUnit" SET "name" = 'Second renamed', "parentId" = $2 WHERE "id" = $1`, unitId, unit.id)), null);
+      assert.equal(await h.failure(rt.$executeRawUnsafe(`DELETE FROM "OrgUnit" WHERE "id" = $1`, unitId)), null);
+    });
+
+    test("4. Users: create and update; never delete", async () => {
+      const userId = id("user");
+      assert.equal(
+        await h.failure(
+          rt.$executeRawUnsafe(
+            `INSERT INTO "User" ("id", "name", "email", "passwordHash", "role", "organizationId", "orgUnitId", "updatedAt") VALUES ($1, 'New user', $2, 'x', 'EMPLOYEE', $3, $4, now())`,
+            userId,
+            `${userId}@hr.test`,
+            org.id,
+            unit.id,
+          ),
+        ),
+        null,
+      );
+      assert.equal(await h.failure(rt.$executeRawUnsafe(`UPDATE "User" SET "name" = 'Renamed', "tokenVersion" = "tokenVersion" + 1 WHERE "id" = $1`, userId)), null);
+      const denied = await h.failure(rt.$executeRawUnsafe(`DELETE FROM "User" WHERE "id" = $1`, userId));
+      assert.equal(denied?.code, "42501");
+      assert.match(denied.message, PRIVILEGE_DENIED);
+    });
+
+    test("5. Attendance: check in, close and correct a session; never delete one", async () => {
+      const sessionId = id("att");
+      assert.equal(
+        await h.failure(
+          rt.$executeRawUnsafe(
+            `INSERT INTO "Attendance" ("id", "userId", "workDate", "checkInAt", "timeZoneSnapshot") VALUES ($1, $2, '2026-12-10', '2026-12-10 08:00', 'UTC')`,
+            sessionId,
+            employee.id,
+          ),
+        ),
+        null,
+      );
+      assert.equal(await h.failure(rt.$executeRawUnsafe(`UPDATE "Attendance" SET "checkOutAt" = '2026-12-10 16:00', "autoClosed" = true, "correctedAt" = now() WHERE "id" = $1`, sessionId)), null);
+      const denied = await h.failure(rt.$executeRawUnsafe(`DELETE FROM "Attendance" WHERE "id" = $1`, sessionId));
+      assert.equal(denied?.code, "42501");
+      assert.match(denied.message, PRIVILEGE_DENIED);
+    });
+
+    test("6. password reset tokens: create, mark used, clean up", async () => {
+      const tokenId = id("tok");
+      await rt.$executeRawUnsafe(`INSERT INTO "PasswordResetToken" ("id", "userId", "tokenHash", "expiresAt") VALUES ($1, $2, $3, now() + interval '1 hour')`, tokenId, employee.id, id("hash"));
+      assert.equal(await h.failure(rt.$executeRawUnsafe(`UPDATE "PasswordResetToken" SET "usedAt" = now() WHERE "id" = $1`, tokenId)), null);
+      assert.equal(await h.failure(rt.$executeRawUnsafe(`DELETE FROM "PasswordResetToken" WHERE "id" = $1`, tokenId)), null);
+    });
+  });
+
+  describe("6-8. AuditLog: the privilege rule AND the trigger, each proven on its own", () => {
+    let auditId;
+
+    before(async () => {
+      auditId = id("audit");
+      assert.equal(await h.failure(rt.$executeRawUnsafe(`INSERT INTO "AuditLog" ("id", "action", "entity", "entityId") VALUES ($1, 'TEST_ACTION', 'Test', 'entity-1')`, auditId)), null, "the application can APPEND");
+    });
+    const original = async () => (await h.sql(`SELECT "action", "entity", "entityId", "createdAt"::text AS "createdAt" FROM "AuditLog" WHERE "id" = $1`, auditId))[0];
+
+    test("the application can read what it appended", async () => {
+      assert.equal((await rt.$queryRawUnsafe(`SELECT "action" FROM "AuditLog" WHERE "id" = $1`, auditId))[0].action, "TEST_ACTION");
+    });
+
+    test("7-8. UPDATE and DELETE are denied by the PRIVILEGE RULE (SQLSTATE 42501, 'permission denied'), not by the trigger", async () => {
+      const before = await original();
+      for (const [label, statement] of [
+        ["UPDATE", `UPDATE "AuditLog" SET "action" = 'TAMPERED' WHERE "id" = $1`],
+        ["DELETE", `DELETE FROM "AuditLog" WHERE "id" = $1`],
+      ]) {
+        const error = await h.failure(rt.$executeRawUnsafe(statement, auditId));
+        assert.equal(error?.code, "42501", label);
+        assert.match(error.message, /permission denied for table/i, `${label} is refused before any row is touched`);
+        assert.doesNotMatch(error.message, /append-only/, `${label}: the trigger never ran`);
+      }
+      const truncate = await h.failure(rt.$executeRawUnsafe(`TRUNCATE "AuditLog"`));
+      assert.equal(truncate?.code, "42501");
+      assert.match(truncate.message, /permission denied/i);
+      assert.deepEqual(await original(), before, "the row is unchanged");
+    });
+
+    test("the TRIGGER holds on its own: even a role that was granted UPDATE and DELETE (the drift of an old database) is refused by it", async () => {
+      await h.exec(`GRANT UPDATE, DELETE ON "AuditLog" TO "${role}"`);
+      try {
+        const before = await original();
+        for (const [label, statement] of [
+          ["UPDATE", `UPDATE "AuditLog" SET "action" = 'TAMPERED' WHERE "id" = $1`],
+          ["DELETE", `DELETE FROM "AuditLog" WHERE "id" = $1`],
+        ]) {
+          const error = await h.failure(rt.$executeRawUnsafe(statement, auditId));
+          assert.equal(error?.code, "42501", label);
+          assert.match(error.message, TRIGGER_DENIED, `${label} reached the row and was stopped by the trigger`);
+          assert.doesNotMatch(error.message, /permission denied/i);
+        }
+        assert.deepEqual(await original(), before, "the row is unchanged");
+      } finally {
+        await h.exec(`REVOKE UPDATE, DELETE ON "AuditLog" FROM "${role}"`);
+      }
+    });
+
+    test("... and the OWNER (the migration role, a superuser here) is refused by the trigger too", async () => {
+      const before = await original();
+      for (const statement of [`UPDATE "AuditLog" SET "action" = 'TAMPERED' WHERE "id" = $1`, `DELETE FROM "AuditLog" WHERE "id" = $1`]) {
+        const error = await h.failure(h.exec(statement, auditId));
+        assert.equal(error?.code, "42501");
+        assert.match(error.message, TRIGGER_DENIED);
+      }
+      assert.deepEqual(await original(), before);
+    });
+
+    test("the trigger is attached to AuditLog, enabled for every session (origin), and the application role cannot switch it off", async () => {
+      const [trigger] = await h.sql(`SELECT t.tgenabled::text AS enabled, pg_get_triggerdef(t.oid) AS def FROM pg_trigger t WHERE t.tgrelid = '"AuditLog"'::regclass AND t.tgname = 'AuditLog_append_only'`);
+      assert.equal(trigger.enabled, "O");
+      assert.match(trigger.def, /BEFORE DELETE OR UPDATE ON .*"AuditLog" FOR EACH ROW EXECUTE FUNCTION audit_log_is_append_only\(\)/);
+      for (const statement of [
+        `ALTER TABLE "AuditLog" DISABLE TRIGGER "AuditLog_append_only"`,
+        `DROP TRIGGER "AuditLog_append_only" ON "AuditLog"`,
+        `SET session_replication_role = replica`,
+      ]) {
+        const error = await h.failure(rt.$executeRawUnsafe(statement));
+        assert.equal(error?.code, "42501", statement);
+      }
+    });
+  });
+
+  describe("9. the migration metadata is invisible to the application", () => {
+    for (const statement of [
+      `SELECT * FROM "_prisma_migrations"`,
+      `INSERT INTO "_prisma_migrations" ("id", "checksum", "migration_name", "started_at", "applied_steps_count") VALUES ('x', 'x', 'x', now(), 0)`,
+      `UPDATE "_prisma_migrations" SET "applied_steps_count" = 0`,
+      `DELETE FROM "_prisma_migrations"`,
+    ]) {
+      test(statement.slice(0, 40), async () => {
+        const error = await h.failure(rt.$executeRawUnsafe(statement));
+        assert.equal(error?.code, "42501");
+        assert.match(error.message, /permission denied for table/i);
+      });
+    }
+  });
+
+  describe("10. the application role can neither change the schema nor run migrations", () => {
+    for (const statement of [
+      `CREATE TABLE "Evil" ("id" integer)`,
+      `CREATE FUNCTION evil() RETURNS integer LANGUAGE sql AS 'SELECT 1'`,
+      `ALTER TABLE "User" ADD COLUMN "evil" integer`,
+      `ALTER TABLE "Attendance" DROP COLUMN "workDate"`,
+      `DROP TABLE "PasswordResetToken"`,
+      `DROP INDEX "Attendance_one_session_per_workdate"`,
+      `ALTER TYPE "Role" ADD VALUE 'EVIL'`,
+      `CREATE TRIGGER evil BEFORE INSERT ON "User" FOR EACH ROW EXECUTE FUNCTION audit_log_is_append_only()`,
+      `ALTER TABLE "Attendance" DISABLE TRIGGER "Attendance_work_date_consistency"`,
+      `DROP TRIGGER "Attendance_legacy_exemption_guard" ON "Attendance"`,
+      `DROP TRIGGER "OrgUnit_organization_keeps_unit_active" ON "OrgUnit"`,
+    ]) {
+      test(statement.slice(0, 70), async () => {
+        const error = await h.failure(rt.$executeRawUnsafe(statement));
+        assert.equal(error?.code, "42501");
+        assert.match(error.message, PRIVILEGE_DENIED);
+      });
+    }
+
+    test("`prisma migrate deploy` with the application role fails, and creates nothing", async () => {
+      const url = new URL(h.ctx.runtimeUrl);
+      const schema = `denied_${crypto.randomBytes(3).toString("hex")}`;
+      url.searchParams.set("schema", schema);
+      const cli = path.join(h.ROOT, "node_modules", "prisma", "build", "index.js");
+      const result = spawnSync(process.execPath, [cli, "migrate", "deploy"], {
+        cwd: h.ROOT,
+        env: { ...process.env, DATABASE_URL: url.href, MIGRATE_DATABASE_URL: url.href },
+        encoding: "utf8",
+        timeout: 120_000,
+      });
+      assert.notEqual(result.status, 0, "the migration run was refused");
+      assert.match(`${result.stdout}\n${result.stderr}`, /denied|permission/i);
+      const [{ n }] = await h.sql(`SELECT count(*)::int AS n FROM pg_namespace WHERE nspname = $1`, schema);
+      assert.equal(n, 0, "no schema was created");
+    });
+  });
+
+  describe("11-12. the Organization row lock of the unit triggers works, and needs exactly the UPDATE privilege", () => {
+    test("11. the application role can lock an Organization row (SELECT ... FOR NO KEY UPDATE) inside a transaction", async () => {
+      const { organization } = await h.createOrganization("Lock test", "Lock unit");
+      const rows = await rt.$transaction((tx) => tx.$queryRawUnsafe(`SELECT "id" FROM "Organization" WHERE "id" = $1 FOR NO KEY UPDATE`, organization.id));
+      assert.equal(rows.length, 1);
+    });
+
+    test("12. the unit triggers (they take that lock as the invoker) work for the application role: delete one of two units", async () => {
+      const { organization, unit } = await h.createOrganization("Trigger test", "First");
+      await h.createOrgUnit({ organizationId: organization.id, name: "Second" });
+      assert.equal(await h.failure(rt.$executeRawUnsafe(`DELETE FROM "OrgUnit" WHERE "id" = $1`, unit.id)), null);
+    });
+
+    test("the documented claim is TRUE: without UPDATE on Organization the lock - and so every unit change - is refused (and the privilege is restored)", async () => {
+      const { organization, unit } = await h.createOrganization("Claim test", "First");
+      await h.createOrgUnit({ organizationId: organization.id, name: "Second" });
+      await h.exec(`REVOKE UPDATE ON "Organization" FROM "${role}"`);
+      try {
+        const lock = await h.failure(rt.$transaction((tx) => tx.$queryRawUnsafe(`SELECT "id" FROM "Organization" WHERE "id" = $1 FOR NO KEY UPDATE`, organization.id)));
+        assert.match(lock?.message ?? "", /permission denied for table/i);
+        const trigger = await h.failure(rt.$executeRawUnsafe(`DELETE FROM "OrgUnit" WHERE "id" = $1`, unit.id));
+        assert.equal(trigger?.code, "42501", "the trigger could not take its lock");
+        assert.equal((await h.sql(`SELECT count(*)::int AS n FROM "OrgUnit" WHERE "organizationId" = $1`, organization.id))[0].n, 2, "so nothing was deleted");
+      } finally {
+        await h.exec(`GRANT UPDATE ON "Organization" TO "${role}"`);
+      }
+      assert.equal(await h.failure(rt.$executeRawUnsafe(`DELETE FROM "OrgUnit" WHERE "id" = $1`, unit.id)), null, "restored: it works again");
+    });
+  });
+});

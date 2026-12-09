@@ -1,0 +1,132 @@
+-- The complete permission model of the APPLICATION database role (least privilege). One statement, safe to run again.
+--
+-- WHO RUNS WHAT
+--   migration role   owns the tables and runs `prisma migrate deploy` (MIGRATE_DATABASE_URL). A superuser in development.
+--   application role connects as DATABASE_URL and runs every request. It owns nothing, cannot create objects, cannot run
+--                    migrations and has only the privileges listed below. Default name: hr_app.
+--
+-- WHEN: after every `prisma migrate deploy` (a new table is invisible to the application role until this has run: that is
+-- intentional, nothing depends on default privileges), as the migration role (it needs to be able to GRANT and to ALTER ROLE):
+--
+--   npx prisma db execute --file prisma/db-roles.sql          # role hr_app, in the database of MIGRATE_DATABASE_URL
+--   PGOPTIONS="-c hr.app_role=my_role" psql "$MIGRATE_DATABASE_URL" -v ON_ERROR_STOP=1 -f prisma/db-roles.sql    # another name
+--
+-- The role itself is created ONCE by an administrator, with a password that is never written in a file (README, "Database roles"):
+--   CREATE ROLE hr_app LOGIN PASSWORD '...' NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;
+--
+-- WHAT IT DOES, in this order, and stops with a clear error (changing nothing: it is one transaction) when a check fails:
+--   1. the role exists, is not a superuser, cannot create databases or roles, cannot bypass row security, is not the role that runs
+--      this script, and owns nothing in this schema;
+--   2. it takes away EVERY privilege the role has on the tables and sequences of the schema, and every default privilege that
+--      would hand it future tables, then grants exactly the model below: connect to this database, use (never create in) the schema;
+--   3. it sets the timeouts of the role for THIS database only (justification below);
+--   4. it checks the result: the privileges the role really has on every table (including those it would inherit from another
+--      role, or through column privileges) must be exactly the model. A table that is not in the model must have none.
+--
+-- THE MODEL (what the code really does; see src/modules and prisma/seed.js)
+--   "User"                SELECT, INSERT, UPDATE           users are deactivated, never deleted
+--   "OrgUnit"             SELECT, INSERT, UPDATE, DELETE   the unit API still deletes empty units (Phase 3 replaces deletion by
+--                                                          deactivation; then DELETE is withdrawn here)
+--   "Organization"        SELECT, INSERT, UPDATE           INSERT: the first-run seed (and Organization creation later).
+--                                                          UPDATE: needed for SELECT ... FOR NO KEY UPDATE, the row lock taken by
+--                                                          the "at least one (active) unit" triggers. Never DELETE: deactivated.
+--   "Attendance"          SELECT, INSERT, UPDATE           attendance history is never deleted
+--   "AuditLog"            SELECT, INSERT                   APPEND-ONLY: no UPDATE, no DELETE, no TRUNCATE. The trigger
+--                                                          "AuditLog_append_only" refuses them for everybody as well; both stay.
+--   "PasswordResetToken"  SELECT, INSERT, UPDATE, DELETE   created, marked used, cleaned up
+--   "_prisma_migrations"  nothing                          the application never reads or writes the migration history
+--   everything else       nothing                          including TRUNCATE, REFERENCES and TRIGGER on every table
+--
+-- TIMEOUTS (set for the role in this database only; the migration role is not limited)
+--   statement_timeout                    5 s   no request statement runs longer: the slowest are the user search (trigram index)
+--                                              and the cleanup job, which works in batches of 500 for exactly this reason. It is also
+--                                              the default timeout of a Prisma interactive transaction.
+--   lock_timeout                         3 s   waiting for a lock (the hierarchy and administrator locks, the Organization row lock)
+--                                              normally takes milliseconds; a longer wait means a stuck holder, and failing fast
+--                                              is better than piling up requests.
+--   idle_in_transaction_session_timeout  10 s  a transaction left open by a crashed or stuck client would hold locks; Prisma's own
+--                                              limit is 5 s, so this only catches what that missed.
+-- These were the values of the earlier role script (removed in cleanup 7/8); they were re-assessed against the current code and kept.
+--
+-- Nothing is granted to PUBLIC or to any other role, and no other role is changed.
+DO $roles$
+DECLARE
+  app_role   text := coalesce(nullif(current_setting('hr.app_role', true), ''), 'hr_app');
+  db         text := current_database();
+  target     text := current_schema();
+  model      jsonb := '{
+    "User":               "SELECT, INSERT, UPDATE",
+    "OrgUnit":            "SELECT, INSERT, UPDATE, DELETE",
+    "Organization":       "SELECT, INSERT, UPDATE",
+    "Attendance":         "SELECT, INSERT, UPDATE",
+    "AuditLog":           "SELECT, INSERT",
+    "PasswordResetToken": "SELECT, INSERT, UPDATE, DELETE"
+  }';
+  app_oid    oid;
+  model_row  record;
+  rel        record;
+  allowed    text[];
+  privilege  text;
+  actual     boolean;
+BEGIN
+  IF target IS NULL THEN
+    RAISE EXCEPTION 'No schema to grant on: the search_path of this connection is empty';
+  END IF;
+
+  -- 1. the role
+  SELECT oid INTO app_oid FROM pg_roles WHERE rolname = app_role;
+  IF app_oid IS NULL THEN
+    RAISE EXCEPTION 'Role "%" does not exist. Create it first (README, "Database roles"); this script never creates a role or a password.', app_role;
+  END IF;
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE oid = app_oid AND (rolsuper OR rolcreatedb OR rolcreaterole OR rolreplication OR rolbypassrls)) THEN
+    RAISE EXCEPTION 'Role "%" is not restricted (superuser, CREATEDB, CREATEROLE, REPLICATION or BYPASSRLS). The application must not use such a role.', app_role;
+  END IF;
+  IF app_role = current_user THEN
+    RAISE EXCEPTION 'Role "%" is the role running this script. The application role and the migration role must be different roles.', app_role;
+  END IF;
+  IF EXISTS (SELECT 1 FROM pg_class c WHERE c.relnamespace = to_regnamespace(quote_ident(target)) AND c.relowner = app_oid) THEN
+    RAISE EXCEPTION 'Role "%" owns objects in schema "%". The application role must own nothing: the migration role owns the tables.', app_role, target;
+  END IF;
+
+  -- 2. take everything away, then grant exactly the model
+  EXECUTE format('REVOKE ALL ON ALL TABLES IN SCHEMA %I FROM %I', target, app_role);
+  EXECUTE format('REVOKE ALL ON ALL SEQUENCES IN SCHEMA %I FROM %I', target, app_role);
+  EXECUTE format('ALTER DEFAULT PRIVILEGES IN SCHEMA %I REVOKE ALL ON TABLES FROM %I', target, app_role);
+  EXECUTE format('ALTER DEFAULT PRIVILEGES IN SCHEMA %I REVOKE ALL ON SEQUENCES FROM %I', target, app_role);
+  EXECUTE format('GRANT CONNECT ON DATABASE %I TO %I', db, app_role);
+  EXECUTE format('GRANT USAGE ON SCHEMA %I TO %I', target, app_role);
+  EXECUTE format('REVOKE CREATE ON SCHEMA %I FROM %I', target, app_role);
+
+  FOR model_row IN SELECT key AS table_name, value #>> '{}' AS privileges FROM jsonb_each(model) LOOP
+    IF to_regclass(format('%I.%I', target, model_row.table_name)) IS NULL THEN
+      RAISE EXCEPTION 'Table "%" does not exist in schema "%": run prisma migrate deploy first.', model_row.table_name, target;
+    END IF;
+    EXECUTE format('GRANT %s ON %I.%I TO %I', model_row.privileges, target, model_row.table_name, app_role);
+  END LOOP;
+
+  -- 3. timeouts, for this database only (a role setting without IN DATABASE would follow the role into every database)
+  EXECUTE format('ALTER ROLE %I IN DATABASE %I SET statement_timeout = %L', app_role, db, '5s');
+  EXECUTE format('ALTER ROLE %I IN DATABASE %I SET lock_timeout = %L', app_role, db, '3s');
+  EXECUTE format('ALTER ROLE %I IN DATABASE %I SET idle_in_transaction_session_timeout = %L', app_role, db, '10s');
+
+  -- 4. verify what the role REALLY has (grants through PUBLIC, other roles and columns included)
+  FOR rel IN
+    SELECT c.oid, c.relname FROM pg_class c
+     WHERE c.relnamespace = to_regnamespace(quote_ident(target)) AND c.relkind IN ('r', 'p')
+  LOOP
+    allowed := string_to_array(replace(coalesce(model ->> rel.relname, ''), ' ', ''), ',');
+    FOREACH privilege IN ARRAY ARRAY['SELECT', 'INSERT', 'UPDATE', 'REFERENCES', 'DELETE', 'TRUNCATE', 'TRIGGER'] LOOP
+      IF privilege IN ('SELECT', 'INSERT', 'UPDATE', 'REFERENCES') THEN
+        actual := has_any_column_privilege(app_oid, rel.oid, privilege);  -- table or any column
+      ELSE
+        actual := has_table_privilege(app_oid, rel.oid, privilege);
+      END IF;
+      IF actual <> (privilege = ANY (allowed)) THEN
+        RAISE EXCEPTION 'Privilege check failed: role "%" % % on table "%" (the model says %)',
+          app_role, CASE WHEN actual THEN 'has' ELSE 'lacks' END, privilege, rel.relname,
+          CASE WHEN privilege = ANY (allowed) THEN 'it must have it' ELSE 'it must not have it' END;
+      END IF;
+    END LOOP;
+  END LOOP;
+END
+$roles$;

@@ -11,7 +11,7 @@ a hierarchy of organizational units, and attendance tracking.
 |---|---|---|
 | Node.js | 22 or newer (`engines` in `package.json`; development was done on 26) | the app |
 | npm | the one that comes with Node | `npm ci` installs exactly what `package-lock.json` says |
-| PostgreSQL | 18 (the version the migrations were verified with) | the database |
+| PostgreSQL | 19 (the development database, and the version every migration and test of Phase 1 was verified with: 19.0). PostgreSQL 18 was named here before and is **not** tested: no Docker, CI or deployment file declares it any more, so it is not a supported target | the database |
 
 ## Installation
 
@@ -26,8 +26,8 @@ whether it is required). The required ones are:
 
 | Variable | What to put |
 |---|---|
-| `DATABASE_URL` | the connection the **running app** uses (a `postgresql://` URL) |
-| `MIGRATE_DATABASE_URL` | the connection used **only by `prisma migrate`**: the database owner (e.g. `postgres`), because migrations create and alter tables. The running app never uses it. In a local setup both URLs may use the same user |
+| `DATABASE_URL` | the connection the **running app** uses (a `postgresql://` URL): the **restricted application role** (`hr_app`), see [Database roles](#database-roles) |
+| `MIGRATE_DATABASE_URL` | the connection used **only by `prisma migrate` and the grants script**: the database owner (e.g. `postgres`), because migrations create and alter tables. The running app never uses it. The two URLs must use two different roles in any real deployment |
 | `JWT_SECRET` | at least 32 random characters: `node -e "console.log(require('crypto').randomBytes(48).toString('hex'))"` |
 
 A missing or invalid required value stops the server at startup with a message that names it.
@@ -36,9 +36,49 @@ A missing or invalid required value stops the server at startup with a message t
 
 ```bash
 createdb -U postgres hr_system                                  # once, as the PostgreSQL superuser
+# once: the application role (see "Database roles" below), then, after EVERY migrate deploy:
 npx prisma migrate deploy                                       # the tables, indexes and constraints (as MIGRATE_DATABASE_URL)
+npx prisma db execute --file prisma/db-roles.sql                # the privileges of the application role (as MIGRATE_DATABASE_URL)
 node prisma/seed.js                                             # the first ADMIN, from SEED_ADMIN_EMAIL / SEED_ADMIN_PASSWORD
 ```
+
+### Database roles
+
+Two roles with two different jobs, never one role for both:
+
+| Role | Purpose | Owns | Privileges |
+|---|---|---|---|
+| **migration role** (`MIGRATE_DATABASE_URL`, e.g. `postgres`) | runs `prisma migrate deploy` and `prisma/db-roles.sql` | the tables, functions and triggers | everything it needs for DDL; not used by the running app |
+| **application role** (`DATABASE_URL`, `hr_app`) | runs every request, the seed and the cleanup job | **nothing** | only the table privileges below; no DDL, no `_prisma_migrations`, not a superuser, no `CREATEDB` / `CREATEROLE` / `REPLICATION` / `BYPASSRLS` |
+
+The application role is created **once** by an administrator, with a password that is never written in a file:
+
+```sql
+CREATE ROLE hr_app LOGIN PASSWORD '<a long random password>' NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;
+```
+
+`prisma/db-roles.sql` then gives it exactly the privileges of this model, takes away everything else (also what default privileges or an
+earlier setup left behind), and **verifies** the effective result before it finishes (it fails, changing nothing, if the role is
+powerful, owns objects, or has any privilege that is not listed). It is safe to run again, and it must be run again after every
+migration that adds a table: nothing depends on `ALTER DEFAULT PRIVILEGES`, so a new table is invisible to the application until the
+model says otherwise. For another role name: `PGOPTIONS="-c hr.app_role=my_role" psql "$MIGRATE_DATABASE_URL" -v ON_ERROR_STOP=1 -f prisma/db-roles.sql`.
+
+| Table | Privileges of the application role | Why |
+|---|---|---|
+| `User` | SELECT, INSERT, UPDATE | users are deactivated, never deleted |
+| `OrgUnit` | SELECT, INSERT, UPDATE, DELETE | the unit API still deletes empty units (Phase 3 replaces deletion by deactivation and withdraws DELETE) |
+| `Organization` | SELECT, INSERT, UPDATE | INSERT: the first-run seed and later Organization creation. **UPDATE is required** for the row lock (`SELECT … FOR NO KEY UPDATE`) that the "at least one (active) unit" triggers take as the invoker. Never DELETE: Organizations are deactivated |
+| `Attendance` | SELECT, INSERT, UPDATE | attendance history is never deleted |
+| `AuditLog` | **SELECT, INSERT only** | append-only: **no UPDATE, no DELETE, no TRUNCATE**. The trigger `AuditLog_append_only` refuses them for everybody as well; privilege rule and trigger are two independent layers |
+| `PasswordResetToken` | SELECT, INSERT, UPDATE, DELETE | created, marked used, cleaned up |
+| `_prisma_migrations` and anything else | nothing | the app never reads or writes the migration history |
+
+Role timeouts, set for this database only (`ALTER ROLE … IN DATABASE`, so they never follow the role elsewhere): `statement_timeout`
+5 s (the cleanup job works in batches of 500 because of it; also Prisma's own transaction limit), `lock_timeout` 3 s (a lock wait is
+normally milliseconds; a longer one means a stuck holder and failing fast is better), `idle_in_transaction_session_timeout` 10 s
+(Prisma's limit is 5 s). They guard against accidents: a session can still `SET` its own value, so they are not a security boundary.
+The migration role has no timeout. The migration `runtime_role_privileges` additionally fixes `Organization`, `AuditLog` and
+`_prisma_migrations` for `hr_app` during a plain `migrate deploy`.
 
 The seed applies the same rules as creating a user through the API: the e-mail is trimmed and lower-cased and the
 password must meet the password policy (8 to 128 characters, at least one letter and one digit); a weak or
@@ -320,16 +360,31 @@ asserted in `tests/database/migration-safety.unit.test.js`). Each one is built t
 | `…organization_referential_integrity` | `OrgUnit.organizationId` NOT NULL; foreign keys; composite foreign keys so a unit's parent and a user's unit are in the user's/unit's own Organization; root-unit names unique per Organization (replaces the global root-name index) |
 | `…user_role_organization_checks` | CHECK `User_role_organization_unit_check`: `SUPER_ADMIN` has no Organization and no unit; `ADMIN` has an Organization and no unit; an active `MANAGER`/`EMPLOYEE` has an Organization and a unit. An **inactive** `MANAGER`/`EMPLOYEE` without a unit stays valid (the legacy accounts); no placeholder unit is invented |
 | `…organization_requires_unit` | deferred constraint triggers: every Organization has at least one unit, checked at commit, safe under concurrent deletions |
-| `…attendance_snapshots_and_one_session_per_workdate` | adds `organizationId`, `orgUnitId` (unknown for history, so NULL) and `timeZoneSnapshot` to `Attendance`; verifies the stored history is UTC before writing `'UTC'`; keeps **every** duplicated row and marks all but the earliest of each user-day as `legacyMultiSessionExempt`; a partial unique index then allows one non-exempt session per user per work date; a trigger forbids setting or changing the marker afterwards |
+| `…attendance_snapshots_and_one_session_per_workdate` | adds `organizationId`, `orgUnitId` (unknown for history, so NULL) and `timeZoneSnapshot` to `Attendance`; checks that the stored history is consistent with UTC, then writes `'UTC'` (evidence, not proof: see [Assumptions](#assumptions-and-known-limitations)); keeps **every** duplicated row and marks all but the earliest of each user-day as `legacyMultiSessionExempt`; a partial unique index then allows one non-exempt session per user per work date; a trigger forbids setting or changing the marker afterwards |
 
 **The migrations fail closed.** Where an existing installation cannot be converted without guessing (users but no unit; two
 root units with the same name in one Organization; a role/unit combination the new CHECK would reject; a time zone other than
 UTC), the migration stops with a message that contains counts but no names or e-mail addresses, and changes nothing. Fix the
 data, run `npx prisma migrate resolve --rolled-back <migration folder name>`, and deploy again.
 
+### Phase 1 remediation (migrations `20261209120000` to `20261209120200`)
+
+Three further forward-only migrations. The six above are untouched: a test seals the SHA-256 of their **executable SQL** (only comments
+may be corrected, and the header of the last one was, to state the historical time zone accurately).
+
+| Migration | What it does |
+|---|---|
+| `…active_unit_invariant` | **an ACTIVE Organization always has at least one ACTIVE unit**, on top of "every Organization has at least one unit row". Two more deferred constraint triggers (`Organization_requires_unit_active`, `OrgUnit_organization_keeps_unit_active`) refuse, at commit: an active Organization without an active unit (creating or **re-activating** one); deactivating, deleting or moving the last active unit of an active Organization. An **inactive** Organization may have no active unit; deactivating an Organization does **not** deactivate its units. Concurrency: both triggers first lock the Organization row (`FOR NO KEY UPDATE`, every Organization involved in id order) and only then read, so two transactions cannot both pass on a stale state. It also replaces the older function `organization_keeps_unit` (same check, same message) so that it takes the same locks in the same order: without it, two moves in opposite directions deadlocked (found by a test). Needs READ COMMITTED, which is what the project uses (nothing sets another isolation level); REPEATABLE READ is not supported |
+| `…attendance_work_date_consistency` | `Attendance.timeZoneSnapshot` becomes NOT NULL and a trigger makes the database refuse any row whose `workDate` is not the date of `checkInAt` in the zone of `timeZoneSnapshot` (`hr_work_date`). Without it the unique index on (`userId`, `workDate`) could be dodged by giving a second session of the day another `workDate`. The attendance service now writes the zone with every new session (the only change to the service). No historical value is read or changed |
+| `…runtime_role_privileges` | for `hr_app`, if it exists: exactly SELECT, INSERT, UPDATE on `Organization` (it had no explicit grant), exactly SELECT, INSERT on `AuditLog` (the development database had UPDATE and DELETE), nothing on `_prisma_migrations`. The complete model is `prisma/db-roles.sql` |
+
+Both integrity migrations check the data first and stop, with counts only, if an active Organization has no active unit or an
+Attendance row has no snapshot. Recovery notes are in each file.
+
 **Before migrating a real database:** take a backup, rehearse on a restored copy
-(`pg_dump -Fc` → create a `*_test` database → `pg_restore` → `prisma migrate deploy` there), and only then run
-`npx prisma migrate deploy` on the real one. Migrating `hr_system` is a separate, deliberate step: the tests never touch it.
+(`pg_dump -Fc` → create a `*_test` database → `pg_restore` → `prisma migrate deploy` there, then `db-roles.sql`), and only then run
+`npx prisma migrate deploy` and `npx prisma db execute --file prisma/db-roles.sql` on the real one. Migrating `hr_system` is a
+separate, deliberate step: the tests never touch it.
 
 ## Testing
 
@@ -342,7 +397,7 @@ real migrations applied by `prisma migrate deploy`. They need a database that **
 
 ```bash
 createdb -U postgres hr_test                                                      # once
-export TEST_DATABASE_URL='postgresql://postgres:<password>@127.0.0.1:5432/hr_test'
+export TEST_DATABASE_URL='postgresql://postgres:<password>@127.0.0.1:5433/hr_test'   # the MIGRATION role (port: your server's)
 npm test
 ```
 
@@ -353,12 +408,36 @@ run in parallel and nothing outside those schemas is touched. The role needs to 
 the variable, or without a reachable database, the integration tests **fail with instructions**; they are never skipped silently.
 Credentials are never printed.
 
+**Two roles, as in a deployment.** `TEST_DATABASE_URL` is the *migration* role: it owns the tables, applies the migrations and builds
+the fixtures. The application under test (the Express app, the seed script in a child process) connects as a **restricted application
+role** that receives its privileges from the real `prisma/db-roles.sql`; a superuser, or the migration role itself, is never accepted
+for it, and the harness refuses to start if it is powerful. Which role:
+
+- **Nothing to configure** (the default): the harness creates a **temporary** role `hr_it_<random>` (needs `CREATEROLE`, which the
+  development superuser has) with a random password that is never printed or logged by the harness, valid for two hours, and drops it
+  (with its privileges) when the test file ends. It holds no privilege in any other database.
+- **An existing restricted role** (when the migration role has no `CREATEROLE`, or you prefer a fixed role): create it once, in the
+  disposable test database only, and give its URL in `TEST_APP_DATABASE_URL` in your shell. It must name the same test database and a
+  different user; the harness grants it the model of `db-roles.sql` in each test schema and never alters the role itself:
+
+  ```sql
+  CREATE ROLE hr_test_app LOGIN PASSWORD '<password you choose, kept in your shell, not in a file>' NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;
+  ```
+  ```bash
+  export TEST_APP_DATABASE_URL='postgresql://hr_test_app:<password>@127.0.0.1:5433/hr_test'
+  ```
+
+**PostgreSQL version.** The primary, verified target is **PostgreSQL 19**. Each run states the version it really used (`SELECT version()`):
+`node --test tests/database/restricted-role.integration.test.js` prints it, with the migration role and the application role, as test
+diagnostics. PostgreSQL 18 is not tested and not claimed.
+
 | Area | Files |
 |---|---|
 | process-level error handling | `tests/process-guards.test.js` |
 | the harness and its safety rules | `tests/integration/` |
-| migrations: safety scanner, fail-closed, a legacy installation upgraded without losing a value, Organization integrity and "an Organization has a unit" (including concurrency), unit-name uniqueness | `tests/database/` |
-| attendance, incl. one session per work date | `tests/attendance/` |
+| migrations: safety scanner, fail-closed, a legacy installation upgraded without losing a value, Organization integrity, "an Organization has a unit" and "an active Organization has an active unit" (including real concurrent transactions on separate connections), unit-name uniqueness | `tests/database/` |
+| the restricted application role: the permission model table by table, AuditLog denied by privilege **and** by trigger (told apart), no DDL, no migration metadata; the grants script and its fail-closed checks | `tests/database/restricted-role…`, `tests/database/db-roles-script…` |
+| attendance, incl. one session per work date and the `workDate` consistency rule (time zone boundaries, DST, concurrency) | `tests/attendance/` |
 | roles, last administrator, privilege escalation, the role/unit rule | `tests/users/` |
 | units, hierarchy, tree and cache, Organization rules | `tests/org-units/` |
 | every route against anonymous / EMPLOYEE / MANAGER / ADMIN | `tests/authorization/` |
@@ -400,10 +479,17 @@ All routes except the public ones below require `Authorization: Bearer <token>`.
 - Role rules, enforced by the CHECK `User_role_organization_unit_check`: `SUPER_ADMIN` has no Organization and no unit; `ADMIN` has
   an Organization and no unit; an active `MANAGER` or `EMPLOYEE` has an Organization and a unit. (An inactive legacy
   `MANAGER`/`EMPLOYEE` without a unit is still valid.) `Organization.isActive` and `OrgUnit.isActive` exist; nothing reads them yet.
-- Every Organization has at least one unit: a deferred constraint trigger checks it at commit (creating an Organization and its
-  first unit in one transaction works; deleting the last unit fails, also under concurrency).
+- **Every Organization has at least one unit row**, and **an ACTIVE Organization has at least one ACTIVE unit**: deferred constraint
+  triggers check both at commit. Creating an Organization and its first unit in one transaction works; deleting, deactivating or
+  moving the last (active) unit fails, also under concurrency (the triggers lock the Organization row first). An inactive
+  Organization may have no active unit (deactivating it does not touch its units), and it can be **re-activated only while it has an
+  active unit**. Deactivating a unit does not transfer its employees: that is an explicit operation of a later phase.
 - `Attendance` keeps `organizationId`, `orgUnitId` and `timeZoneSnapshot` as written at check-in time. For history they are
-  `NULL` / `UTC`: the unit at the time is not known and is not guessed. `legacyMultiSessionExempt` marks the old duplicate rows.
+  `NULL` / `NULL` / `UTC`: the unit at the time is not known and is not guessed. `legacyMultiSessionExempt` marks the old duplicate
+  rows. **`workDate` is always the date of `checkInAt` in the zone of `timeZoneSnapshot`**: the trigger
+  `Attendance_work_date_consistency` refuses an insert or a change of these three columns that breaks it, so the one-session-per-day
+  index cannot be dodged with a wrong `workDate`. The snapshot is the writer's declaration of the (one, global) business time zone;
+  the database does not hold that zone itself.
 - UUID primary keys; unique email; sibling organization units cannot share a name **ignoring case** (two partial unique
   indexes on `lower(name)`: one per parent, one for root units **per Organization**, so `NULL` parents are covered too).
 - All relations use `onDelete: Restrict`, so the database itself refuses to delete units with children or users,
@@ -435,7 +521,8 @@ All routes except the public ones below require `Authorization: Bearer <token>`.
   changing own password requires the current one, inactive users cannot log in and their tokens stop working, and a
   role change, a password change or a deactivation revokes the user's tokens at once.
 - **Org units:** a unit belongs to the Organization of its parent (a root, to the installation's); moving a unit under a unit of
-  another Organization is a 400 `INVALID_HIERARCHY`; deleting the last unit of an Organization is a 409 `LAST_ORG_UNIT`.
+  another Organization is a 400 `INVALID_HIERARCHY`; deleting the last unit of an Organization, or the last **active** unit of an
+  active Organization, is a 409 `LAST_ORG_UNIT`.
   No self-parent, no cycles (recursive CTE over the subtree, serialized by an advisory lock so concurrent
   moves cannot create one), duplicate sibling names ignoring case (also for root units, per Organization), delete blocked while the unit has
   children or users. `GET /api/org-units/tree` is computed **per role**: an EMPLOYEE gets only their own unit, a MANAGER
@@ -461,6 +548,9 @@ password hashes never selected in responses, internal errors never leaked (singl
 ## Assumptions and known limitations
 
 - Timestamps are stored as UTC in `timestamp without time zone` columns (a move to `timestamptz` is a separate, deliberate migration that was not combined with the clock fix). `workDate` follows the company time zone (`COMPANY_TIMEZONE`); there is one time zone per installation.
+- **Historical time zone.** The 28 sessions that existed before Phase 1 carry `timeZoneSnapshot = 'UTC'`. *Historical UTC is strongly supported by the available source code, configuration, and data evidence, but cannot be conclusively proven for every historical record.* The evidence: the first versions of the attendance service computed the work date with `startOfUtcDay()` (explicit UTC, not the server's zone: the development server's zone is `Asia/Damascus`); the later database function defaults to `COMPANY_TIMEZONE = UTC`, which the installation's `.env` also states, unchanged since before the last 24 sessions were written; and every stored `workDate` is the UTC date of its check-in. What it cannot show: the process environment at the moment of each write is not recorded, and these values cannot tell UTC from a zone between UTC+0 and UTC+3 (no check-in fell between 21:00 and 23:59 UTC). The migration therefore verifies only *consistency with UTC*. No historical value was recalculated or rewritten, and none will be without an explicit decision.
+- **The `workDate` rule trusts the declared zone.** The database verifies `workDate` against the row's own `timeZoneSnapshot`, but it does not know the company time zone (that is the application's `COMPANY_TIMEZONE`): a writer that also declares a zone other than the company's is not caught. Closing that would need the zone to live in the database; it is a possible later hardening, not part of Phase 1.
+- **READ COMMITTED is required** by the Organization triggers (see `active_unit_invariant`). The project never sets another isolation level; do not.
 - The forgotten-session rules are the audit's example numbers (16 h / 8 h), not a company policy: confirm them (and whether night shifts or per-unit hours are needed). Only the check-out can be corrected; correcting a check-in, reopening a session or an audit of the automatic closures are not implemented.
 - **One Organization per installation, for now.** The database supports several Organizations, but there is no API to create one yet:
   root units and `ADMIN` accounts are created in "the" Organization of the installation (`src/utils/organization.js`). If a second

@@ -103,11 +103,13 @@ describe("attendance: one session per work date", () => {
     });
   });
 
-  test("the new columns are filled by nothing yet: new sessions have no snapshot (Phase 5 will write them) and are never legacy-exempt", async () => {
+  // The service writes the time zone it computed workDate in (the database checks the pair, tests/attendance/work-date-consistency).
+  // The organization and unit snapshots stay NULL until Phase 5 writes them; a new session is never legacy-exempt.
+  test("a new session carries its time-zone snapshot, no organization snapshot yet, and is never legacy-exempt", async () => {
     const [session] = await sessions(employee);
     assert.equal(session.legacyMultiSessionExempt, false);
     assert.equal(session.organizationId, null);
     assert.equal(session.orgUnitId, null);
-    assert.equal(session.timeZoneSnapshot, null);
+    assert.equal(session.timeZoneSnapshot, "UTC", "the business time zone of the test application (COMPANY_TIMEZONE unset: UTC)");
   });
 });

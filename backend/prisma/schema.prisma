@@ -16,7 +16,8 @@ enum Role {
 }
 
 // One independent company. Organizations are deactivated, never deleted (isActive). Every Organization must contain at least
-// one OrgUnit: a deferred constraint trigger enforces it (see the "Raw SQL" notes at the end of this file).
+// one OrgUnit, and an ACTIVE Organization at least one ACTIVE OrgUnit: deferred constraint triggers enforce it (see the "Raw SQL"
+// notes at the end of this file). An inactive Organization may have no active unit and can be re-activated only if it has one.
 model Organization {
   id          String       @id @default(uuid())
   name        String
@@ -40,7 +41,8 @@ model OrgUnit {
   parent         OrgUnit?     @relation("OrgUnitTree", fields: [parentId], references: [id], onDelete: Restrict)
   children       OrgUnit[]    @relation("OrgUnitTree")
   users          User[]
-  // Units are deactivated, never deleted. Phase 1 only adds the column; the deactivation workflow is Phase 3.
+  // Units are deactivated, never deleted. The database already refuses to deactivate, delete or move the last ACTIVE unit of an
+  // active Organization; the deactivation workflow itself (API, transfer of employees) is Phase 3.
   isActive       Boolean      @default(true)
   createdAt      DateTime     @default(now())
   updatedAt      DateTime     @updatedAt
@@ -94,12 +96,15 @@ model Attendance {
   autoClosed               Boolean       @default(false) // closed by the system because the employee forgot to check out
   correctedAt              DateTime? // set when an ADMIN corrected the session; the details are in AuditLog
   createdAt                DateTime      @default(now())
-  // Snapshots of the organizational context at check-in (Phase 1 adds the columns and backfills what is knowable; the
-  // service starts writing them in Phase 5, which can then make organizationId and timeZoneSnapshot NOT NULL):
+  // Snapshots of the organizational context at check-in (Phase 1 adds the columns and backfills what is knowable). The service
+  // writes timeZoneSnapshot with every new session (it is NOT NULL); organizationId and orgUnitId are written from Phase 5 on:
   organizationId           String?
   organization             Organization? @relation(fields: [organizationId], references: [id], onDelete: Restrict)
   orgUnitId                String? // unknown (NULL) for historical rows; "Attendance_unit_same_organization_fkey" ties it to organizationId
-  timeZoneSnapshot         String? // IANA zone used to compute workDate; 'UTC' for historical rows (verified by the migration)
+  // The IANA zone used to compute workDate. The trigger "Attendance_work_date_consistency" makes the database refuse a row whose
+  // workDate is not the date of checkInAt in this zone. Historical rows hold 'UTC': strongly supported by the source code, the
+  // configuration and the data, but not provable for every record (see the header of migration attendance_snapshots_...).
+  timeZoneSnapshot         String
   // True ONLY for historical extra sessions of a user and work date that existed before the one-session-per-work-date rule.
   // Never set by the application: a trigger refuses it on new rows and on changes.
   legacyMultiSessionExempt Boolean       @default(false)
@@ -171,6 +176,11 @@ model PasswordResetToken {
 //   attendance_snapshots_and_one_...      "Attendance_one_session_per_workdate"     unique, partial: one session per user and work date
 //                                         "Attendance_unit_same_organization_fkey"  composite FK: snapshot unit in the snapshot Organization
 //                                         "Attendance_legacy_exemption_guard"       trigger: the legacy marker is never set by new data
+//   Phase 1 remediation:
+//   active_unit_invariant                 "Organization_requires_unit_active",      deferred constraint triggers: an ACTIVE Organization
+//                                         "OrgUnit_organization_keeps_unit_active"  always has at least one ACTIVE unit
+//   attendance_work_date_consistency      "Attendance_work_date_consistency"        trigger: workDate = date of checkInAt in timeZoneSnapshot
+//   runtime_role_privileges               GRANT / REVOKE for the application role (the full model is prisma/db-roles.sql)
 //
 // `prisma migrate diff` against this schema therefore lists these objects as "to be dropped": that output is expected and must
 // never be turned into a migration (see README, "Database migrations").

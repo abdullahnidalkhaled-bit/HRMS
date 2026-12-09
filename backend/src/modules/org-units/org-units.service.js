@@ -246,6 +246,15 @@ async function deleteUnit(id) {
     if (otherUnits === 0) {
       throw new AppError(409, "LAST_ORG_UNIT", "An organization must keep at least one organizational unit");
     }
+    // An ACTIVE Organization also keeps at least one ACTIVE unit (trigger "OrgUnit_organization_keeps_unit_active"). Its own
+    // query: `unit` above is what the audit trail records, and its shape must not change.
+    const state = await tx.orgUnit.findUnique({ where: { id }, select: { isActive: true, organization: { select: { isActive: true } } } });
+    if (state.isActive && state.organization.isActive) {
+      const otherActiveUnits = await tx.orgUnit.count({ where: { organizationId: unit.organizationId, id: { not: id }, isActive: true } });
+      if (otherActiveUnits === 0) {
+        throw new AppError(409, "LAST_ORG_UNIT", "An active organization must keep at least one active organizational unit");
+      }
+    }
     await tx.orgUnit.delete({ where: { id } }); // FK Restrict is the last line of defense
     await audit.record(tx, { action: "ORG_UNIT_DELETED", entity: "OrgUnit", entityId: id, before: unit });
   });

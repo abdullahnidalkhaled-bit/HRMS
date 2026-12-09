@@ -30,21 +30,46 @@ const PHASE_1 = [
   "20261209090500_attendance_snapshots_and_one_session_per_workdate",
 ];
 
+// The forward-only migrations added after Phase 1 was committed (the remediation): new files, never an edit of the six above.
+const REMEDIATION = [
+  "20261209120000_active_unit_invariant",
+  "20261209120100_attendance_work_date_consistency",
+  "20261209120200_runtime_role_privileges",
+];
+
+// SHA-256 of the EXECUTABLE SQL (comments removed, whitespace collapsed) of the six committed Phase 1 migrations. Their comments may
+// be corrected (the header of the last one was, to state the historical time zone accurately); their statements may never change.
+const PHASE_1_EXECUTABLE = {
+  "20261209090000_super_admin_role_enum": "85fe03f7ce5ea6e6c141294ad1167fb0b7b8167b7f9bb50d67ec85e086e8693f",
+  "20261209090100_organization_model_and_backfill": "0ec83a4794226d9a5e7f411065e148ec501cc3b10cf28efbc86320d360f2645b",
+  "20261209090200_organization_referential_integrity": "91a66c07ccf9cbb6aed841b1a8c5447536644d339385aa06368f8dce50233942",
+  "20261209090300_user_role_organization_checks": "d9d7e34b26d8c3f732c5cae1f150a29e31c5181f2ddf0de672c0cd0a7e818ff6",
+  "20261209090400_organization_requires_unit": "9c861eff9564109119eac0d674161c83f1d7358539afdf88b55678f5fb60673f",
+  "20261209090500_attendance_snapshots_and_one_session_per_workdate": "863165cd68f7b94b2fd0817fb3c97f6f97521d337e660729755e0fd7507d85c1",
+};
+
 const read = (name) => fs.readFileSync(path.join(MIGRATIONS, name, "migration.sql"), "utf8").replace(/\r\n/g, "\n");
 // The statements without comments: what is left to analyse.
 const code = (sql) => sql.replace(/--[^\n]*/g, "").replace(/\/\*[\s\S]*?\*\//g, "");
 // ... and without the text of string literals (an error message may say "Rename them": that is not a RENAME statement).
 const statements = (sql) => code(sql).replace(/'(?:[^']|'')*'/g, "''");
+const executable = (sql) => code(sql).replace(/\s+/g, " ").trim();
 
 describe("migration files", () => {
-  test("the migrations of the project are exactly the sealed originals followed by the six Phase 1 migrations", () => {
+  test("the migrations of the project are exactly the sealed originals, the six Phase 1 migrations and the three remediation migrations", () => {
     const names = fs
       .readdirSync(MIGRATIONS, { withFileTypes: true })
       .filter((entry) => entry.isDirectory())
       .map((entry) => entry.name)
       .sort();
-    assert.deepEqual(names, [...Object.keys(SEALED), ...PHASE_1]);
+    assert.deepEqual(names, [...Object.keys(SEALED), ...PHASE_1, ...REMEDIATION]);
   });
+
+  for (const [name, expected] of Object.entries(PHASE_1_EXECUTABLE)) {
+    test(`the executable SQL of Phase 1 migration ${name} is unchanged (only its comments may be corrected)`, () => {
+      assert.equal(crypto.createHash("sha256").update(executable(read(name))).digest("hex"), expected, "the statements of a committed migration must not change: add a new migration instead");
+    });
+  }
 
   for (const [name, expected] of Object.entries(SEALED)) {
     test(`applied migration ${name} is unchanged`, () => {
@@ -98,6 +123,59 @@ describe("migration files", () => {
         for (const addition of additions) {
           if (/NOT NULL/i.test(addition)) assert.match(addition, /DEFAULT/i, `${name}: ${addition}`);
         }
+      }
+    });
+  });
+
+  describe("the remediation migrations change structure and privileges, never data", () => {
+    for (const name of REMEDIATION) {
+      test(`${name} contains no destructive statement and writes no row`, () => {
+        const sql = statements(read(name));
+        for (const [pattern, label] of [
+          [/\bDROP\s+(TABLE|COLUMN|TYPE|SCHEMA|INDEX|CONSTRAINT)\b/i, "a DROP of data structures"],
+          [/\bTRUNCATE\b/i, "TRUNCATE"],
+          [/\bDISABLE\s+TRIGGER\b/i, "DISABLE TRIGGER"],
+          [/\bDROP\s+TRIGGER\b/i, "DROP TRIGGER (an existing integrity trigger is never replaced: new triggers are added beside it)"],
+          [/\bDELETE\s+FROM\b/i, "DELETE FROM"],
+          [/\bINSERT\s+INTO\b/i, "INSERT INTO"],
+          [/\bUPDATE\s+"/i, "UPDATE of a table"],
+          [/\bALTER\s+COLUMN\b[^;]*\bTYPE\b/i, "ALTER COLUMN ... TYPE"],
+          [/\bRENAME\b/i, "RENAME"],
+        ]) {
+          assert.ok(!pattern.test(sql), `${name} contains ${label}`);
+        }
+      });
+    }
+
+    test("the existing triggers are not redefined: the two new 'keeps/requires' triggers are separate objects, named to fire AFTER the older ones", () => {
+      const sql = statements(read(REMEDIATION[0]));
+      assert.ok(!/AuditLog_append_only|"Organization_requires_unit"\s|"OrgUnit_organization_keeps_unit"\s/.test(sql));
+      assert.match(sql, /CREATE CONSTRAINT TRIGGER "Organization_requires_unit_active"/);
+      assert.match(sql, /CREATE CONSTRAINT TRIGGER "OrgUnit_organization_keeps_unit_active"/);
+      // PostgreSQL fires the triggers of one event in the alphabetical order of their names: the new names sort after the old ones.
+      assert.ok("Organization_requires_unit" < "Organization_requires_unit_active");
+      assert.ok("OrgUnit_organization_keeps_unit" < "OrgUnit_organization_keeps_unit_active");
+    });
+
+    test("the ONLY existing function that is replaced is organization_keeps_unit (its lock order), with the same check, message and SQLSTATE", () => {
+      const all = REMEDIATION.map(read).join("\n");
+      const replaced = [...code(all).matchAll(/CREATE\s+OR\s+REPLACE\s+FUNCTION\s+("?\w+"?)/gi)].map((m) => m[1]);
+      assert.deepEqual(replaced, ['"organization_keeps_unit"']);
+      assert.match(all, /RAISE EXCEPTION 'Organization % must keep at least one organizational unit', OLD\."organizationId"\s+USING ERRCODE = '23514'/);
+    });
+
+    test("every remediation migration documents its purpose and its recovery", () => {
+      for (const name of REMEDIATION) {
+        const sql = read(name);
+        assert.match(sql, /^-- Phase 1 remediation, migration \d:/, `${name} starts with its purpose`);
+        assert.match(sql, /Recovery:/, `${name} documents how to recover`);
+      }
+    });
+
+    test("they do not leak personal data in messages: no migration message interpolates a name or an e-mail", () => {
+      for (const name of REMEDIATION) {
+        const raised = [...read(name).matchAll(/RAISE EXCEPTION '([^']*)'([^;]*);/g)];
+        for (const [, , args] of raised) assert.ok(!/"name"|"email"|\.name|\.email/i.test(args), `${name}: ${args}`);
       }
     });
   });

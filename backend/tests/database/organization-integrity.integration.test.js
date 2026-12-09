@@ -192,7 +192,7 @@ describe("Organization integrity is enforced by the database", () => {
       assert.equal(audit?.constraint, "AuditLog_organizationId_fkey");
       const [user] = await h.sql(`SELECT "id" FROM "User" LIMIT 1`);
       const attendance = await h.failure(
-        h.exec(`INSERT INTO "Attendance" ("id", "userId", "workDate", "checkInAt", "organizationId") VALUES ($1, $2, '2026-12-09', '2026-12-09 08:00', 'no-such-organization')`, newId(), user.id),
+        h.exec(`INSERT INTO "Attendance" ("id", "userId", "workDate", "checkInAt", "timeZoneSnapshot", "organizationId") VALUES ($1, $2, '2026-12-09', '2026-12-09 08:00', 'UTC', 'no-such-organization')`, newId(), user.id),
       );
       assert.equal(attendance?.constraint, "Attendance_organizationId_fkey");
     });
@@ -201,7 +201,7 @@ describe("Organization integrity is enforced by the database", () => {
       const [user] = await h.sql(`SELECT "id" FROM "User" LIMIT 1`);
       const error = await h.failure(
         h.exec(
-          `INSERT INTO "Attendance" ("id", "userId", "workDate", "checkInAt", "organizationId", "orgUnitId") VALUES ($1, $2, '2026-12-08', '2026-12-08 08:00', $3, $4)`,
+          `INSERT INTO "Attendance" ("id", "userId", "workDate", "checkInAt", "timeZoneSnapshot", "organizationId", "orgUnitId") VALUES ($1, $2, '2026-12-08', '2026-12-08 08:00', 'UTC', $3, $4)`,
           newId(),
           user.id,
           a.organization.id,
@@ -210,7 +210,7 @@ describe("Organization integrity is enforced by the database", () => {
       );
       assert.equal(error?.constraint, "Attendance_unit_same_organization_fkey");
       assert.equal(
-        await h.failure(h.exec(`INSERT INTO "Attendance" ("id", "userId", "workDate", "checkInAt", "organizationId", "orgUnitId") VALUES ($1, $2, '2026-12-07', '2026-12-07 08:00', $3, $4)`, newId(), user.id, a.organization.id, a.unit.id)),
+        await h.failure(h.exec(`INSERT INTO "Attendance" ("id", "userId", "workDate", "checkInAt", "timeZoneSnapshot", "organizationId", "orgUnitId") VALUES ($1, $2, '2026-12-07', '2026-12-07 08:00', 'UTC', $3, $4)`, newId(), user.id, a.organization.id, a.unit.id)),
         null,
         "the matching unit is accepted",
       );

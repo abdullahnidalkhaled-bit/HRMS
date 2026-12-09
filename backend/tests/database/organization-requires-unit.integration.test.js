@@ -126,10 +126,17 @@ describe("an Organization always has at least one unit", () => {
   });
 
   describe("compatibility with legitimate later operations", () => {
-    test("renaming, moving within the Organization and DEACTIVATING a unit (Phase 3) are not affected, even for the only unit", async () => {
+    // The original version of this test also expected the deactivation of the ONLY unit to succeed ("deactivation keeps the row").
+    // The approved rule since then: an ACTIVE Organization keeps at least one ACTIVE unit (migration active_unit_invariant), so that
+    // assertion now says the opposite; the row-count rule itself is untouched and still proven by every test above. The full matrix
+    // of the active-unit rule is tests/database/active-unit-invariant.integration.test.js.
+    test("renaming and moving within the Organization are not affected, even for the only unit; deactivating it is refused while the Organization is active", async () => {
       const { organization, unit } = await h.createOrganization("Compat", "Only");
       assert.equal(await h.failure(h.exec(`UPDATE "OrgUnit" SET "name" = 'Renamed only unit' WHERE "id" = $1`, unit.id)), null);
-      assert.equal(await h.failure(h.exec(`UPDATE "OrgUnit" SET "isActive" = false WHERE "id" = $1`, unit.id)), null, "deactivation keeps the row");
+      const deactivation = await h.failure(h.exec(`UPDATE "OrgUnit" SET "isActive" = false WHERE "id" = $1`, unit.id));
+      assert.equal(deactivation?.code, "23514");
+      assert.match(deactivation.message, /must keep at least one active organizational unit/);
+      assert.equal((await h.sql(`SELECT "isActive" FROM "OrgUnit" WHERE "id" = $1`, unit.id))[0].isActive, true, "the unit stayed active");
       const child = newId("u");
       await h.ctx.prisma.$transaction((tx) => insertUnit(tx, child, organization.id, unit.id));
       assert.equal(await unitCount(organization.id), 2);
