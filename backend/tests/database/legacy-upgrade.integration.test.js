@@ -26,6 +26,9 @@ const REMEDIATION = [
   "20261209120000_active_unit_invariant",
   "20261209120100_attendance_work_date_consistency",
   "20261209120200_runtime_role_privileges",
+  "20261209130000_business_time_zone",
+  "20261209130100_organization_check_gate",
+  "20261209140000_orgunit_names_among_active_units",
 ];
 
 // A NEW session, written the way the attendance service writes it (workDate = the date of the check-in in the zone it names; closed
@@ -71,7 +74,7 @@ describe("upgrading a legacy installation to the Phase 1 foundation", () => {
       assert.equal(legacy.expected.users, 12);
     });
 
-    test("exactly the six Phase 1 migrations and the three remediation migrations were applied, in order, and the five originals were not touched", async () => {
+    test("exactly the six Phase 1 migrations, the five remediation migrations and the final correction were applied, in order, and the five originals were not touched", async () => {
       assert.deepEqual(applied, [...PHASE_1, ...REMEDIATION]);
       const recorded = await h.sql("SELECT migration_name, finished_at IS NOT NULL AS done, rolled_back_at IS NOT NULL AS rolled_back FROM _prisma_migrations ORDER BY started_at");
       assert.deepEqual(recorded.map((r) => r.migration_name), h.migrationNames());
@@ -88,8 +91,8 @@ describe("upgrading a legacy installation to the Phase 1 foundation", () => {
       for (const name of [
         "Attendance_one_open_per_user",
         "Attendance_one_session_per_workdate",
-        "OrgUnit_org_root_name_ci",
-        "OrgUnit_sibling_name_ci",
+        "OrgUnit_org_root_name_active_ci",
+        "OrgUnit_sibling_name_active_ci",
         "OrgUnit_id_organizationId_key",
         "OrgUnit_organizationId_idx",
         "User_organizationId_idx",
@@ -98,6 +101,7 @@ describe("upgrading a legacy installation to the Phase 1 foundation", () => {
         assert.ok(indexes.includes(name), `missing index ${name}`);
       }
       assert.ok(!indexes.includes("OrgUnit_root_name_ci"), "the global root-name index must have been replaced");
+      assert.ok(!indexes.includes("OrgUnit_org_root_name_ci") && !indexes.includes("OrgUnit_sibling_name_ci"), "the name indexes that counted every row were replaced by the ACTIVE-units ones");
 
       const constraints = (await h.sql("SELECT conname FROM pg_constraint WHERE connamespace = current_schema()::regnamespace")).map((r) => r.conname);
       for (const name of [
@@ -129,6 +133,7 @@ describe("upgrading a legacy installation to the Phase 1 foundation", () => {
         "OrgUnit_organization_keeps_unit_active",
         "Attendance_legacy_exemption_guard",
         "Attendance_work_date_consistency",
+        "SystemConfiguration_guard",
       ]) {
         assert.ok(triggers.includes(name), `missing trigger ${name}`);
       }
@@ -298,7 +303,7 @@ describe("upgrading a legacy installation to the Phase 1 foundation", () => {
       for (const change of [`"workDate" = '2026-12-30'`, `"checkInAt" = '2026-12-30 10:00'`, `"timeZoneSnapshot" = '${row.otherZone}'`]) {
         const error = await h.failure(h.exec(`UPDATE "Attendance" SET ${change} WHERE "id" = $1`, row.id));
         assert.equal(error?.code, "23514", change);
-        assert.match(error.message, /workDate must be the date of checkInAt in the time zone of timeZoneSnapshot/);
+        assert.match(error.message, /workDate, checkInAt and timeZoneSnapshot of an existing session cannot be changed/);
       }
       assert.deepEqual((await fingerprint()).attendance, before, "every historical value is intact");
     });
@@ -318,6 +323,27 @@ describe("upgrading a legacy installation to the Phase 1 foundation", () => {
       assert.equal(error?.code, "23514");
       const [{ n }] = await h.sql(`SELECT count(*)::int AS n FROM "Attendance" WHERE "userId" = $1`, legacy.users.e1);
       assert.ok(n >= 9, "no row was added");
+    });
+
+    test("the business time zone of the upgraded installation is 'UTC' (the zone of the newest session), and changing it later does not touch history", async () => {
+      const [config] = await h.sql(`SELECT "id", "businessTimeZone" FROM "SystemConfiguration"`);
+      assert.deepEqual({ ...config }, { id: 1, businessTimeZone: "UTC" });
+      const before = (await fingerprint()).attendance;
+      await h.exec(`UPDATE "SystemConfiguration" SET "businessTimeZone" = 'Asia/Riyadh'`);
+      try {
+        assert.deepEqual((await fingerprint()).attendance, before, "no historical value changed");
+        const [row] = await h.sql(`SELECT count(*) FILTER (WHERE "timeZoneSnapshot" = 'UTC')::int AS utc, count(*)::int AS total FROM "Attendance"`);
+        assert.equal(row.utc, row.total, "history keeps its own snapshot");
+        // a legacy row can still be closed or corrected, and a no-op assignment of its date columns is not even checked
+        const [open] = await h.sql(`SELECT "id" FROM "Attendance" WHERE "checkOutAt" IS NULL LIMIT 1`);
+        assert.equal(await h.failure(h.exec(`UPDATE "Attendance" SET "workDate" = "workDate", "autoClosed" = false WHERE "id" = $1`, open.id)), null);
+        // ... but a NEW session now needs the NEW zone
+        const refused = await h.failure(insertNewSession(legacy.users.e2, "2026-12-14 08:00:00", "2026-12-14 09:00:00")); // written with 'UTC'
+        assert.equal(refused?.code, "23514");
+        assert.match(refused.message, /timeZoneSnapshot must be the business time zone of the installation/);
+      } finally {
+        await h.exec(`UPDATE "SystemConfiguration" SET "businessTimeZone" = 'UTC'`);
+      }
     });
 
     test("the existing one-open-session rule still holds", async () => {

@@ -15,13 +15,15 @@ async function getSubtreeIds(rootId, db = prisma) {
   return rows.map((row) => row.id);
 }
 
-// The unit and everything below it, with the fields the tree needs, sorted by name. Same UNION guarantee.
+// The unit and everything below it, with the fields the tree needs, sorted by name. Same UNION guarantee. Only ACTIVE units: a
+// deactivated unit (DELETE /api/org-units/:id) is gone from the tree, with whatever hangs below it. (getSubtreeIds above is about
+// STRUCTURE - the cycle guard must see every row - and keeps all units.)
 async function getSubtreeRows(rootId, db = prisma) {
   return db.$queryRaw`
     WITH RECURSIVE tree AS (
-      SELECT "id", "name", "parentId" FROM "OrgUnit" WHERE "id" = ${rootId}
+      SELECT "id", "name", "parentId" FROM "OrgUnit" WHERE "id" = ${rootId} AND "isActive"
       UNION
-      SELECT o."id", o."name", o."parentId" FROM "OrgUnit" o JOIN tree t ON o."parentId" = t."id"
+      SELECT o."id", o."name", o."parentId" FROM "OrgUnit" o JOIN tree t ON o."parentId" = t."id" WHERE o."isActive"
     )
     SELECT "id", "name", "parentId" FROM tree ORDER BY "name" ASC`;
 }

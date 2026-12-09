@@ -407,12 +407,36 @@ async function stop() {
 
 // A NEW client with its own connection pool, connected as the RESTRICTED application role (never the migration role). Tests that
 // need real concurrency open several: every client is a separate database connection.
-function runtimeClient() {
+function runtimeClient(label) {
   if (!ctx.runtimeUrl) throw new Error("This test has no application role (staged tests never run the application)");
+  return newClient(ctx.runtimeUrl, label);
+}
+
+// The same for the MIGRATION role (privileged): for what the application role may not do, such as updating an Organization.
+function migrationClient(label) {
+  return newClient(ctx.adminUrl, label);
+}
+
+let clientCounter = 0;
+function newClient(urlText, label) {
   const { PrismaClient } = require("@prisma/client");
-  const client = new PrismaClient({ datasources: { db: { url: ctx.runtimeUrl } } });
+  const url = new URL(urlText);
+  // The name PostgreSQL shows for the connections of this client (pg_stat_activity.application_name): a test can see WHICH of its
+  // transactions is waiting, even though other test files use the same database at the same moment.
+  const applicationName = `it-${process.pid}-${++clientCounter}${label ? `-${label}` : ""}`;
+  url.searchParams.set("application_name", applicationName);
+  const client = new PrismaClient({ datasources: { db: { url: url.href } } });
+  client.applicationName = applicationName;
   (ctx.extraClients ??= []).push(client);
   return client;
+}
+
+// How many backends of these clients are waiting for a lock right now (pg_stat_activity).
+async function blockedBackends(clients) {
+  const [{ n }] = await ctx.prisma.$queryRaw`
+    SELECT count(*)::int AS n FROM pg_stat_activity
+     WHERE application_name = ANY(${clients.map((c) => c.applicationName)}::text[]) AND wait_event_type = 'Lock'`;
+  return n;
 }
 
 // What the test connections really are, asked of PostgreSQL itself (SELECT version(), current_user ...), for the test report.
@@ -595,6 +619,8 @@ module.exports = {
   start,
   stop,
   runtimeClient,
+  migrationClient,
+  blockedBackends,
   environment,
   exclusiveRoleWork,
   reset,

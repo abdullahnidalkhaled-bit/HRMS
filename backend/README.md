@@ -66,8 +66,9 @@ model says otherwise. For another role name: `PGOPTIONS="-c hr.app_role=my_role"
 | Table | Privileges of the application role | Why |
 |---|---|---|
 | `User` | SELECT, INSERT, UPDATE | users are deactivated, never deleted |
-| `OrgUnit` | SELECT, INSERT, UPDATE, DELETE | the unit API still deletes empty units (Phase 3 replaces deletion by deactivation and withdraws DELETE) |
-| `Organization` | SELECT, INSERT, UPDATE | INSERT: the first-run seed and later Organization creation. **UPDATE is required** for the row lock (`SELECT … FOR NO KEY UPDATE`) that the "at least one (active) unit" triggers take as the invoker. Never DELETE: Organizations are deactivated |
+| `OrgUnit` | SELECT, INSERT, UPDATE | units are **deactivated, never deleted**: `DELETE /api/org-units/:id` is an UPDATE of `isActive`. **No DELETE** (withdrawn by the final correction): no runtime operation deletes a unit |
+| `Organization` | SELECT, INSERT | INSERT: the first-run seed and later Organization creation. **No UPDATE**: nothing in the application updates an Organization, and the "at least one (active) unit" triggers take no row lock on it (they take one advisory lock and only read; a column-level UPDATE would have sufficed for a row lock, which was measured). A later phase that renames, deactivates or reactivates Organizations adds UPDATE. Never DELETE: Organizations are deactivated |
+| `SystemConfiguration` | SELECT | the business time zone: read by the attendance service, compared with every new session by the database; **changed only by the migration role** |
 | `Attendance` | SELECT, INSERT, UPDATE | attendance history is never deleted |
 | `AuditLog` | **SELECT, INSERT only** | append-only: **no UPDATE, no DELETE, no TRUNCATE**. The trigger `AuditLog_append_only` refuses them for everybody as well; privilege rule and trigger are two independent layers |
 | `PasswordResetToken` | SELECT, INSERT, UPDATE, DELETE | created, marked used, cleaned up |
@@ -290,8 +291,8 @@ Both are whole hours between 1 and 720; anything else stops the startup.
 ### Time zone and clock
 
 - **One clock: PostgreSQL's.** `checkInAt`, `checkOutAt` and the moment of a correction come from the database (`now()`), never from the Node.js process, so several app instances (or an instance whose clock was stepped) cannot produce a check-out earlier than its check-in, and the cutoffs of the forgotten-session rules use the same clock. The columns are `timestamp without time zone` holding **UTC**; the conversion is explicit (`now() AT TIME ZONE 'UTC'`), so it does not depend on the time zone setting of the database server or session. Keep the application servers on NTP anyway (token and reset-link expiry still use the application clock).
-- **`workDate` is the calendar day in the company's time zone**, `COMPANY_TIMEZONE` (IANA name such as `Asia/Riyadh` or `America/New_York`; default `UTC`; an invalid name stops the startup). A check-in at 22:30 UTC belongs to the **next** day for `Asia/Riyadh` (UTC+3). Daylight saving time is handled by PostgreSQL's time zone database (`hr_work_date(timestamp, tz)`), so a 23-hour or 25-hour day is the right day. The server's own time zone is never used.
-- **Changing `COMPANY_TIMEZONE` affects new sessions only.** Existing `workDate` values are history and are **not rewritten**; a report that spans the change sees both rules. It is a company-wide setting: per-employee or per-unit time zones are not implemented.
+- **`workDate` is the calendar day in the company's time zone, which is a row of the database**: `SystemConfiguration.businessTimeZone` (an IANA name such as `Asia/Riyadh` or `America/New_York`; default `UTC`). The attendance service reads it in the same `INSERT` that stores the session and stores it with the session (`timeZoneSnapshot`); the database refuses any session whose snapshot is not that zone or whose `workDate` is not the date of `checkInAt` in it, **whoever writes it**. The application role can read the row and cannot change it. `COMPANY_TIMEZONE` of earlier versions is no longer read (the server warns while it is set). A check-in at 22:30 UTC belongs to the **next** day for `Asia/Riyadh` (UTC+3). Daylight saving time is handled by PostgreSQL's time zone database (`hr_work_date(timestamp, tz)`), so a 23-hour or 25-hour day is a real day.
+- **Changing the business time zone affects new sessions only.** It is done by the migration role, deliberately, with one statement (`UPDATE "SystemConfiguration" SET "businessTimeZone" = 'Asia/Riyadh';`: the name is checked against PostgreSQL's list of zones; a second row is impossible and the row cannot be deleted). Existing sessions are history: their `workDate`, `checkInAt` and `timeZoneSnapshot` are **final**, so they are not rewritten and cannot be re-dated into the new zone even by direct SQL; a report that spans the change sees both rules. **A new installation whose company is not on UTC must make this change before the first check-in** (until then a check-in in the wrong zone is refused, never recorded): the migration starts the row at the zone of the newest existing session, or `UTC` when there is none. It is a company-wide setting: per-employee or per-unit time zones are not implemented.
 - The `from`/`to` filters of the list endpoints compare with `workDate` (a plain date, `YYYY-MM-DD`).
 
 ### Admin correction: `PATCH /api/attendance/:id` (ADMIN only)
@@ -367,19 +368,71 @@ root units with the same name in one Organization; a role/unit combination the n
 UTC), the migration stops with a message that contains counts but no names or e-mail addresses, and changes nothing. Fix the
 data, run `npx prisma migrate resolve --rolled-back <migration folder name>`, and deploy again.
 
-### Phase 1 remediation (migrations `20261209120000` to `20261209120200`)
+### Phase 1 remediation (migrations `20261209120000` to `20261209140000`)
 
-Three further forward-only migrations. The six above are untouched: a test seals the SHA-256 of their **executable SQL** (only comments
+Six further forward-only migrations (three, then the two of the closure, then the one of the final correction). The six above are untouched: a test seals the SHA-256 of their **executable SQL** (only comments
 may be corrected, and the header of the last one was, to state the historical time zone accurately).
 
 | Migration | What it does |
 |---|---|
-| `…active_unit_invariant` | **an ACTIVE Organization always has at least one ACTIVE unit**, on top of "every Organization has at least one unit row". Two more deferred constraint triggers (`Organization_requires_unit_active`, `OrgUnit_organization_keeps_unit_active`) refuse, at commit: an active Organization without an active unit (creating or **re-activating** one); deactivating, deleting or moving the last active unit of an active Organization. An **inactive** Organization may have no active unit; deactivating an Organization does **not** deactivate its units. Concurrency: both triggers first lock the Organization row (`FOR NO KEY UPDATE`, every Organization involved in id order) and only then read, so two transactions cannot both pass on a stale state. It also replaces the older function `organization_keeps_unit` (same check, same message) so that it takes the same locks in the same order: without it, two moves in opposite directions deadlocked (found by a test). Needs READ COMMITTED, which is what the project uses (nothing sets another isolation level); REPEATABLE READ is not supported |
+| `…active_unit_invariant` | **an ACTIVE Organization always has at least one ACTIVE unit**, on top of "every Organization has at least one unit row". Two more deferred constraint triggers (`Organization_requires_unit_active`, `OrgUnit_organization_keeps_unit_active`) refuse, at commit: an active Organization without an active unit (creating or **re-activating** one); deactivating, deleting or moving the last active unit of an active Organization. An **inactive** Organization may have no active unit; deactivating an Organization does **not** deactivate its units. The first version of its locking (a row lock per Organization) is replaced by the single gate of `organization_check_gate`, below |
 | `…attendance_work_date_consistency` | `Attendance.timeZoneSnapshot` becomes NOT NULL and a trigger makes the database refuse any row whose `workDate` is not the date of `checkInAt` in the zone of `timeZoneSnapshot` (`hr_work_date`). Without it the unique index on (`userId`, `workDate`) could be dodged by giving a second session of the day another `workDate`. The attendance service now writes the zone with every new session (the only change to the service). No historical value is read or changed |
-| `…runtime_role_privileges` | for `hr_app`, if it exists: exactly SELECT, INSERT, UPDATE on `Organization` (it had no explicit grant), exactly SELECT, INSERT on `AuditLog` (the development database had UPDATE and DELETE), nothing on `_prisma_migrations`. The complete model is `prisma/db-roles.sql` |
+| `…runtime_role_privileges` | for `hr_app`, if it exists: exactly SELECT, INSERT on `AuditLog` (the development database had UPDATE and DELETE), SELECT/INSERT/UPDATE on `Organization` (UPDATE is withdrawn again by `organization_check_gate`), nothing on `_prisma_migrations`. The complete model is `prisma/db-roles.sql` |
+| `…business_time_zone` | the business time zone becomes **data of the database**: a one-row table `SystemConfiguration` (a singleton by a CHECK and the primary key, never deletable, its zone name validated against `pg_timezone_names`), readable but not changeable by the application role. The attendance trigger now requires `timeZoneSnapshot` = that zone and `workDate` = `hr_work_date(checkInAt, that zone)`, and makes `workDate`, `checkInAt` and `timeZoneSnapshot` of an existing session **final**. The service reads the zone from the table in the same `INSERT`. Initial value: the zone of the newest session, else `UTC`. Replaces `COMPANY_TIMEZONE` |
+| `…organization_check_gate` | **one lock order** for the unit/Organization checks: they take a single advisory transaction lock (`pg_advisory_xact_lock(71540, hashtext(schema of the table))`, through `organization_check_gate`) and only read while they hold it, instead of one row lock per Organization. They cannot deadlock with each other, however many Organizations a transaction touches, and the application role no longer needs UPDATE on `Organization` (withdrawn). The gate refuses to run under REPEATABLE READ (`0A000`). Unchanged column values take no lock |
+| `…orgunit_names_among_active_units` | **units are deactivated, never deleted** (final correction): the two unit-name indexes become partial, over ACTIVE units only (`OrgUnit_org_root_name_active_ci`, `OrgUnit_sibling_name_active_ci`: the name of a deactivated unit is free again, as the name of a deleted one was; among active units nothing changed), created before the old ones are dropped. And `DELETE` on `OrgUnit` is withdrawn from `hr_app`. No data is touched |
 
-Both integrity migrations check the data first and stop, with counts only, if an active Organization has no active unit or an
+The integrity migrations check the data first and stop, with counts only, if an active Organization has no active unit or an
 Attendance row has no snapshot. Recovery notes are in each file.
+
+### Organizational units are deactivated, never deleted
+
+The approved architecture says units are **deactivated**, never physically deleted: users, attendance sessions and the audit trail keep
+pointing at them for ever. The endpoint `DELETE /api/org-units/:id` was the one place that still deleted a row; it no longer does.
+
+| | Before | Now |
+|---|---|---|
+| what it does | `DELETE FROM "OrgUnit"` | `UPDATE "OrgUnit" SET "isActive" = false`: the row, its parent, its name, its users, sessions and audit rows are untouched |
+| success | `204`, the unit is gone | `204`, the unit is **gone from the API**: not in the tree, `GET /:id` is `404`, it cannot be renamed, moved, used as a parent or given users (`404` / `400 INVALID_PARENT` / `400 INVALID_ORG_UNIT`), and its name is free again |
+| unit with users, or with ACTIVE child units | `409 UNIT_NOT_EMPTY` with `details: { children, users }` | the same (children counts the active ones). **Employees are never moved automatically**: moving them is an explicit operation of a later phase |
+| the last unit of an Organization | `409 LAST_ORG_UNIT` | the same, and an ACTIVE Organization also keeps one ACTIVE unit (`409 LAST_ORG_UNIT`, the database refuses it too, `23514`) |
+| unknown id | `404` | `404` (also for a unit that is already deactivated) |
+| audit | `ORG_UNIT_DELETED` | `ORG_UNIT_DEACTIVATED`, with `isActive` true before and false after |
+| database | the application role could `DELETE` | it cannot (`42501`); the foreign keys (`ON DELETE RESTRICT`) remain the owner's last line of defence |
+
+A later phase may add listing and re-activating deactivated units and may improve the unit API; it **must not bring physical deletion back
+as the normal operation**. A test fails if `src/` ever deletes from `OrgUnit`. Re-activating a unit whose name an active sibling took
+meanwhile is refused (`23505`) by the name index. The privilege is the only barrier against a physical delete by the owner or a
+superuser: that is a deliberate act of a privileged role, as for the audit trigger.
+
+### Concurrency, isolation and deadlocks
+
+- **Supported isolation level: READ COMMITTED**, PostgreSQL's default and the only one the project uses (nothing sets another). The unit and
+  Organization checks run at COMMIT and rely on every statement of the check seeing the newest commit; they wait for each other at the gate.
+- **REPEATABLE READ is NOT supported, and the database enforces it**: a snapshot cannot contain the commit it waited for, so two transactions
+  would both pass (measured: an active Organization was left with no active unit). A REPEATABLE READ transaction that deletes, deactivates or
+  moves a unit, or re-activates an Organization, is refused with SQLSTATE `0A000`; changes that need no check (rename, create, activate) are not.
+  **SERIALIZABLE is not part of the design either**; in the measured race PostgreSQL aborts the second transaction with `40001` and the
+  invariant holds, but nothing more is claimed.
+- **Lock order.** The checks take ONE lock, the advisory transaction lock `(71540, hashtext(schema of the table))`, and only READ while they
+  hold it (MVCC reads never wait for a row lock): a transaction that holds it is never waiting for anything, so no circle can form among the
+  checks, whatever the number of Organizations and transactions. The application's own advisory locks (hierarchy, administrators) are taken
+  BEFORE it and never after. It is held until the transaction ends, so the next transaction in the queue judges a state that contains the
+  commit before it. Operations that need no check (create, rename, activate a unit, deactivate an Organization) take no lock.
+- **What can still deadlock** (and is not new): two transactions that take the row locks of their OWN statements in opposite orders (for
+  example both update the same two units in opposite orders), and a transaction that runs the checks early with `SET CONSTRAINTS … IMMEDIATE`
+  and then keeps writing while another one waits for the gate. PostgreSQL's deadlock detector aborts one of them, **SQLSTATE `40P01`**, and the
+  invariant stays intact. Other SQLSTATEs an aborted transaction can show: `23514` (the invariant refused the change), `55P03` (a wait outlasted
+  the role's `lock_timeout` of 3 s), `57014` (`statement_timeout`), `40001` (only if someone uses SERIALIZABLE), `0A000` (REPEATABLE READ).
+- **How the application answers.** `toAppError` (the error layer) turns a deadlock or serialization failure - of a model call or a raw
+  statement - into **409 `CONFLICT` with `details.retryable: true`**, and a lock-wait timeout into **503**; nothing of the PostgreSQL message is
+  passed on. The transaction was rolled back completely. **There is no automatic retry**: the client is told that it may retry, the server never
+  does. A framework for retrying was not added: no operation of Phase 1 needs one (the only multi-Organization operation, moving a unit, is
+  serialized by the application's hierarchy lock before it reaches the database), and the checks themselves cannot deadlock.
+  (Before this correction a deadlock of a model call was a generic 500: Prisma gives that error no code, so the `P2034` branch never fired.)
+- What the tests show, with real transactions on separate connections: three and four concurrent deactivations commit exactly as many as
+  the invariant allows; 36 transactions moving units in a cycle between three Organizations, 60 with two moves each in opposing orders, and
+  100 random mixed ones: no deadlock, no violation (a measured result, not a proof for every possible workload).
 
 **Before migrating a real database:** take a backup, rehearse on a restored copy
 (`pg_dump -Fc` → create a `*_test` database → `pg_restore` → `prisma migrate deploy` there, then `db-roles.sql`), and only then run
@@ -437,7 +490,8 @@ diagnostics. PostgreSQL 18 is not tested and not claimed.
 | the harness and its safety rules | `tests/integration/` |
 | migrations: safety scanner, fail-closed, a legacy installation upgraded without losing a value, Organization integrity, "an Organization has a unit" and "an active Organization has an active unit" (including real concurrent transactions on separate connections), unit-name uniqueness | `tests/database/` |
 | the restricted application role: the permission model table by table, AuditLog denied by privilege **and** by trigger (told apart), no DDL, no migration metadata; the grants script and its fail-closed checks | `tests/database/restricted-role…`, `tests/database/db-roles-script…` |
-| attendance, incl. one session per work date and the `workDate` consistency rule (time zone boundaries, DST, concurrency) | `tests/attendance/` |
+| N-way concurrency and lock ordering of the unit/Organization checks (3 and 4 concurrent transactions, cyclic and multi-move transfers between overlapping Organizations, random mixes, deadlock SQLSTATEs and their answer by the error layer), and the isolation levels | `tests/database/organization-lock-ordering…` |
+| attendance, incl. one session per work date, the authoritative business time zone (the application role cannot change it; a correct date for another zone is refused), the `workDate` rule (time zone boundaries, DST, concurrency) and the service reading the zone from the database | `tests/attendance/` |
 | roles, last administrator, privilege escalation, the role/unit rule | `tests/users/` |
 | units, hierarchy, tree and cache, Organization rules | `tests/org-units/` |
 | every route against anonymous / EMPLOYEE / MANAGER / ADMIN | `tests/authorization/` |
@@ -463,7 +517,7 @@ All routes except the public ones below require `Authorization: Bearer <token>`.
 | GET | /api/org-units/tree | any (scoped) | Nested tree |
 | GET | /api/org-units/:id | any (scoped) | One unit with counts |
 | PATCH | /api/org-units/:id | ADMIN | Rename or move |
-| DELETE | /api/org-units/:id | ADMIN | Delete empty unit |
+| DELETE | /api/org-units/:id | ADMIN | **Deactivate** an empty unit (204). The row is never deleted; to the API the unit is gone (see [Organizational units are deactivated](#organizational-units-are-deactivated-never-deleted)) |
 | POST | /api/attendance/check-in | any | Start a work session |
 | POST | /api/attendance/check-out | any | End the open session |
 | GET | /api/attendance/me | any | Own records, filters `from, to` (YYYY-MM-DD) |
@@ -488,12 +542,12 @@ All routes except the public ones below require `Authorization: Bearer <token>`.
   `NULL` / `NULL` / `UTC`: the unit at the time is not known and is not guessed. `legacyMultiSessionExempt` marks the old duplicate
   rows. **`workDate` is always the date of `checkInAt` in the zone of `timeZoneSnapshot`**: the trigger
   `Attendance_work_date_consistency` refuses an insert or a change of these three columns that breaks it, so the one-session-per-day
-  index cannot be dodged with a wrong `workDate`. The snapshot is the writer's declaration of the (one, global) business time zone;
-  the database does not hold that zone itself.
+  index cannot be dodged with a wrong `workDate`. The snapshot must BE the business time zone of the installation, which is a row of the database (`SystemConfiguration`) that the application role cannot change; once written, `workDate`, `checkInAt` and `timeZoneSnapshot` of a session are final.
 - UUID primary keys; unique email; sibling organization units cannot share a name **ignoring case** (two partial unique
-  indexes on `lower(name)`: one per parent, one for root units **per Organization**, so `NULL` parents are covered too).
+  indexes on `lower(name)`: one per parent, one for root units **per Organization**, so `NULL` parents are covered too). They are
+  over ACTIVE units only: the name of a deactivated unit is free.
 - All relations use `onDelete: Restrict`, so the database itself refuses to delete units with children or users,
-  and users with attendance history. Users are deactivated, not deleted.
+  and users with attendance history. Users and units are deactivated, not deleted (the application role cannot delete a unit).
 - Raw SQL added to the migration:
   - `UNIQUE INDEX ... ON "Attendance"("userId") WHERE "checkOutAt" IS NULL` -> only one open check-in per user,
     even under concurrent requests.
@@ -524,8 +578,8 @@ All routes except the public ones below require `Authorization: Bearer <token>`.
   another Organization is a 400 `INVALID_HIERARCHY`; deleting the last unit of an Organization, or the last **active** unit of an
   active Organization, is a 409 `LAST_ORG_UNIT`.
   No self-parent, no cycles (recursive CTE over the subtree, serialized by an advisory lock so concurrent
-  moves cannot create one), duplicate sibling names ignoring case (also for root units, per Organization), delete blocked while the unit has
-  children or users. `GET /api/org-units/tree` is computed **per role**: an EMPLOYEE gets only their own unit, a MANAGER
+  moves cannot create one), duplicate sibling names ignoring case (also for root units, per Organization), delete (= deactivate, see above) blocked while the unit has
+  active children or users. `GET /api/org-units/tree` is computed **per role**: an EMPLOYEE gets only their own unit, a MANAGER
   only their subtree (a recursive query with `UNION`, which also terminates on bad data), an ADMIN the whole tree, cached for
   `ORG_TREE_CACHE_SECONDS` (default 30; cleared on this instance by any hierarchy change; other instances see a change after at most
   that many seconds). The cache holds only the administrator's view and is never used for other roles.
@@ -549,8 +603,8 @@ password hashes never selected in responses, internal errors never leaked (singl
 
 - Timestamps are stored as UTC in `timestamp without time zone` columns (a move to `timestamptz` is a separate, deliberate migration that was not combined with the clock fix). `workDate` follows the company time zone (`COMPANY_TIMEZONE`); there is one time zone per installation.
 - **Historical time zone.** The 28 sessions that existed before Phase 1 carry `timeZoneSnapshot = 'UTC'`. *Historical UTC is strongly supported by the available source code, configuration, and data evidence, but cannot be conclusively proven for every historical record.* The evidence: the first versions of the attendance service computed the work date with `startOfUtcDay()` (explicit UTC, not the server's zone: the development server's zone is `Asia/Damascus`); the later database function defaults to `COMPANY_TIMEZONE = UTC`, which the installation's `.env` also states, unchanged since before the last 24 sessions were written; and every stored `workDate` is the UTC date of its check-in. What it cannot show: the process environment at the moment of each write is not recorded, and these values cannot tell UTC from a zone between UTC+0 and UTC+3 (no check-in fell between 21:00 and 23:59 UTC). The migration therefore verifies only *consistency with UTC*. No historical value was recalculated or rewritten, and none will be without an explicit decision.
-- **The `workDate` rule trusts the declared zone.** The database verifies `workDate` against the row's own `timeZoneSnapshot`, but it does not know the company time zone (that is the application's `COMPANY_TIMEZONE`): a writer that also declares a zone other than the company's is not caught. Closing that would need the zone to live in the database; it is a possible later hardening, not part of Phase 1.
-- **READ COMMITTED is required** by the Organization triggers (see `active_unit_invariant`). The project never sets another isolation level; do not.
+- **The business zone is changed by the owner, with one statement.** Nothing in the database stops a privileged role (the owner, a superuser) from disabling a trigger, truncating `SystemConfiguration` or changing the zone: that is a deliberate act of the privileged role, like dropping the audit trigger, and visible in the database log. The application role cannot do any of it. Sessions written before a change keep their zone and are final.
+- **READ COMMITTED is required** by the Organization triggers (see "Concurrency, isolation and deadlocks"). REPEATABLE READ is refused by the database; SERIALIZABLE is unsupported. There is no automatic retry of a deadlock victim: it is answered as a retryable 409.
 - The forgotten-session rules are the audit's example numbers (16 h / 8 h), not a company policy: confirm them (and whether night shifts or per-unit hours are needed). Only the check-out can be corrected; correcting a check-in, reopening a session or an audit of the automatic closures are not implemented.
 - **One Organization per installation, for now.** The database supports several Organizations, but there is no API to create one yet:
   root units and `ADMIN` accounts are created in "the" Organization of the installation (`src/utils/organization.js`). If a second

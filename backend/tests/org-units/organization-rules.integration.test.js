@@ -82,11 +82,17 @@ describe("org units and Organizations (Phase 1)", () => {
   });
 
   describe("deleting", () => {
-    test("an empty unit is deleted (204) while its Organization keeps other units", async () => {
+    test("an empty unit is DEACTIVATED (204) while its Organization keeps other units: the row stays, and the API no longer knows it", async () => {
       const unit = (await create({ name: "Deletable" })).body;
+      const rowsBefore = await h.ctx.prisma.orgUnit.count();
       const res = await h.req(admin, "DELETE", `/api/org-units/${unit.id}`);
       assert.equal(res.status, 204);
-      assert.equal(await row(unit.id), null);
+      const stored = await row(unit.id);
+      assert.ok(stored, "the row was NOT deleted");
+      assert.equal(stored.isActive, false);
+      assert.equal(await h.ctx.prisma.orgUnit.count(), rowsBefore, "no row disappeared");
+      assert.equal((await h.req(admin, "GET", `/api/org-units/${unit.id}`)).status, 404);
+      assert.equal((await h.req(admin, "DELETE", `/api/org-units/${unit.id}`)).status, 404, "deactivating it again: it is gone, as a deleted unit was");
     });
 
     test("a unit with children or users is still refused first (UNIT_NOT_EMPTY, with the counts)", async () => {
@@ -98,26 +104,25 @@ describe("org units and Organizations (Phase 1)", () => {
       assert.deepEqual(res.body.error.details, { children: 1, users: 0 });
     });
 
-    test("the LAST unit of the Organization cannot be deleted: LAST_ORG_UNIT, and the unit stays", async () => {
-      // remove every unit but one (children first: a unit with children is refused), then try the last
-      const all = await h.ctx.prisma.orgUnit.findMany({ where: { organizationId: organization.id }, select: { id: true, parentId: true } });
-      const hasChild = new Set(all.map((u) => u.parentId).filter(Boolean));
-      for (const leaf of all.filter((u) => !hasChild.has(u.id))) await h.req(admin, "DELETE", `/api/org-units/${leaf.id}`);
-      // roots that became leaves
-      for (let pass = 0; pass < 4; pass += 1) {
-        const left = await h.ctx.prisma.orgUnit.findMany({ where: { organizationId: organization.id }, select: { id: true, parentId: true } });
+    test("the LAST (active) unit of the Organization cannot be deleted: LAST_ORG_UNIT, and the unit stays active", async () => {
+      // deactivate every unit but one (the active ones below a unit first: a unit with active children is refused), then try the last
+      const active = () => h.ctx.prisma.orgUnit.findMany({ where: { organizationId: organization.id, isActive: true }, select: { id: true, parentId: true } });
+      const rowsBefore = await h.ctx.prisma.orgUnit.count({ where: { organizationId: organization.id } });
+      for (let pass = 0; pass < 6; pass += 1) {
+        const left = await active();
         if (left.length === 1) break;
         const parents = new Set(left.map((u) => u.parentId).filter(Boolean));
         for (const leaf of left.filter((u) => !parents.has(u.id)).slice(0, left.length - 1)) await h.req(admin, "DELETE", `/api/org-units/${leaf.id}`);
       }
-      const [last, ...rest] = await h.ctx.prisma.orgUnit.findMany({ where: { organizationId: organization.id } });
-      assert.equal(rest.length, 0, "exactly one unit is left");
+      const [last, ...rest] = await active();
+      assert.equal(rest.length, 0, "exactly one ACTIVE unit is left");
+      assert.equal(await h.ctx.prisma.orgUnit.count({ where: { organizationId: organization.id } }), rowsBefore, "and no row was deleted on the way");
 
       const res = await h.req(admin, "DELETE", `/api/org-units/${last.id}`);
       assert.equal(res.status, 409);
       assert.equal(res.body.error.code, "LAST_ORG_UNIT");
-      assert.match(res.body.error.message, /must keep at least one organizational unit/);
-      assert.ok(await row(last.id));
+      assert.match(res.body.error.message, /active organization must keep at least one active organizational unit/, "the others are deactivated rows: the active-unit rule answers");
+      assert.equal((await row(last.id)).isActive, true);
     });
 
     test("the tree and a unit keep their shape", async () => {
@@ -126,7 +131,7 @@ describe("org units and Organizations (Phase 1)", () => {
       assert.ok(Array.isArray(tree.body));
       assert.deepEqual(Object.keys(tree.body[0]).sort(), ["children", "id", "name", "parentId"]);
 
-      const [unit] = await h.ctx.prisma.orgUnit.findMany({ where: { organizationId: organization.id } });
+      const [unit] = await h.ctx.prisma.orgUnit.findMany({ where: { organizationId: organization.id, isActive: true } }); // an ACTIVE one: the others are gone for the API
       const one = await h.req(admin, "GET", `/api/org-units/${unit.id}`);
       assert.equal(one.status, 200);
       assert.deepEqual(Object.keys(one.body).sort(), ["_count", "createdAt", "id", "name", "parent", "parentId", "updatedAt"]);
@@ -146,7 +151,7 @@ describe("org units and Organizations (Phase 1)", () => {
     });
 
     test("moving a unit under a unit of ANOTHER Organization is refused with INVALID_HIERARCHY, and nothing changes", async () => {
-      const mine = await h.ctx.prisma.orgUnit.findFirst({ where: { organizationId: organization.id } });
+      const mine = await h.ctx.prisma.orgUnit.findFirst({ where: { organizationId: organization.id, isActive: true } });
       const res = await h.req(admin, "PATCH", `/api/org-units/${mine.id}`, { parentId: other.unit.id });
       assert.equal(res.status, 400);
       assert.equal(res.body.error.code, "INVALID_HIERARCHY");
@@ -163,6 +168,15 @@ describe("org units and Organizations (Phase 1)", () => {
       assert.equal(res.body.error.code, "LAST_ORG_UNIT");
     });
 
+    test("an Organization whose ONLY unit row is this unit answers with the original message of the API", async () => {
+      const solo = await h.createOrganization("Organization with one unit row", "Only unit");
+      const res = await h.req(admin, "DELETE", `/api/org-units/${solo.unit.id}`);
+      assert.equal(res.status, 409);
+      assert.equal(res.body.error.code, "LAST_ORG_UNIT");
+      assert.match(res.body.error.message, /must keep at least one organizational unit/);
+      assert.equal((await row(solo.unit.id)).isActive, true);
+    });
+
     test("deleting the last ACTIVE unit of an active Organization is a clean 409 LAST_ORG_UNIT (inactive units remain): the database would refuse it too", async () => {
       const fresh = await h.createOrganization("Organization for the active-unit rule", "Its only active unit");
       await h.ctx.prisma.orgUnit.create({ data: { name: "Dormant unit", organizationId: fresh.organization.id, isActive: false } });
@@ -173,13 +187,13 @@ describe("org units and Organizations (Phase 1)", () => {
       assert.ok(await row(fresh.unit.id), "the unit stays");
     });
 
-    test("... but an INACTIVE Organization may lose its last active unit through the API (it keeps another unit row)", async () => {
+    test("... but an INACTIVE Organization may deactivate its last active unit through the API (it keeps another unit row)", async () => {
       const dormant = await h.createOrganization("Dormant organization", "Its active unit");
       await h.ctx.prisma.orgUnit.create({ data: { name: "Dormant unit", organizationId: dormant.organization.id, isActive: false } });
       await h.ctx.prisma.organization.update({ where: { id: dormant.organization.id }, data: { isActive: false } });
       const res = await h.req(admin, "DELETE", `/api/org-units/${dormant.unit.id}`);
       assert.equal(res.status, 204, JSON.stringify(res.body));
-      assert.equal(await row(dormant.unit.id), null);
+      assert.equal((await row(dormant.unit.id)).isActive, false, "deactivated, not deleted");
     });
 
     test("root creation with several Organizations is not supported before Phase 2: a clean 500, nothing is created", async () => {

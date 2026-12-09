@@ -47,11 +47,12 @@ async function assertAnotherActiveAdmin(tx, actorId, target) {
   }
 }
 
-// The unit with its Organization, or null when no unit is given. A unit that does not exist is a 400.
+// The unit with its Organization, or null when no unit is given. A unit that does not exist is a 400 - and so is a DEACTIVATED one
+// (DELETE /api/org-units/:id): to this API it is gone, nobody can be assigned to it.
 async function loadOrgUnit(orgUnitId) {
   if (!orgUnitId) return null;
-  const unit = await prisma.orgUnit.findUnique({
-    where: { id: orgUnitId },
+  const unit = await prisma.orgUnit.findFirst({
+    where: { id: orgUnitId, isActive: true },
     select: { id: true, organizationId: true },
   });
   if (!unit)

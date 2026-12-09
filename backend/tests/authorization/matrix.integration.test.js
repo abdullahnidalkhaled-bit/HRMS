@@ -84,7 +84,12 @@ const MATRIX = [
     method: "delete",
     path: (w) => `/api/org-units/${w.units.empty.id}`,
     expect: adminOnly(204),
-    verify: async (w) => assert.equal(await h.ctx.prisma.orgUnit.findUnique({ where: { id: w.units.empty.id } }), null),
+    // a unit is never physically deleted: the row stays, inactive
+    verify: async (w) => {
+      const unit = await h.ctx.prisma.orgUnit.findUnique({ where: { id: w.units.empty.id } });
+      assert.ok(unit, "the row was NOT deleted");
+      assert.equal(unit.isActive, false, "it was deactivated");
+    },
   },
 
   // ---- attendance -----------------------------------------------------------------------------------------

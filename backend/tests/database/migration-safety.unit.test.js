@@ -35,6 +35,8 @@ const REMEDIATION = [
   "20261209120000_active_unit_invariant",
   "20261209120100_attendance_work_date_consistency",
   "20261209120200_runtime_role_privileges",
+  "20261209130000_business_time_zone",
+  "20261209130100_organization_check_gate",
 ];
 
 // SHA-256 of the EXECUTABLE SQL (comments removed, whitespace collapsed) of the six committed Phase 1 migrations. Their comments may
@@ -48,6 +50,20 @@ const PHASE_1_EXECUTABLE = {
   "20261209090500_attendance_snapshots_and_one_session_per_workdate": "863165cd68f7b94b2fd0817fb3c97f6f97521d337e660729755e0fd7507d85c1",
 };
 
+// The same seal for the five remediation migrations: the first three, and the two of the final closure (sealed when the final correction
+// was added). Later changes of their functions are made by NEW migrations that replace them: nothing edits a migration that exists.
+const REMEDIATION_EXECUTABLE = {
+  "20261209120000_active_unit_invariant": "2a67b79c0e919e984bcd9448c97c863f569d6de3d7bdccd0ffc8eb4c76259901",
+  "20261209120100_attendance_work_date_consistency": "200e8328ade1b9f0950f46feba12775710ffb7f9ebbb42e2cc8307f46598a430",
+  "20261209120200_runtime_role_privileges": "7bbc266e202ff7bf4f67c4d10bfd023d6531061d59309874dcc2cdc36a1b9635",
+  // the two of the final closure
+  "20261209130000_business_time_zone": "a990610c8957da396739df58f3ac2b8cbfb3757af5968ba720e8e000ca797948",
+  "20261209130100_organization_check_gate": "29deba683621e16aa59857b4a159f14a5adb9a226fbadf74387b3406acff9a42",
+};
+
+// The final correction ("units are deactivated, never deleted"): a migration of its own, never an edit of one above.
+const CORRECTION = ["20261209140000_orgunit_names_among_active_units"];
+
 const read = (name) => fs.readFileSync(path.join(MIGRATIONS, name, "migration.sql"), "utf8").replace(/\r\n/g, "\n");
 // The statements without comments: what is left to analyse.
 const code = (sql) => sql.replace(/--[^\n]*/g, "").replace(/\/\*[\s\S]*?\*\//g, "");
@@ -56,18 +72,24 @@ const statements = (sql) => code(sql).replace(/'(?:[^']|'')*'/g, "''");
 const executable = (sql) => code(sql).replace(/\s+/g, " ").trim();
 
 describe("migration files", () => {
-  test("the migrations of the project are exactly the sealed originals, the six Phase 1 migrations and the three remediation migrations", () => {
+  test("the migrations of the project are exactly the sealed originals, the six Phase 1 migrations, the five remediation migrations and the one of the final correction", () => {
     const names = fs
       .readdirSync(MIGRATIONS, { withFileTypes: true })
       .filter((entry) => entry.isDirectory())
       .map((entry) => entry.name)
       .sort();
-    assert.deepEqual(names, [...Object.keys(SEALED), ...PHASE_1, ...REMEDIATION]);
+    assert.deepEqual(names, [...Object.keys(SEALED), ...PHASE_1, ...REMEDIATION, ...CORRECTION]);
   });
 
   for (const [name, expected] of Object.entries(PHASE_1_EXECUTABLE)) {
     test(`the executable SQL of Phase 1 migration ${name} is unchanged (only its comments may be corrected)`, () => {
       assert.equal(crypto.createHash("sha256").update(executable(read(name))).digest("hex"), expected, "the statements of a committed migration must not change: add a new migration instead");
+    });
+  }
+
+  for (const [name, expected] of Object.entries(REMEDIATION_EXECUTABLE)) {
+    test(`the executable SQL of remediation migration ${name} is unchanged (later changes are NEW migrations)`, () => {
+      assert.equal(crypto.createHash("sha256").update(executable(read(name))).digest("hex"), expected, "add a new forward-only migration instead of editing this one");
     });
   }
 
@@ -137,7 +159,7 @@ describe("migration files", () => {
           [/\bDISABLE\s+TRIGGER\b/i, "DISABLE TRIGGER"],
           [/\bDROP\s+TRIGGER\b/i, "DROP TRIGGER (an existing integrity trigger is never replaced: new triggers are added beside it)"],
           [/\bDELETE\s+FROM\b/i, "DELETE FROM"],
-          [/\bINSERT\s+INTO\b/i, "INSERT INTO"],
+          [/\bINSERT\s+INTO\s+(?!"SystemConfiguration")/i, "INSERT INTO anything but the one configuration row of SystemConfiguration"],
           [/\bUPDATE\s+"/i, "UPDATE of a table"],
           [/\bALTER\s+COLUMN\b[^;]*\bTYPE\b/i, "ALTER COLUMN ... TYPE"],
           [/\bRENAME\b/i, "RENAME"],
@@ -157,17 +179,33 @@ describe("migration files", () => {
       assert.ok("OrgUnit_organization_keeps_unit" < "OrgUnit_organization_keeps_unit_active");
     });
 
-    test("the ONLY existing function that is replaced is organization_keeps_unit (its lock order), with the same check, message and SQLSTATE", () => {
+    test("the functions that are replaced are exactly the ones named here, each in a migration that says why, and the message and SQLSTATE of the older checks are unchanged", () => {
+      const replaced = [];
+      for (const name of REMEDIATION) for (const m of code(read(name)).matchAll(/CREATE\s+OR\s+REPLACE\s+FUNCTION\s+("?\w+"?)/gi)) replaced.push(`${name.slice(0, 14)} ${m[1]}`);
+      assert.deepEqual(replaced, [
+        '20261209120000 "organization_keeps_unit"', // lock order (active_unit_invariant), replaced again by organization_check_gate
+        '20261209130000 "attendance_work_date_matches_check_in"', // the zone comes from SystemConfiguration (business_time_zone)
+        '20261209130100 "organization_keeps_unit"',
+        '20261209130100 "organization_requires_active_unit"',
+        '20261209130100 "organization_keeps_active_unit"',
+      ]);
       const all = REMEDIATION.map(read).join("\n");
-      const replaced = [...code(all).matchAll(/CREATE\s+OR\s+REPLACE\s+FUNCTION\s+("?\w+"?)/gi)].map((m) => m[1]);
-      assert.deepEqual(replaced, ['"organization_keeps_unit"']);
       assert.match(all, /RAISE EXCEPTION 'Organization % must keep at least one organizational unit', OLD\."organizationId"\s+USING ERRCODE = '23514'/);
+      assert.match(all, /RAISE EXCEPTION 'Attendance workDate must be the date of checkInAt in the time zone of timeZoneSnapshot'/);
+    });
+
+    test("the checks take ONE lock: the gate. No remediation migration takes a row lock on Organization any more, and the gate is the only advisory lock of the triggers", () => {
+      const gate = code(read("20261209130100_organization_check_gate"));
+      assert.doesNotMatch(statements(read("20261209130100_organization_check_gate")), /FOR\s+(NO\s+KEY\s+)?UPDATE/i, "the new functions lock no row");
+      assert.equal((gate.match(/pg_advisory_xact_lock/g) ?? []).length, 1, "exactly one lock statement, inside organization_check_gate");
+      assert.equal((gate.match(/"organization_check_gate"\(TG_TABLE_SCHEMA\)/g) ?? []).length, 3, "every check that races goes through the gate, with the schema of the table");
+      assert.match(gate, /transaction_isolation'\) = 'repeatable read'[\s\S]*?ERRCODE = '0A000'/, "REPEATABLE READ is refused, not silently accepted");
     });
 
     test("every remediation migration documents its purpose and its recovery", () => {
       for (const name of REMEDIATION) {
         const sql = read(name);
-        assert.match(sql, /^-- Phase 1 remediation, migration \d:/, `${name} starts with its purpose`);
+        assert.match(sql, /^-- Phase 1 remediation, migration \d+:/, `${name} starts with its purpose`);
         assert.match(sql, /Recovery:/, `${name} documents how to recover`);
       }
     });
@@ -177,6 +215,49 @@ describe("migration files", () => {
         const raised = [...read(name).matchAll(/RAISE EXCEPTION '([^']*)'([^;]*);/g)];
         for (const [, , args] of raised) assert.ok(!/"name"|"email"|\.name|\.email/i.test(args), `${name}: ${args}`);
       }
+    });
+  });
+
+  describe("the migration of the final correction changes indexes and privileges, never data", () => {
+    const name = CORRECTION[0];
+    const sql = () => statements(read(name));
+
+    test("it contains no statement that writes or removes a row or a structure, apart from the two index replacements it announces", () => {
+      for (const [pattern, label] of [
+        [/\bDROP\s+(TABLE|COLUMN|TYPE|SCHEMA|CONSTRAINT|TRIGGER|FUNCTION)\b/i, "a DROP of data structures"],
+        [/\bTRUNCATE\b/i, "TRUNCATE"],
+        [/\bDISABLE\s+TRIGGER\b/i, "DISABLE TRIGGER"],
+        [/\bDELETE\s+FROM\b/i, "DELETE FROM"],
+        [/\bINSERT\s+INTO\b/i, "INSERT INTO"],
+        [/\bUPDATE\s+"/i, "UPDATE of a table"],
+        [/\bALTER\s+(TABLE|COLUMN)\b/i, "ALTER TABLE"],
+        [/\bRENAME\b/i, "RENAME"],
+      ]) {
+        assert.ok(!pattern.test(sql()), `${name} contains ${label}`);
+      }
+    });
+
+    test("the only DROPs are the two old name indexes, each announced by a reasoned marker, and each AFTER its replacement was created", () => {
+      const text = read(name);
+      const drops = (code(text).match(/\bDROP\s+INDEX\s+"?[\w]+"?/gi) ?? []).map((d) => d.replace(/\s+/g, " "));
+      assert.deepEqual(drops, ['DROP INDEX "OrgUnit_org_root_name_ci"', 'DROP INDEX "OrgUnit_sibling_name_ci"']);
+      assert.match(text, /-- migration-safety: allow .{8,}\nDROP INDEX "OrgUnit_org_root_name_ci";/);
+      assert.match(text, /-- migration-safety: allow .{8,}\nDROP INDEX "OrgUnit_sibling_name_ci";/);
+      assert.ok(text.indexOf('CREATE UNIQUE INDEX "OrgUnit_org_root_name_active_ci"') < text.indexOf('DROP INDEX "OrgUnit_org_root_name_ci"'));
+      assert.ok(text.indexOf('CREATE UNIQUE INDEX "OrgUnit_sibling_name_active_ci"') < text.indexOf('DROP INDEX "OrgUnit_sibling_name_ci"'));
+    });
+
+    test("the new indexes are the old ones narrowed to ACTIVE units (so creating them cannot fail), and the privilege statement is exact", () => {
+      const text = code(read(name)).replace(/\s+/g, " ");
+      assert.match(text, /CREATE UNIQUE INDEX "OrgUnit_org_root_name_active_ci" ON "OrgUnit" \("organizationId", lower\("name"\)\) WHERE "parentId" IS NULL AND "isActive"/);
+      assert.match(text, /CREATE UNIQUE INDEX "OrgUnit_sibling_name_active_ci" ON "OrgUnit" \("parentId", lower\("name"\)\) WHERE "parentId" IS NOT NULL AND "isActive"/);
+      assert.match(text, /REVOKE ALL ON "OrgUnit" FROM hr_app; GRANT SELECT, INSERT, UPDATE ON "OrgUnit" TO hr_app;/);
+    });
+
+    test("it documents its purpose and its recovery", () => {
+      const text = read(name);
+      assert.match(text, /^-- Phase 1 final correction, migration \d+:/);
+      assert.match(text, /Recovery:/);
     });
   });
 

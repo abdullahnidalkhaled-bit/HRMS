@@ -20,7 +20,14 @@ const [ENUM, BACKFILL, INTEGRITY, ROLE_CHECKS, REQUIRES_UNIT, ATTENDANCE] = [
   "20261209090400_organization_requires_unit",
   "20261209090500_attendance_snapshots_and_one_session_per_workdate",
 ];
-const [ACTIVE_UNIT, WORK_DATE] = ["20261209120000_active_unit_invariant", "20261209120100_attendance_work_date_consistency"];
+const [ACTIVE_UNIT, WORK_DATE, PRIVILEGES, TIME_ZONE, GATE] = [
+  "20261209120000_active_unit_invariant",
+  "20261209120100_attendance_work_date_consistency",
+  "20261209120200_runtime_role_privileges",
+  "20261209130000_business_time_zone",
+  "20261209130100_organization_check_gate",
+];
+const NAMES_AMONG_ACTIVE = "20261209140000_orgunit_names_among_active_units";
 
 const PRISMA_CLI = path.join(h.ROOT, "node_modules", "prisma", "build", "index.js");
 const migrationSql = (name) => fs.readFileSync(path.join(h.ROOT, "prisma", "migrations", name, "migration.sql"), "utf8");
@@ -185,9 +192,47 @@ describe("the Phase 1 migrations fail closed on data that breaks a new rule", ()
     assert.equal(await triggerExists("Attendance_work_date_consistency"), true);
   });
 
-  test("8. the real deploy completes: every migration of the project is recorded as applied, in order", async () => {
-    const last = h.migrationNames().at(-1);
-    assert.deepEqual(h.ctx.staged.through(last), ["20261209120200_runtime_role_privileges"]);
+  test("8. the business time zone starts as the zone of the NEWEST session (it is not guessed), the checks keep working, and the history is not touched", async () => {
+    assert.deepEqual(h.ctx.staged.through(PRIVILEGES), [PRIVILEGES]);
+    // the installation had been writing sessions in Asia/Riyadh (the previous remediation took the zone from the environment):
+    // 2026-12-03 10:00 UTC is 13:00 on the same date there, so the row stays consistent
+    await h.exec(`UPDATE "Attendance" SET "timeZoneSnapshot" = 'Asia/Riyadh' WHERE "id" = 'no-snapshot'`);
+    const [{ before }] = await h.sql(`SELECT md5(string_agg(t::text, '|' ORDER BY t."id")) AS before FROM "Attendance" t`);
+
+    assert.deepEqual(h.ctx.staged.through(TIME_ZONE), [TIME_ZONE]);
+    const [config] = await h.sql(`SELECT "id", "businessTimeZone" FROM "SystemConfiguration"`);
+    assert.deepEqual({ ...config }, { id: 1, businessTimeZone: "Asia/Riyadh" });
+    const [{ after }] = await h.sql(`SELECT md5(string_agg(t::text, '|' ORDER BY t."id")) AS after FROM "Attendance" t`);
+    assert.equal(after, before, "no Attendance row was read for a change or changed by the migration");
+    assert.equal(await triggerExists("SystemConfiguration_guard"), true);
+
+    // the function it replaced is the one of the trigger that already existed: the trigger itself was not touched
+    assert.equal(await triggerExists("Attendance_work_date_consistency"), true);
+  });
+
+  test("9. the gate migration changes functions, not data: the triggers stay, the checks still refuse, and the lock function exists", async () => {
+    assert.deepEqual(h.ctx.staged.through(GATE), [GATE]);
+    for (const name of ["Organization_requires_unit", "OrgUnit_organization_keeps_unit", "Organization_requires_unit_active", "OrgUnit_organization_keeps_unit_active"]) {
+      assert.equal(await triggerExists(name), true, name);
+    }
+    const [{ n }] = await h.sql(`SELECT count(*)::int AS n FROM pg_proc WHERE proname = 'organization_check_gate' AND pronamespace = current_schema()::regnamespace`);
+    assert.equal(n, 1);
+    const error = await h.failure(h.exec(`UPDATE "OrgUnit" SET "isActive" = false`));
+    assert.equal(error?.code, "23514", "every unit of the (active) Organization cannot be deactivated");
+  });
+
+  test("10. the unit-name indexes are narrowed to ACTIVE units: nothing is lost, nothing can fail, history is untouched", async () => {
+    const [{ before }] = await h.sql(`SELECT md5(string_agg(t::text, '|' ORDER BY t."id")) AS before FROM "OrgUnit" t`);
+    assert.deepEqual(h.ctx.staged.through(NAMES_AMONG_ACTIVE), [NAMES_AMONG_ACTIVE]);
+    const [{ after }] = await h.sql(`SELECT md5(string_agg(t::text, '|' ORDER BY t."id")) AS after FROM "OrgUnit" t`);
+    assert.equal(after, before, "no OrgUnit row was read for a change or changed");
+    const indexes = (await h.sql(`SELECT indexname FROM pg_indexes WHERE schemaname = current_schema() AND tablename = 'OrgUnit'`)).map((r) => r.indexname);
+    assert.ok(indexes.includes("OrgUnit_org_root_name_active_ci") && indexes.includes("OrgUnit_sibling_name_active_ci"));
+    assert.ok(!indexes.includes("OrgUnit_org_root_name_ci") && !indexes.includes("OrgUnit_sibling_name_ci"));
+  });
+
+  test("11. the real deploy completes: every migration of the project is recorded as applied, in order", async () => {
+    assert.deepEqual(h.ctx.staged.through(h.migrationNames().at(-1)), [], "nothing is left to apply");
     const recorded = await h.sql("SELECT migration_name FROM _prisma_migrations WHERE finished_at IS NOT NULL ORDER BY started_at");
     assert.deepEqual(recorded.map((r) => r.migration_name), h.migrationNames());
   });

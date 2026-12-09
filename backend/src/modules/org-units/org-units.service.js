@@ -55,10 +55,13 @@ function invalidateTreeCache() {
   treeCache = { expiresAt: 0, tree: null };
 }
 
+// A DEACTIVATED unit is gone as far as this API is concerned (DELETE /api/org-units/:id deactivates, it never deletes a row: see
+// deleteUnit). So every lookup below asks for ACTIVE units: a deactivated unit is not found, cannot be a parent and does not block a name.
+
 // Returns the parent with its Organization: a child always belongs to its parent's Organization.
 async function assertParentExists(db, parentId) {
-  const parent = await db.orgUnit.findUnique({
-    where: { id: parentId },
+  const parent = await db.orgUnit.findFirst({
+    where: { id: parentId, isActive: true },
     select: { id: true, organizationId: true },
   });
   if (!parent)
@@ -67,12 +70,14 @@ async function assertParentExists(db, parentId) {
 }
 
 // The unique indexes cannot give a friendly answer in all cases; this check is for the message, the index is the guard.
-// Names are unique among siblings, and root names (parentId null) per Organization.
+// Names are unique among ACTIVE siblings, and root names (parentId null) per Organization: the name of a deactivated unit is free
+// again (the partial unique indexes of migration orgunit_names_among_active_units say the same).
 async function assertNameFree(db, organizationId, parentId, name, excludeId) {
   const duplicate = await db.orgUnit.findFirst({
     where: {
       organizationId,
       parentId,
+      isActive: true,
       name: { equals: name, mode: "insensitive" },
       ...(excludeId ? { id: { not: excludeId } } : {}),
     },
@@ -124,6 +129,7 @@ async function getTree(actor) {
     const generation = treeGeneration;
     const tree = nest(
       await prisma.orgUnit.findMany({
+        where: { isActive: true },
         select: { id: true, name: true, parentId: true },
         orderBy: { name: "asc" },
       }),
@@ -136,20 +142,20 @@ async function getTree(actor) {
 
   if (actor.role === "MANAGER") return nest(await getSubtreeRows(actor.orgUnitId));
 
-  const own = await prisma.orgUnit.findUnique({
-    where: { id: actor.orgUnitId },
+  const own = await prisma.orgUnit.findFirst({
+    where: { id: actor.orgUnitId, isActive: true },
     select: { id: true, name: true, parentId: true },
   });
   return own ? [{ ...own, children: [] }] : [];
 }
 
 async function getUnit(actor, id) {
-  const unit = await prisma.orgUnit.findUnique({
-    where: { id },
+  const unit = await prisma.orgUnit.findFirst({
+    where: { id, isActive: true },
     select: {
       ...UNIT_SELECT,
       parent: { select: { id: true, name: true } },
-      _count: { select: { children: true, users: true } },
+      _count: { select: { children: { where: { isActive: true } }, users: true } }, // the children it HAS: deactivated ones are gone
     },
   });
   if (!unit)
@@ -169,7 +175,7 @@ async function getUnit(actor, id) {
 async function updateUnit(id, data) {
   return withHierarchyLock(async (tx) => {
     // Everything below is read AFTER the lock was taken, through `tx`, so it cannot be stale.
-    const unit = await tx.orgUnit.findUnique({ where: { id }, select: { ...UNIT_SELECT, organizationId: true } });
+    const unit = await tx.orgUnit.findFirst({ where: { id, isActive: true }, select: { ...UNIT_SELECT, organizationId: true } });
     if (!unit)
       throw new AppError(404, "NOT_FOUND", "Organizational unit not found");
 
@@ -220,11 +226,19 @@ async function updateUnit(id, data) {
   });
 }
 
+// DELETE /api/org-units/:id. The approved architecture says units are DEACTIVATED, never physically deleted: users, attendance
+// and the audit trail keep pointing at them for ever. So this operation sets "isActive" = false and nothing else: the row, its
+// parent, its name and every reference stay as they are. To every endpoint of this API a deactivated unit is simply gone (the
+// tree, GET /:id, being a parent, a user's unit, a name that is taken), which is what the physical delete used to look like, so the
+// answers are the same as before: 204; 404; 409 UNIT_NOT_EMPTY (active children or any users: employees are NOT moved
+// automatically, moving them is an explicit operation of a later phase); 409 LAST_ORG_UNIT. The application role has no DELETE
+// privilege on "OrgUnit" any more (prisma/db-roles.sql). A later phase may add listing and re-activating deactivated units; it must
+// not bring physical deletion back as the normal operation.
 async function deleteUnit(id) {
   await withHierarchyLock(async (tx) => {
-    const unit = await tx.orgUnit.findUnique({
-      where: { id },
-      select: { ...UNIT_SELECT, organizationId: true, _count: { select: { children: true, users: true } } },
+    const unit = await tx.orgUnit.findFirst({
+      where: { id, isActive: true },
+      select: { ...UNIT_SELECT, organizationId: true, _count: { select: { children: { where: { isActive: true } }, users: true } } },
     });
     if (!unit)
       throw new AppError(404, "NOT_FOUND", "Organizational unit not found");
@@ -240,23 +254,28 @@ async function deleteUnit(id) {
         },
       );
     }
-    // An Organization always keeps at least one unit. PostgreSQL enforces it too (deferred constraint trigger
-    // "OrgUnit_organization_keeps_unit"); this is the clear answer. (Phase 3 replaces deletion by deactivation.)
+    // An Organization always keeps at least one unit, and an ACTIVE Organization at least one ACTIVE unit. PostgreSQL enforces both
+    // (deferred constraint triggers "OrgUnit_organization_keeps_unit" and "OrgUnit_organization_keeps_unit_active", which also
+    // refuse this very UPDATE); these are the clear answers.
     const otherUnits = await tx.orgUnit.count({ where: { organizationId: unit.organizationId, id: { not: id } } });
     if (otherUnits === 0) {
       throw new AppError(409, "LAST_ORG_UNIT", "An organization must keep at least one organizational unit");
     }
-    // An ACTIVE Organization also keeps at least one ACTIVE unit (trigger "OrgUnit_organization_keeps_unit_active"). Its own
-    // query: `unit` above is what the audit trail records, and its shape must not change.
-    const state = await tx.orgUnit.findUnique({ where: { id }, select: { isActive: true, organization: { select: { isActive: true } } } });
-    if (state.isActive && state.organization.isActive) {
+    const organization = await tx.organization.findUnique({ where: { id: unit.organizationId }, select: { isActive: true } });
+    if (organization.isActive) {
       const otherActiveUnits = await tx.orgUnit.count({ where: { organizationId: unit.organizationId, id: { not: id }, isActive: true } });
       if (otherActiveUnits === 0) {
         throw new AppError(409, "LAST_ORG_UNIT", "An active organization must keep at least one active organizational unit");
       }
     }
-    await tx.orgUnit.delete({ where: { id } }); // FK Restrict is the last line of defense
-    await audit.record(tx, { action: "ORG_UNIT_DELETED", entity: "OrgUnit", entityId: id, before: unit });
+    await tx.orgUnit.update({ where: { id }, data: { isActive: false }, select: { id: true } });
+    await audit.record(tx, {
+      action: "ORG_UNIT_DEACTIVATED",
+      entity: "OrgUnit",
+      entityId: id,
+      before: { ...unit, isActive: true },
+      after: { ...unit, isActive: false },
+    });
   });
 }
 

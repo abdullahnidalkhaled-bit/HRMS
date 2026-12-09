@@ -13,7 +13,7 @@ const requestContext = require("./requestContext");
 // Passwords, hashes, tokens and reset tokens therefore cannot be written, whatever a caller passes in.
 const ALLOWED_FIELDS = {
   User: ["name", "email", "role", "isActive", "orgUnitId", "mustChangePassword", "passwordChanged", "sessionsRevoked"],
-  OrgUnit: ["name", "parentId"],
+  OrgUnit: ["name", "parentId", "isActive"], // isActive: a unit is deactivated, never deleted (ORG_UNIT_DEACTIVATED)
   Attendance: ["checkInAt", "checkOutAt", "autoClosed", "correctedAt"],
 };
 const SECRET_NAME = /pass|token|secret|hash|authorization|cookie|credential/i;

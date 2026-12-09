@@ -25,11 +25,17 @@
 --
 -- THE MODEL (what the code really does; see src/modules and prisma/seed.js)
 --   "User"                SELECT, INSERT, UPDATE           users are deactivated, never deleted
---   "OrgUnit"             SELECT, INSERT, UPDATE, DELETE   the unit API still deletes empty units (Phase 3 replaces deletion by
---                                                          deactivation; then DELETE is withdrawn here)
---   "Organization"        SELECT, INSERT, UPDATE           INSERT: the first-run seed (and Organization creation later).
---                                                          UPDATE: needed for SELECT ... FOR NO KEY UPDATE, the row lock taken by
---                                                          the "at least one (active) unit" triggers. Never DELETE: deactivated.
+--   "OrgUnit"             SELECT, INSERT, UPDATE           units are DEACTIVATED, never deleted: DELETE /api/org-units/:id sets
+--                                                          "isActive" = false (an UPDATE). No runtime operation deletes a unit.
+--   "Organization"        SELECT, INSERT                   INSERT: the first-run seed (and Organization creation later). NO UPDATE:
+--                                                          nothing in the application updates an Organization, and the "at least
+--                                                          one (active) unit" triggers take no row lock on it any more (they take
+--                                                          one advisory lock, see migration organization_check_gate; they run as
+--                                                          the invoker and only READ it). A later phase that renames, deactivates
+--                                                          or reactivates Organizations adds UPDATE here. Never DELETE: deactivated.
+--   "SystemConfiguration" SELECT                           the business time zone, which the attendance service READS and which the
+--                                                          trigger of "Attendance" compares every new session with. Only the
+--                                                          migration role changes it: the application role can NEVER change it.
 --   "Attendance"          SELECT, INSERT, UPDATE           attendance history is never deleted
 --   "AuditLog"            SELECT, INSERT                   APPEND-ONLY: no UPDATE, no DELETE, no TRUNCATE. The trigger
 --                                                          "AuditLog_append_only" refuses them for everybody as well; both stay.
@@ -41,7 +47,7 @@
 --   statement_timeout                    5 s   no request statement runs longer: the slowest are the user search (trigram index)
 --                                              and the cleanup job, which works in batches of 500 for exactly this reason. It is also
 --                                              the default timeout of a Prisma interactive transaction.
---   lock_timeout                         3 s   waiting for a lock (the hierarchy and administrator locks, the Organization row lock)
+--   lock_timeout                         3 s   waiting for a lock (the hierarchy and administrator locks, the unit-check gate)
 --                                              normally takes milliseconds; a longer wait means a stuck holder, and failing fast
 --                                              is better than piling up requests.
 --   idle_in_transaction_session_timeout  10 s  a transaction left open by a crashed or stuck client would hold locks; Prisma's own
@@ -56,8 +62,9 @@ DECLARE
   target     text := current_schema();
   model      jsonb := '{
     "User":               "SELECT, INSERT, UPDATE",
-    "OrgUnit":            "SELECT, INSERT, UPDATE, DELETE",
-    "Organization":       "SELECT, INSERT, UPDATE",
+    "OrgUnit":            "SELECT, INSERT, UPDATE",
+    "Organization":       "SELECT, INSERT",
+    "SystemConfiguration": "SELECT",
     "Attendance":         "SELECT, INSERT, UPDATE",
     "AuditLog":           "SELECT, INSERT",
     "PasswordResetToken": "SELECT, INSERT, UPDATE, DELETE"

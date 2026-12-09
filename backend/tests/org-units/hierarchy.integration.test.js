@@ -162,8 +162,8 @@ describe("organizational units: hierarchy", () => {
   });
 
   describe("deleting", () => {
-    test("a unit with children or with users cannot be deleted; an empty one can", async () => {
-      const { a, c } = await chain();
+    test("a unit with children or with users cannot be deleted; an empty one can - it is deactivated: the row stays and the API no longer knows it", async () => {
+      const { a, b, c } = await chain();
       const worker = await h.createUser("EMPLOYEE", c.id);
 
       const withChild = await h.req(admin, "delete", `/api/org-units/${a.id}`);
@@ -179,7 +179,14 @@ describe("organizational units: hierarchy", () => {
       // the worker leaves the unit: an active employee always has one, so they move to the Organization's first unit (Phase 1)
       await h.ctx.prisma.user.update({ where: { id: worker.id }, data: { orgUnitId: h.ctx.mainUnit.id } });
       assert.equal((await h.req(admin, "delete", `/api/org-units/${c.id}`)).status, 204);
-      assert.equal(await stored(c), null);
+      const row = await stored(c);
+      assert.ok(row, "the row was NOT deleted");
+      assert.equal(row.isActive, false);
+      assert.equal(await h.ctx.prisma.orgUnit.count(), 4, "no unit row disappeared");
+      assert.deepEqual(await tree(), [["A", [["B", []]]]], "to the API the unit is gone");
+      assert.equal((await h.req(admin, "get", `/api/org-units/${c.id}`)).status, 404);
+      // ... and its parent, which now has no unit below it, can be deactivated in turn (the children that count are the ACTIVE ones)
+      assert.equal((await h.req(admin, "delete", `/api/org-units/${b.id}`)).status, 204);
     });
   });
 

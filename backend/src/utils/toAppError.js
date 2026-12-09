@@ -50,6 +50,15 @@ function fromPrisma(err) {
     return conflict("Operation violates a relation with other records");
   }
 
+  // PostgreSQL's own transaction failures. Prisma gives a MODEL call that was chosen as the victim of a deadlock no code at all (a
+  // PrismaClientUnknownRequestError, never the P2034 above: measured on Prisma 6.19 / PostgreSQL 19), and a raw statement P2010 with
+  // the SQLSTATE in meta. The transaction was rolled back completely, so asking the client to retry is safe:
+  //   40P01 deadlock_detected, 40001 serialization_failure -> 409, retryable;  55P03 lock_not_available (the role's lock_timeout) -> 503.
+  // The SQLSTATE is only MATCHED here, never copied.
+  const sqlstate = err.code === "P2010" ? err.meta?.code : /PostgresError \{ code: "(40P01|40001|55P03)"/.exec(String(err.message))?.[1];
+  if (sqlstate === "40P01" || sqlstate === "40001") return conflict("The operation conflicted with a concurrent request, please retry", { retryable: true });
+  if (sqlstate === "55P03") return unavailable();
+
   // PrismaClientValidationError (the code built an invalid query) and PrismaClientUnknownRequestError / RustPanicError are
   // BUGS of ours, not of the client: they fall through to "unexpected" (a generic 500), their message is never exposed.
   return null;

@@ -18,9 +18,10 @@ const PRIVILEGES = ["SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE", "REFEREN
 const MODEL = {
   Attendance: ["SELECT", "INSERT", "UPDATE"],
   AuditLog: ["SELECT", "INSERT"],
-  OrgUnit: ["SELECT", "INSERT", "UPDATE", "DELETE"],
-  Organization: ["SELECT", "INSERT", "UPDATE"],
+  OrgUnit: ["SELECT", "INSERT", "UPDATE"], // units are DEACTIVATED (an UPDATE), never deleted: no runtime operation needs DELETE
+  Organization: ["SELECT", "INSERT"], // no UPDATE: nothing in the application updates an Organization, and the unit checks need no row lock
   PasswordResetToken: ["SELECT", "INSERT", "UPDATE", "DELETE"],
+  SystemConfiguration: ["SELECT"], // the business time zone: read by the application, changed only by the migration role
   User: ["SELECT", "INSERT", "UPDATE"],
   _prisma_migrations: [],
 };
@@ -132,23 +133,35 @@ describe("the application runs as a restricted database role", () => {
       assert.ok((await h.ctx.appPrisma.organization.findMany()).length >= 1);
     });
 
-    test("2. Organization: read, create (with its first unit), update and rename; never delete", async () => {
+    test("2. Organization: read and create (with its first unit); never update or delete (no application path updates one)", async () => {
       const orgId = id("org");
       await rt.$transaction(async (tx) => {
         await tx.$executeRawUnsafe(`INSERT INTO "Organization" ("id", "name", "updatedAt") VALUES ($1, 'Created by the application', now())`, orgId);
         await tx.$executeRawUnsafe(`INSERT INTO "OrgUnit" ("id", "name", "organizationId", "updatedAt") VALUES ($1, 'First', $2, now())`, id("u"), orgId);
       });
-      assert.equal(await h.failure(rt.$executeRawUnsafe(`UPDATE "Organization" SET "name" = 'Renamed by the application' WHERE "id" = $1`, orgId)), null);
-      const denied = await h.failure(rt.$executeRawUnsafe(`DELETE FROM "Organization" WHERE "id" = $1`, orgId));
-      assert.equal(denied?.code, "42501");
-      assert.match(denied.message, PRIVILEGE_DENIED);
+      for (const statement of [`UPDATE "Organization" SET "name" = 'Renamed by the application' WHERE "id" = $1`, `UPDATE "Organization" SET "isActive" = false WHERE "id" = $1`, `DELETE FROM "Organization" WHERE "id" = $1`]) {
+        const denied = await h.failure(rt.$executeRawUnsafe(statement, orgId));
+        assert.equal(denied?.code, "42501", statement);
+        assert.match(denied.message, PRIVILEGE_DENIED);
+      }
     });
 
-    test("3. Units: create, rename, move, delete an empty one", async () => {
+    test("3. Units: create, rename, move and DEACTIVATE (the way a unit goes away); never delete", async () => {
       const unitId = id("u");
       assert.equal(await h.failure(rt.$executeRawUnsafe(`INSERT INTO "OrgUnit" ("id", "name", "organizationId", "updatedAt") VALUES ($1, 'Second', $2, now())`, unitId, org.id)), null);
       assert.equal(await h.failure(rt.$executeRawUnsafe(`UPDATE "OrgUnit" SET "name" = 'Second renamed', "parentId" = $2 WHERE "id" = $1`, unitId, unit.id)), null);
-      assert.equal(await h.failure(rt.$executeRawUnsafe(`DELETE FROM "OrgUnit" WHERE "id" = $1`, unitId)), null);
+      assert.equal(await h.failure(rt.$executeRawUnsafe(`UPDATE "OrgUnit" SET "isActive" = false WHERE "id" = $1`, unitId)), null, "deactivation works for the application role");
+      assert.equal((await h.sql(`SELECT "isActive" FROM "OrgUnit" WHERE "id" = $1`, unitId))[0].isActive, false);
+
+      // a PHYSICAL delete is refused by the privilege rule, active or not - and the row is still there
+      for (const target of [unitId, unit.id]) {
+        const denied = await h.failure(rt.$executeRawUnsafe(`DELETE FROM "OrgUnit" WHERE "id" = $1`, target));
+        assert.equal(denied?.code, "42501");
+        assert.match(denied.message, /permission denied for table/i, "the PRIVILEGE rule answered, not a trigger or a foreign key");
+        assert.equal((await h.sql(`SELECT count(*)::int AS n FROM "OrgUnit" WHERE "id" = $1`, target))[0].n, 1);
+      }
+      const truncate = await h.failure(rt.$executeRawUnsafe(`TRUNCATE "OrgUnit" CASCADE`));
+      assert.equal(truncate?.code, "42501");
     });
 
     test("4. Users: create and update; never delete", async () => {
@@ -325,33 +338,61 @@ describe("the application runs as a restricted database role", () => {
     });
   });
 
-  describe("11-12. the Organization row lock of the unit triggers works, and needs exactly the UPDATE privilege", () => {
-    test("11. the application role can lock an Organization row (SELECT ... FOR NO KEY UPDATE) inside a transaction", async () => {
+  describe("11-12. the unit / Organization checks work for the application role WITHOUT any privilege to update an Organization", () => {
+    test("11. the application role cannot lock an Organization row (it has no UPDATE), and no check needs it to", async () => {
       const { organization } = await h.createOrganization("Lock test", "Lock unit");
-      const rows = await rt.$transaction((tx) => tx.$queryRawUnsafe(`SELECT "id" FROM "Organization" WHERE "id" = $1 FOR NO KEY UPDATE`, organization.id));
-      assert.equal(rows.length, 1);
+      const lock = await h.failure(rt.$transaction((tx) => tx.$queryRawUnsafe(`SELECT "id" FROM "Organization" WHERE "id" = $1 FOR NO KEY UPDATE`, organization.id)));
+      assert.match(lock?.message ?? "", /permission denied for table/i);
     });
 
-    test("12. the unit triggers (they take that lock as the invoker) work for the application role: delete one of two units", async () => {
+    test("12. the checks (they run as the invoker, SELECT only) work for it: deactivate one of two units, refuse the last, move, create", async () => {
       const { organization, unit } = await h.createOrganization("Trigger test", "First");
-      await h.createOrgUnit({ organizationId: organization.id, name: "Second" });
-      assert.equal(await h.failure(rt.$executeRawUnsafe(`DELETE FROM "OrgUnit" WHERE "id" = $1`, unit.id)), null);
+      const second = await h.createOrgUnit({ organizationId: organization.id, name: "Second" });
+      const other = await h.createOrganization("Trigger test target", "Target first");
+      assert.equal(await h.failure(rt.$executeRawUnsafe(`UPDATE "OrgUnit" SET "isActive" = false WHERE "id" = $1`, unit.id)), null);
+      const last = await h.failure(rt.$executeRawUnsafe(`UPDATE "OrgUnit" SET "isActive" = false WHERE "id" = $1`, second.id));
+      assert.equal(last?.code, "23514", "the invariant is enforced for this role too");
+      assert.equal(await h.failure(rt.$executeRawUnsafe(`UPDATE "OrgUnit" SET "organizationId" = $2 WHERE "id" = $1`, unit.id, other.organization.id)), null);
+      assert.equal((await h.sql(`SELECT "organizationId" FROM "OrgUnit" WHERE "id" = $1`, unit.id))[0].organizationId, other.organization.id);
     });
 
-    test("the documented claim is TRUE: without UPDATE on Organization the lock - and so every unit change - is refused (and the privilege is restored)", async () => {
-      const { organization, unit } = await h.createOrganization("Claim test", "First");
-      await h.createOrgUnit({ organizationId: organization.id, name: "Second" });
-      await h.exec(`REVOKE UPDATE ON "Organization" FROM "${role}"`);
+    test("the earlier claim 'UPDATE on Organization is needed for the lock' is retired, and the PostgreSQL fact behind it is recorded: a COLUMN-level UPDATE would have been enough", async () => {
+      // On a scratch table of this test schema: FOR NO KEY UPDATE needs UPDATE on at least one column, nothing more.
+      await h.exec(`CREATE TABLE "IT_lock_fact" ("id" integer PRIMARY KEY, "payload" text)`);
       try {
-        const lock = await h.failure(rt.$transaction((tx) => tx.$queryRawUnsafe(`SELECT "id" FROM "Organization" WHERE "id" = $1 FOR NO KEY UPDATE`, organization.id)));
-        assert.match(lock?.message ?? "", /permission denied for table/i);
-        const trigger = await h.failure(rt.$executeRawUnsafe(`DELETE FROM "OrgUnit" WHERE "id" = $1`, unit.id));
-        assert.equal(trigger?.code, "42501", "the trigger could not take its lock");
-        assert.equal((await h.sql(`SELECT count(*)::int AS n FROM "OrgUnit" WHERE "organizationId" = $1`, organization.id))[0].n, 2, "so nothing was deleted");
+        await h.exec(`INSERT INTO "IT_lock_fact" VALUES (1, 'x')`);
+        await h.exec(`GRANT SELECT ON "IT_lock_fact" TO "${role}"`);
+        const lock = () => rt.$transaction((tx) => tx.$queryRawUnsafe(`SELECT "id" FROM "IT_lock_fact" WHERE "id" = 1 FOR NO KEY UPDATE`));
+        assert.equal((await h.failure(lock()))?.code, "42501", "SELECT alone: refused");
+        await h.exec(`GRANT UPDATE ("payload") ON "IT_lock_fact" TO "${role}"`);
+        assert.equal(await h.failure(lock()), null, "a single column-level UPDATE: the lock is granted");
+        const rewrite = await h.failure(rt.$executeRawUnsafe(`UPDATE "IT_lock_fact" SET "id" = 2 WHERE "id" = 1`));
+        assert.equal(rewrite?.code, "42501", "... while the other columns stay unwritable");
       } finally {
-        await h.exec(`GRANT UPDATE ON "Organization" TO "${role}"`);
+        await h.exec(`DROP TABLE "IT_lock_fact"`);
       }
-      assert.equal(await h.failure(rt.$executeRawUnsafe(`DELETE FROM "OrgUnit" WHERE "id" = $1`, unit.id)), null, "restored: it works again");
     });
+  });
+
+  describe("13. SystemConfiguration (the business time zone): readable by the application role, changeable by nobody but the migration role", () => {
+    test("the application role reads it", async () => {
+      const rows = await rt.$queryRawUnsafe(`SELECT "id", "businessTimeZone" FROM "SystemConfiguration"`);
+      assert.deepEqual(rows.map((r) => ({ ...r })), [{ id: 1, businessTimeZone: "UTC" }]);
+    });
+
+    for (const [label, statement] of [
+      ["UPDATE the zone", `UPDATE "SystemConfiguration" SET "businessTimeZone" = 'Asia/Riyadh'`],
+      ["INSERT another row", `INSERT INTO "SystemConfiguration" ("id", "businessTimeZone") VALUES (2, 'UTC')`],
+      ["DELETE the row", `DELETE FROM "SystemConfiguration"`],
+      ["TRUNCATE the table", `TRUNCATE "SystemConfiguration"`],
+      ["switch off its guard", `ALTER TABLE "SystemConfiguration" DISABLE TRIGGER "SystemConfiguration_guard"`],
+    ]) {
+      test(`the application role cannot ${label}: SQLSTATE 42501, and the zone is unchanged`, async () => {
+        const error = await h.failure(rt.$executeRawUnsafe(statement));
+        assert.equal(error?.code, "42501");
+        assert.match(error.message, PRIVILEGE_DENIED);
+        assert.equal((await h.sql(`SELECT "businessTimeZone" FROM "SystemConfiguration"`))[0].businessTimeZone, "UTC");
+      });
+    }
   });
 });

@@ -166,20 +166,10 @@ function parseLogLevel() {
 
 
 // ---- Business time zone (BIZ-2) -------------------------------------------------------------------------
-// The company works in ONE IANA time zone (e.g. Asia/Riyadh). It decides which calendar day an attendance
-// session belongs to. The server's own time zone is never used.
-function parseTimezone(name, fallback) {
-  const raw = (process.env[name] ?? "").trim();
-  if (raw === "") return fallback;
-  const looksIana = raw === "UTC" || /^[A-Za-z_]+(?:[/][A-Za-z0-9_+-]+)+$/.test(raw);
-  try {
-    if (!looksIana) throw new Error("not an IANA name");
-    new Intl.DateTimeFormat("en-US", { timeZone: raw });
-  } catch {
-    throw configError(`${name} must be an IANA time zone such as "Asia/Riyadh" or "UTC", got "${raw}"`);
-  }
-  return raw;
-}
+// The company works in ONE IANA time zone (e.g. Asia/Riyadh). It decides which calendar day an attendance session belongs to.
+// It is NOT configured here: it is a row of the database ("SystemConfiguration", migration business_time_zone), because the database
+// itself has to check every session against it and the application role must not be able to change it. The variable
+// COMPANY_TIMEZONE of earlier versions is no longer read; server.js says so when it is still set.
 
 module.exports = {
   port: Number(PORT) || 3000,
@@ -206,5 +196,4 @@ module.exports = {
   passwordHashing,
   passwordReset,
   logLevel: parseLogLevel(),
-  companyTimezone: parseTimezone("COMPANY_TIMEZONE", "UTC"),
 };

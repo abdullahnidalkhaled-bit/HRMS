@@ -1,6 +1,6 @@
 const { Prisma } = require("@prisma/client");
 const prisma = require("../../config/db");
-const { attendance: policy, companyTimezone } = require("../../config/env");
+const { attendance: policy } = require("../../config/env");
 const AppError = require("../../utils/AppError");
 const audit = require("../../utils/audit");
 const { getVisibleUnitIds } = require("../../utils/orgTree");
@@ -42,15 +42,18 @@ const isUniqueViolation = (err) => err.code === "P2002" || (err.code === "P2010"
 const alreadyCheckedIn = (details) => new AppError(409, "ALREADY_CHECKED_IN", "You are already checked in", details);
 const notCheckedIn = () => new AppError(409, "NOT_CHECKED_IN", "You have no open check-in");
 
-// The day an attendance session belongs to is the calendar day in the COMPANY's time zone (BIZ-2): see the SQL
-// function hr_work_date (migration attendance_user_indexes_and_work_date) and COMPANY_TIMEZONE. The zone is stored with the
-// session ("timeZoneSnapshot"): the database checks that workDate really is the date of checkInAt in that zone (trigger
-// "Attendance_work_date_consistency", migration attendance_work_date_consistency).
+// The day an attendance session belongs to is the calendar day in the COMPANY's time zone (BIZ-2): see the SQL function
+// hr_work_date (migration attendance_user_indexes_and_work_date). That zone is DATA OF THE DATABASE, "SystemConfiguration"
+// ("businessTimeZone", migration business_time_zone), which this role can only read: the same statement reads it, derives the
+// workDate from it and stores it with the session ("timeZoneSnapshot"). The trigger "Attendance_work_date_consistency" checks that
+// pair again, whoever writes. No row (the table was emptied) means no session: the INSERT stores nothing and this throws.
 async function insertSession(db, userId) {
   const rows = await db.$queryRaw`
     INSERT INTO "Attendance" ("id", "userId", "checkInAt", "workDate", "timeZoneSnapshot", "createdAt")
-    VALUES (gen_random_uuid()::text, ${userId}, ${NOW}, "hr_work_date"(${NOW}, ${companyTimezone}), ${companyTimezone}, ${NOW})
+    SELECT gen_random_uuid()::text, ${userId}, ${NOW}, "hr_work_date"(${NOW}, c."businessTimeZone"), c."businessTimeZone", ${NOW}
+      FROM "SystemConfiguration" c WHERE c."id" = 1
     RETURNING ${COLUMNS}`;
+  if (rows.length === 0) throw new Error("The business time zone is not configured (the SystemConfiguration row is missing)");
   return rows[0];
 }
 

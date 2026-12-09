@@ -12,10 +12,13 @@ const path = require("node:path");
 const h = require("../support/db");
 
 const SCRIPT = fs.readFileSync(path.join(h.ROOT, "prisma", "db-roles.sql"), "utf8");
-const PRIVILEGE_MIGRATION = fs.readFileSync(path.join(h.ROOT, "prisma", "migrations", "20261209120200_runtime_role_privileges", "migration.sql"), "utf8");
+const migrationSql = (name) => fs.readFileSync(path.join(h.ROOT, "prisma", "migrations", name, "migration.sql"), "utf8");
+const PRIVILEGE_MIGRATION = migrationSql("20261209120200_runtime_role_privileges");
+// The privilege statements of a migration are one DO block named $grants$ (the other statements of the migration are not run here).
+const grantsBlock = (name) => migrationSql(name).match(/DO \$grants\$[\s\S]*?\$grants\$;/)[0];
 const PRIVILEGES = ["SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER"];
 
-describe("prisma/db-roles.sql and the runtime_role_privileges migration", () => {
+describe("prisma/db-roles.sql and the privilege statements of the migrations", () => {
   before(() => h.start({ app: false }));
   after(() => h.stop());
 
@@ -59,9 +62,10 @@ describe("prisma/db-roles.sql and the runtime_role_privileges migration", () => 
   const EXPECTED = {
     Attendance: ["INSERT", "SELECT", "UPDATE"],
     AuditLog: ["INSERT", "SELECT"],
-    OrgUnit: ["DELETE", "INSERT", "SELECT", "UPDATE"],
-    Organization: ["INSERT", "SELECT", "UPDATE"],
+    OrgUnit: ["INSERT", "SELECT", "UPDATE"], // units are deactivated, never deleted
+    Organization: ["INSERT", "SELECT"],
     PasswordResetToken: ["DELETE", "INSERT", "SELECT", "UPDATE"],
+    SystemConfiguration: ["SELECT"],
     User: ["INSERT", "SELECT", "UPDATE"],
     _prisma_migrations: [],
   };
@@ -211,6 +215,47 @@ describe("prisma/db-roles.sql and the runtime_role_privileges migration", () => 
         assert.deepEqual(got._prisma_migrations, []);
         assert.deepEqual(got.User, [], "it grants nothing on any other table");
       });
+    });
+
+    test("business_time_zone: the application role gets SELECT on SystemConfiguration and nothing else (what default privileges handed over is removed)", async () => {
+      await withRole(async (role) => {
+        await h.exec(`GRANT ALL ON "SystemConfiguration" TO "${role}"`);
+        const block = grantsBlock("20261209130000_business_time_zone").replaceAll("hr_app", role);
+        assert.equal(await h.failure(h.exec(block)), null);
+        assert.deepEqual((await privilegesOf(role)).SystemConfiguration, ["SELECT"]);
+        assert.deepEqual((await privilegesOf(role)).User, [], "nothing else was granted");
+      });
+    });
+
+    test("organization_check_gate: UPDATE on Organization is withdrawn, SELECT and INSERT stay, and nothing else changes", async () => {
+      await withRole(async (role) => {
+        await h.exec(`GRANT SELECT, INSERT, UPDATE ON "Organization" TO "${role}"`); // the previous model
+        await h.exec(`GRANT SELECT, INSERT, UPDATE, DELETE ON "OrgUnit" TO "${role}"`);
+        const block = grantsBlock("20261209130100_organization_check_gate").replaceAll("hr_app", role);
+        assert.equal(await h.failure(h.exec(block)), null);
+        const got = await privilegesOf(role);
+        assert.deepEqual(got.Organization, ["INSERT", "SELECT"]);
+        assert.deepEqual(got.OrgUnit, ["DELETE", "INSERT", "SELECT", "UPDATE"], "other tables are not touched");
+      });
+    });
+
+    test("orgunit_names_among_active_units: DELETE on OrgUnit is withdrawn (what an older setup handed over), SELECT, INSERT, UPDATE stay, nothing else changes", async () => {
+      await withRole(async (role) => {
+        await h.exec(`GRANT SELECT, INSERT, UPDATE, DELETE, TRUNCATE ON "OrgUnit" TO "${role}"`); // the previous model, and more
+        await h.exec(`GRANT SELECT, INSERT, UPDATE, DELETE ON "PasswordResetToken" TO "${role}"`);
+        const block = grantsBlock("20261209140000_orgunit_names_among_active_units").replaceAll("hr_app", role);
+        assert.equal(await h.failure(h.exec(block)), null);
+        const got = await privilegesOf(role);
+        assert.deepEqual(got.OrgUnit, ["INSERT", "SELECT", "UPDATE"]);
+        assert.deepEqual(got.PasswordResetToken, ["DELETE", "INSERT", "SELECT", "UPDATE"], "other tables are not touched");
+      });
+    });
+
+    test("both privilege statements do nothing when the role does not exist", async () => {
+      const absent = `hr_it_absent_${crypto.randomBytes(3).toString("hex")}`;
+      for (const name of ["20261209130000_business_time_zone", "20261209130100_organization_check_gate", "20261209140000_orgunit_names_among_active_units"]) {
+        assert.equal(await h.failure(h.exec(grantsBlock(name).replaceAll("hr_app", absent))), null, name);
+      }
     });
 
     test("is repeatable, and does nothing at all when the role does not exist", async () => {
