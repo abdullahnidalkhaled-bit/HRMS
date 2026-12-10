@@ -1,3 +1,5 @@
+// PHASE 9: the migrations this file exercises are the ARCHIVED HISTORY (prisma/migration-history: the 29 that the single baseline replaced, byte for byte what was applied). Nothing in
+// this file changed but where it reads them from: it keeps proving that the old upgrade path behaved as approved, and baseline-equivalence.integration.test.js proves that the baseline equals it.
 // Static guards on the migration files (no database needed). A small, current replacement for the "check-migrations" script that
 // was removed with the old test suite; it protects what Phase 1 promised:
 //   1. an APPLIED migration is history: the five original migrations are sealed by their SHA-256 and must never change;
@@ -10,7 +12,8 @@ const crypto = require("node:crypto");
 const fs = require("node:fs");
 const path = require("node:path");
 
-const MIGRATIONS = path.resolve(__dirname, "..", "..", "prisma", "migrations");
+// The ARCHIVED history: the 29 migrations the baseline replaced (Phase 9), sealed exactly as before. The baseline itself is guarded by migration-baseline.unit.test.js.
+const MIGRATIONS = path.resolve(__dirname, "..", "..", "prisma", "migration-history");
 
 // SHA-256 of each sealed migration (line endings normalized to LF, so a Windows checkout compares equal).
 const SEALED = {
@@ -113,7 +116,7 @@ const statements = (sql) => code(sql).replace(/'(?:[^']|'')*'/g, "''");
 const executable = (sql) => code(sql).replace(/\s+/g, " ").trim();
 
 describe("migration files", () => {
-  test("the migrations of the project are exactly the sealed originals, the six Phase 1 migrations, the five remediation migrations, the one of the final correction, the two of Phase 2, the three of Phase 3, the three of Phase 4 and the four of Phase 5", () => {
+  test("the ARCHIVED history (prisma/migration-history) is exactly the sealed originals, the six Phase 1 migrations, the five remediation migrations, the one of the final correction, the two of Phase 2, the three of Phase 3, the three of Phase 4 and the four of Phase 5", () => {
     const names = fs
       .readdirSync(MIGRATIONS, { withFileTypes: true })
       .filter((entry) => entry.isDirectory())

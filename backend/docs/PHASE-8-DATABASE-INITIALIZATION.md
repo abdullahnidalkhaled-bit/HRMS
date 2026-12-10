@@ -1,5 +1,7 @@
 # Phase 8 - Production database initialization (fresh database `hrms-system-db`)
 
+> **Phase 9 note:** after this report the 29 migrations listed in section 4 were replaced by ONE baseline migration (`20261214000000_baseline`; the 29 are archived in `prisma/migration-history/`). The database itself was not touched by that change except its migration history (README, "Database migrations"). This report describes the state at the end of Phase 8.
+
 Date of the work: 2026-12-10. Repository HEAD at the start: `e89dc6e` (Phase 7, committed by the user). Nothing was committed, pushed or deployed by this phase.
 No password, token or connection string appears in this report.
 

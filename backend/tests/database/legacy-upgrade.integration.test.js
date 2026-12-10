@@ -1,3 +1,5 @@
+// PHASE 9: the migrations this file exercises are the ARCHIVED HISTORY (prisma/migration-history: the 29 that the single baseline replaced, byte for byte what was applied). Nothing in
+// this file changed but where it reads them from: it keeps proving that the old upgrade path behaved as approved, and baseline-equivalence.integration.test.js proves that the baseline equals it.
 // Phase 1 acceptance: a LEGACY installation (the five original migrations applied, data shaped like the real installation, see
 // tests/support/legacy.js) is upgraded by the Phase 1 migrations, exactly as `prisma migrate deploy` does it.
 //
@@ -73,7 +75,7 @@ describe("upgrading a legacy installation to the Phase 1 foundation", () => {
     fingerprintBefore = await fingerprint();
 
     // 2. the upgrade: every migration after the baseline
-    applied = h.ctx.staged.through(h.migrationNames().at(-1));
+    applied = h.ctx.staged.through(h.historyNames().at(-1));
     fingerprintAfter = await fingerprint();
   });
   after(() => h.stop());
@@ -88,7 +90,7 @@ describe("upgrading a legacy installation to the Phase 1 foundation", () => {
     test("exactly the six Phase 1 migrations, the five remediation migrations, the final correction, the two of Phase 2, the three of Phase 3, the three of Phase 4 and the four of Phase 5 were applied, in order, and the five originals were not touched", async () => {
       assert.deepEqual(applied, [...PHASE_1, ...REMEDIATION, ...PHASE_2, ...PHASE_3, ...PHASE_4, ...PHASE_5]);
       const recorded = await h.sql("SELECT migration_name, finished_at IS NOT NULL AS done, rolled_back_at IS NOT NULL AS rolled_back FROM _prisma_migrations ORDER BY started_at");
-      assert.deepEqual(recorded.map((r) => r.migration_name), h.migrationNames());
+      assert.deepEqual(recorded.map((r) => r.migration_name), h.historyNames());
       assert.ok(recorded.every((r) => r.done && !r.rolled_back));
     });
 

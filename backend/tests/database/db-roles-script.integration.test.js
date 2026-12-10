@@ -1,3 +1,5 @@
+// PHASE 9: the migrations this file exercises are the ARCHIVED HISTORY (prisma/migration-history: the 29 that the single baseline replaced, byte for byte what was applied). Nothing in
+// this file changed but where it reads them from (the privilege statements of the originals are what db-roles.sql is compared with; the baseline repeats their net effect and baseline-equivalence.integration.test.js proves it).
 // prisma/db-roles.sql (the permission model of the application role) and the migration runtime_role_privileges, tested as what
 // they are: scripts that change privileges. The script must be repeatable, must REMOVE drift (privileges an old database collected),
 // must never create a role or a password, and must stop - changing nothing - when the situation is not what it expects.
@@ -12,7 +14,7 @@ const path = require("node:path");
 const h = require("../support/db");
 
 const SCRIPT = fs.readFileSync(path.join(h.ROOT, "prisma", "db-roles.sql"), "utf8");
-const migrationSql = (name) => fs.readFileSync(path.join(h.ROOT, "prisma", "migrations", name, "migration.sql"), "utf8");
+const migrationSql = (name) => fs.readFileSync(path.join(h.HISTORY_DIR, name, "migration.sql"), "utf8");
 const PRIVILEGE_MIGRATION = migrationSql("20261209120200_runtime_role_privileges");
 // The privilege statements of a migration are one DO block named $grants$ (the other statements of the migration are not run here).
 const grantsBlock = (name) => migrationSql(name).match(/DO \$grants\$[\s\S]*?\$grants\$;/)[0];

@@ -1,3 +1,5 @@
+// PHASE 9: the migrations this file exercises are the ARCHIVED HISTORY (prisma/migration-history: the 29 that the single baseline replaced, byte for byte what was applied). Nothing in
+// this file changed but where it reads them from: it keeps proving that the old upgrade path behaved as approved, and baseline-equivalence.integration.test.js proves that the baseline equals it.
 // The Phase 1 migrations (and the remediation migrations that follow them) FAIL CLOSED: when the existing data would break a new rule they stop with an explanation and change
 // NOTHING - they never rename, delete, deactivate, assign or guess to make the rule fit.
 //
@@ -36,7 +38,7 @@ const [EMP_HISTORY, EMP_RECORDING, IMMUTABLE] = ["20261212100000_employee_unit_h
 const [HISTORY, RECORDING, ACYCLIC] = ["20261211100000_manager_assignment_history", "20261211100100_manager_assignment_recording", "20261211100200_orgunit_hierarchy_acyclic"];
 
 const PRISMA_CLI = path.join(h.ROOT, "node_modules", "prisma", "build", "index.js");
-const migrationSql = (name) => fs.readFileSync(path.join(h.ROOT, "prisma", "migrations", name, "migration.sql"), "utf8");
+const migrationSql = (name) => fs.readFileSync(path.join(h.HISTORY_DIR, name, "migration.sql"), "utf8");
 
 // Runs a script atomically (one implicit transaction, like a migration file) through the Prisma CLI. Never throws.
 function runScript(sqlText) {
@@ -443,8 +445,8 @@ describe("the Phase 1 migrations fail closed on data that breaks a new rule", ()
   });
 
   test("23. the real deploy completes: every migration of the project is recorded as applied, in order", async () => {
-    assert.deepEqual(h.ctx.staged.through(h.migrationNames().at(-1)), [], "nothing is left to apply");
+    assert.deepEqual(h.ctx.staged.through(h.historyNames().at(-1)), [], "nothing is left to apply");
     const recorded = await h.sql("SELECT migration_name FROM _prisma_migrations WHERE finished_at IS NOT NULL ORDER BY started_at");
-    assert.deepEqual(recorded.map((r) => r.migration_name), h.migrationNames());
+    assert.deepEqual(recorded.map((r) => r.migration_name), h.historyNames());
   });
 });

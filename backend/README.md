@@ -125,7 +125,7 @@ run again and again: every run uses its own names and e-mail addresses. From a t
 ## Project structure
 
 ```
-prisma/            schema, migrations, seed
+prisma/            schema, migrations (the single baseline, then whatever follows it), migration-history (the 29 it replaced, archived), seed
 postman/           Postman collection and environment
 src/
   config/          env validation, Prisma client
@@ -799,12 +799,67 @@ Closes every forgotten session nobody has checked in over, with the same rule as
 
 ## Database migrations
 
+### The baseline (Phase 9)
+
+The project has **one** migration to start from: `prisma/migrations/20261214000000_baseline`. It replaced the 29 forward-only migrations of the first phases
+(`20261129085436_init` … `20261213100300_audit_log_ip_address`), which only existed to upgrade databases that no longer exist. Those 29 are kept, **untouched and byte for byte what was
+applied**, in `prisma/migration-history/` (see the README there): Prisma never reads that folder, nothing in it is ever applied again, and the tests below use it as proof.
+
+The baseline is **not written by hand and not a concatenation**: it is `pg_dump --schema-only` of the approved schema, cleaned to behave like every other migration (no session settings, no
+owner, no schema qualification), plus the extension `pg_trgm`, the privileges the migrations granted to the application role (only when the role exists), and the one row of data every
+installation needs (`SystemConfiguration`: zone `UTC`, cutover = the moment it runs). It creates objects and never drops or alters one, and it writes no Organization, unit or account.
+
 ```bash
-npx prisma migrate dev         # while you change schema.prisma: creates and applies a new migration
-npx prisma migrate deploy      # applies the existing migrations to a database (as MIGRATE_DATABASE_URL)
+npx prisma migrate deploy      # a NEW database: applies the baseline (and every migration added after it); as MIGRATE_DATABASE_URL
+npx prisma migrate dev         # while you change schema.prisma: creates and applies a NEW migration, after the baseline
 ```
 
-Migrations are only ever **added**; an applied migration file is never edited.
+* **Forward-only.** Migrations are only ever **added**. The baseline, like every applied migration, is never edited: a schema change is a new folder after it (`tests/database/migration-baseline.unit.test.js` seals its executable SQL).
+* **Empty databases only.** On a database that already has the schema the baseline stops at its first statement and changes nothing (one transaction; proven by `baseline-fail-closed.integration.test.js`).
+* **Run `prisma/db-roles.sql` after `migrate deploy`**, as always (above, "Database roles"): the baseline's own grants are only the net grants of the old migrations.
+* Names in code comments and in the notes below (`…attendance_snapshot_guards`, "Phase 5 migration 2") refer to the archived migrations; the objects they made are in the baseline.
+
+#### Adopting the baseline: a database that the 29 original migrations built
+
+Such a database (for example `hrms-system-db` before Phase 9) lists the 29 names in `_prisma_migrations` and has the baseline pending. **Do not run `migrate deploy` on it**: it would try to create what exists.
+The baseline is *recorded* instead, so that nothing but the migration history changes - no table, no row of data, no privilege:
+
+```bash
+# 1. a backup, and a copy of the history rows (this is your way back)
+pg_dump -Fc -f before-baseline.dump "$MIGRATE_DATABASE_URL"
+pg_dump -Fc -t _prisma_migrations -f prisma-migrations-before.dump "$MIGRATE_DATABASE_URL"
+
+# 2. verify the premise: the history is exactly the 29, all finished, and the schema has not drifted (only the eleven known statements, below)
+npx prisma migrate status        # (reports the 29 as "not found locally" and the baseline as not applied: that is the situation this procedure solves)
+npx prisma migrate diff --from-url "$MIGRATE_DATABASE_URL" --to-schema-datamodel prisma/schema.prisma --script
+
+# 3. replace the history (as the migration role): delete the 29 rows, record the baseline as applied WITHOUT running it
+psql "$MIGRATE_DATABASE_URL" -c 'DELETE FROM "_prisma_migrations"'
+npx prisma migrate resolve --applied 20261214000000_baseline
+
+# 4. verify
+npx prisma migrate status        # "Database schema is up to date!"
+npx prisma migrate deploy        # "No pending migrations to apply."
+```
+
+**Rollback** (before anything else changed the history): `pg_restore --clean --if-exists -d "$MIGRATE_DATABASE_URL" -t _prisma_migrations prisma-migrations-before.dump` puts the 29 rows back exactly as they were.
+Data and objects are never touched by this procedure, so there is nothing else to undo. `tests/database/baseline-adoption.integration.test.js` runs this procedure against a database with data in it,
+with the real Prisma CLI, and proves: the status is wrong before and clean after, `migrate deploy` has nothing to do, not one row and not one object changed, the recorded checksum is the baseline file's, and the saved rows restore the old history column for column.
+A database whose history is **not** exactly those 29 migrations (a partial or an older one) must first be brought to them with the archived migrations (`prisma/migration-history/`, copied into a scratch Prisma project): the baseline cannot upgrade anything.
+
+#### What proves the baseline
+
+| Guard | Proves |
+|---|---|
+| `tests/database/baseline-equivalence.integration.test.js` | the 29 archived migrations (one schema) and the baseline alone (another schema of the same test database) give the same tables, **columns in the same order**, constraints, indexes, triggers, **function bodies (MD5)**, enums, extension, privileges of the application role (tables and columns) and comments; plus the one data row |
+| `tests/database/migration-baseline.unit.test.js` (no database) | the baseline is the first migration; its executable SQL is sealed; it only creates (no DROP, TRUNCATE, DELETE, UPDATE, RENAME); the census (9 tables, 22 functions, 20 triggers, 33 indexes besides the primary keys, 38 constraints, 9 composite same-Organization foreign keys); the only data is the configuration row; the privilege block is exact and conditional |
+| `tests/database/baseline-fail-closed.integration.test.js` | applied to a database that has the schema, or part of it (a table, the enum, a function), it is refused and leaves nothing behind; its grants are conditional on the role and equal the net grants of the migrations |
+| `tests/database/baseline-adoption.integration.test.js` | the adoption procedure above, with data, and its rollback |
+| `legacy-upgrade`, `migration-fail-closed`, `migration-safety.unit`, `db-roles-script` | unchanged: they keep exercising and sealing the **archived** 29 (the old upgrade path, still proven) |
+
+### The archived migrations: how the original 29 behaved
+
+The notes below describe the original migrations (now in `prisma/migration-history/`); they stay as the design record. Where they say `migrate deploy`, read: it applied those migrations when the database was built.
 
 `…orgunit_name_uniqueness_ci` makes sibling organization-unit names unique ignoring case ("Sales" and "sales" under the
 same parent are the same name). If such duplicates already exist the migration **stops with the list of them and changes
@@ -982,7 +1037,7 @@ superuser: that is a deliberate act of a privileged role, as for the audit trigg
   the invariant allows; 36 transactions moving units in a cycle between three Organizations, 60 with two moves each in opposing orders, and
   100 random mixed ones: no deadlock, no violation (a measured result, not a proof for every possible workload).
 
-**Before migrating a real database:** take a backup, rehearse on a restored copy
+**Before migrating a real database** (a new one needs only `migrate deploy`; one that the 29 original migrations built adopts the baseline instead, above): take a backup, rehearse on a restored copy
 (`pg_dump -Fc` → create a `*_test` database → `pg_restore` → `prisma migrate deploy` there, then `db-roles.sql`), and only then run
 `npx prisma migrate deploy` and `npx prisma db execute --schema prisma/schema.prisma --file prisma/db-roles.sql` on the real one. Migrating the real
 database (`hrms-system-db`) is a separate, deliberate step: the tests never touch it.
@@ -1054,7 +1109,7 @@ diagnostics. PostgreSQL 18 is not tested and not claimed.
 |---|---|
 | process-level error handling | `tests/process-guards.test.js` |
 | the harness and its safety rules | `tests/integration/` |
-| migrations: safety scanner, fail-closed, a legacy installation upgraded without losing a value, Organization integrity, "an Organization has a unit" and "an active Organization has an active unit" (including real concurrent transactions on separate connections), unit-name uniqueness | `tests/database/` |
+| migrations: the baseline (sealed, equal to the 29 archived migrations object by object, fails closed on a non-empty database, adopted by replacing the history without touching data: `tests/database/baseline-*` and `migration-baseline.unit`), and for the archived 29: safety scanner, fail-closed, a legacy installation upgraded without losing a value, Organization integrity, "an Organization has a unit" and "an active Organization has an active unit" (including real concurrent transactions on separate connections), unit-name uniqueness | `tests/database/` |
 | the restricted application role: the permission model table by table, AuditLog denied by privilege **and** by trigger (told apart), no DDL, no migration metadata; the grants script and its fail-closed checks | `tests/database/restricted-role…`, `tests/database/db-roles-script…` |
 | database integrity under a privileged **non-superuser** role: the minimum-one-unit and minimum-one-active-unit rules, re-activation, moves between Organizations, and the same physical delete refused by a privilege to the application role and by a trigger to the integrity role | `tests/database/integrity-role.integration.test.js` (and `active-unit-invariant`, `organization-lock-ordering`, which use the same role) |
 | N-way concurrency and lock ordering of the unit/Organization checks (3 and 4 concurrent transactions, cyclic and multi-move transfers between overlapping Organizations, random mixes, deadlock SQLSTATEs and their answer by the error layer), and the isolation levels | `tests/database/organization-lock-ordering…` |

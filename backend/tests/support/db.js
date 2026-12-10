@@ -31,6 +31,9 @@ const path = require("node:path");
 
 const ROOT = path.resolve(__dirname, "..", "..");
 const MIGRATIONS_DIR = path.join(ROOT, "prisma", "migrations");
+// The 29 migrations that the baseline replaced (Phase 9), untouched: reference and proof only, never read by Prisma. The tests that exercise the old upgrade path
+// (legacy-upgrade, migration-fail-closed) and the one that proves the baseline equal to it stage THEIR chain from here.
+const HISTORY_DIR = path.join(ROOT, "prisma", "migration-history");
 const PRISMA_CLI = path.join(ROOT, "node_modules", "prisma", "build", "index.js");
 const LOCAL_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]", "::1"]);
 
@@ -161,15 +164,19 @@ function assertReachable(url) {
 }
 
 // ---- migrations ----------------------------------------------------------------------------------------------------
-const migrationNames = () =>
+const folderNames = (dir) =>
   fs
-    .readdirSync(MIGRATIONS_DIR, { withFileTypes: true })
+    .readdirSync(dir, { withFileTypes: true })
     .filter((entry) => entry.isDirectory())
     .map((entry) => entry.name)
     .sort();
+// The migrations of the project (what `prisma migrate deploy` applies) ...
+const migrationNames = () => folderNames(MIGRATIONS_DIR);
+// ... and the archived history that the baseline replaced.
+const historyNames = () => folderNames(HISTORY_DIR);
 
-function runPrisma(args, { cwd = ROOT } = {}) {
-  const result = spawnSync(process.execPath, [PRISMA_CLI, ...args], { cwd, env: process.env, encoding: "utf8", timeout: 180_000 });
+function runPrisma(args, { cwd = ROOT, env = process.env } = {}) {
+  const result = spawnSync(process.execPath, [PRISMA_CLI, ...args], { cwd, env, encoding: "utf8", timeout: 180_000 });
   if (result.status !== 0) {
     const error = new Error(["`prisma " + args.join(" ") + "` failed.", result.stdout, result.stderr].join("\n"));
     error.stdout = result.stdout;
@@ -186,8 +193,17 @@ function applyAllMigrations() {
 
 // STAGED application, for the tests that start from an OLDER database: a scratch Prisma project (the real schema.prisma and a
 // COPY of the migrations chosen so far) is deployed to the test schema. Calling `through(name)` again copies the migrations up
-// to `name` and deploys the new ones, which is what an upgrade of an existing installation does.
-function createStagedMigrations() {
+// to `name` and deploys the new ones, which is what an upgrade of an existing installation did. The migrations come from the ARCHIVED HISTORY
+// (the 29 the baseline replaced, `{ from: HISTORY_DIR }` by default); `{ from: MIGRATIONS_DIR }` stages the migrations of the project (the baseline and what follows it).
+// `{ schema }` deploys into ANOTHER schema of the test database than the one of this test file (to build two schemas side by side and compare them).
+const inSchema = (text, schema) => {
+  const u = new URL(text);
+  u.searchParams.set("schema", schema);
+  return u.href;
+};
+function createStagedMigrations({ from = HISTORY_DIR, schema } = {}) {
+  const names = () => folderNames(from);
+  const env = schema ? { ...process.env, DATABASE_URL: inSchema(ctx.adminUrl, schema), MIGRATE_DATABASE_URL: inSchema(ctx.adminUrl, schema) } : process.env;
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hr-staged-"));
   const prismaDir = path.join(dir, "prisma");
   const migrations = path.join(prismaDir, "migrations");
@@ -198,12 +214,12 @@ function createStagedMigrations() {
   return {
     // `name` = the last migration to apply (inclusive). Returns the names applied by this call.
     through(name) {
-      const wanted = migrationNames().filter((candidate) => candidate <= name && !copied.has(candidate));
+      const wanted = names().filter((candidate) => candidate <= name && !copied.has(candidate));
       for (const candidate of wanted) {
-        fs.cpSync(path.join(MIGRATIONS_DIR, candidate), path.join(migrations, candidate), { recursive: true });
+        fs.cpSync(path.join(from, candidate), path.join(migrations, candidate), { recursive: true });
         copied.add(candidate);
       }
-      if (wanted.length > 0) runPrisma(["migrate", "deploy", "--schema", path.join(prismaDir, "schema.prisma")], { cwd: dir });
+      if (wanted.length > 0) runPrisma(["migrate", "deploy", "--schema", path.join(prismaDir, "schema.prisma")], { cwd: dir, env });
       return wanted;
     },
     dispose() {
@@ -704,6 +720,11 @@ module.exports = {
   applicationTargets,
   sameTarget,
   migrationNames,
+  historyNames,
+  MIGRATIONS_DIR,
+  HISTORY_DIR,
+  runPrisma,
+  createStagedMigrations,
   start,
   stop,
   runtimeClient,
