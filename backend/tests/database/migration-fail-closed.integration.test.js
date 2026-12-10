@@ -31,6 +31,7 @@ const [ACTIVE_UNIT, WORK_DATE, PRIVILEGES, TIME_ZONE, GATE] = [
 const NAMES_AMONG_ACTIVE = "20261209140000_orgunit_names_among_active_units";
 const ORGANIZATION_PRIVILEGE = "20261210100000_organization_management_privilege";
 const LAST_PRIVILEGED = "20261210100100_last_privileged_account_protection";
+const [CUTOVER, GUARDS, ATT_PRIVILEGES, AUDIT_IP] = ["20261213100000_attendance_snapshot_cutover", "20261213100100_attendance_snapshot_guards", "20261213100200_attendance_runtime_privileges", "20261213100300_audit_log_ip_address"]; // Phase 5
 const [EMP_HISTORY, EMP_RECORDING, IMMUTABLE] = ["20261212100000_employee_unit_history", "20261212100100_employee_unit_recording", "20261212100200_orgunit_organization_immutable"]; // Phase 4
 const [HISTORY, RECORDING, ACYCLIC] = ["20261211100000_manager_assignment_history", "20261211100100_manager_assignment_recording", "20261211100200_orgunit_hierarchy_acyclic"];
 
@@ -352,7 +353,96 @@ describe("the Phase 1 migrations fail closed on data that breaks a new rule", ()
     assert.match(refused.message, /Organization of an organizational unit cannot be changed/);
   });
 
-  test("19. the real deploy completes: every migration of the project is recorded as applied, in order", async () => {
+  test("19. Phase 5, the cutover: a session WITHOUT an Organization stops the migration (a count, nothing changed, nothing guessed); once the operator repairs it the migration applies and no session value changes", async () => {
+    // the session of test 7 was inserted after Phase 1 had backfilled the Organizations, so it has none
+    const [{ n }] = await h.sql(`SELECT count(*)::int AS n FROM "Attendance" WHERE "organizationId" IS NULL`);
+    assert.ok(n >= 1, "the premise: a session without an Organization");
+    const refused = runScript(migrationSql(CUTOVER));
+    assert.equal(refused.ok, false);
+    const reported = /Cannot make the Organization snapshot of attendance mandatory: (\d+) session\(s\) have none/.exec(refused.output);
+    assert.ok(reported, refused.output);
+    assert.equal(Number(reported[1]), n, "it says how many, and only how many");
+    assert.ok(!refused.output.includes("no-snapshot"), "counts only: no id is named");
+    assert.equal(await columnExists("SystemConfiguration", "attendanceSnapshotsSince"), false, "no column was added");
+    const [{ stillNullable }] = await h.sql(`SELECT is_nullable = 'YES' AS "stillNullable" FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'Attendance' AND column_name = 'organizationId'`);
+    assert.equal(stillNullable, true, "the column is still nullable");
+
+    // the operator repairs it from what is provable: the employee's Organization
+    await h.exec(`UPDATE "Attendance" a SET "organizationId" = u."organizationId" FROM "User" u WHERE u."id" = a."userId" AND a."organizationId" IS NULL`);
+    const fingerprint = async () => (await h.sql(`SELECT md5(string_agg(t::text, '|' ORDER BY t."id")) AS h FROM "Attendance" t`))[0].h;
+    const before = await fingerprint();
+    const [zoneBefore] = await h.sql(`SELECT "businessTimeZone", "updatedAt" FROM "SystemConfiguration"`);
+    assert.deepEqual(h.ctx.staged.through(CUTOVER), [CUTOVER]);
+    assert.equal(await fingerprint(), before, "no session value changed: the migration only adds a constraint, a column elsewhere and two indexes");
+    const [{ nullableNow }] = await h.sql(`SELECT is_nullable = 'YES' AS "nullableNow" FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'Attendance' AND column_name = 'organizationId'`);
+    assert.equal(nullableNow, false);
+    const [config] = await h.sql(`SELECT "attendanceSnapshotsSince" AS since, "businessTimeZone", "updatedAt" FROM "SystemConfiguration"`);
+    assert.ok(config.since instanceof Date && Math.abs(config.since.getTime() - Date.now()) < 5 * 60 * 1000, "the cutover is the moment of the migration");
+    assert.equal(config.businessTimeZone, zoneBefore.businessTimeZone, "the business time zone is as it was");
+    assert.equal(config.updatedAt.getTime(), zoneBefore.updatedAt.getTime(), "and its updatedAt: ADD COLUMN fired no trigger");
+    const notNull = await h.failure(h.exec(`UPDATE "SystemConfiguration" SET "attendanceSnapshotsSince" = NULL`));
+    assert.equal(notNull?.code, "23502", "the column is NOT NULL");
+  });
+
+  test("20. Phase 5, the guards: a new session needs its snapshot and an active employee; history stays loadable; existing sessions can still be closed; nothing existing is changed", async () => {
+    const fingerprint = async () => (await h.sql(`SELECT md5(string_agg(t::text, '|' ORDER BY t."id")) AS h FROM "Attendance" t`))[0].h;
+    const before = await fingerprint();
+    assert.deepEqual(h.ctx.staged.through(GUARDS), [GUARDS]);
+    assert.equal(await fingerprint(), before, "the triggers act on future statements only");
+    for (const name of ["Attendance_snapshot_guard", "Attendance_snapshot_is_immutable"]) assert.equal(await triggerExists(name), true, name);
+
+    const [employee] = await h.sql(`SELECT u."id", u."organizationId", u."orgUnitId" FROM "User" u WHERE u."role" = 'EMPLOYEE' AND u."isActive" AND u."orgUnitId" IS NOT NULL LIMIT 1`);
+    const insert = (id, checkIn, unit) =>
+      h.failure(
+        h.exec(
+          `INSERT INTO "Attendance" ("id", "userId", "organizationId", "orgUnitId", "workDate", "checkInAt", "checkOutAt", "timeZoneSnapshot") VALUES ($1, $2, $3, $4, $5::date, $5::timestamp, $5::timestamp + interval '1 hour', 'Asia/Riyadh')`,
+          id,
+          employee.id,
+          employee.organizationId,
+          unit,
+          checkIn,
+        ),
+      );
+    const longAgo = "2020-01-02 08:00:00"; // before the cutover: the history of a restored backup
+    assert.equal(await insert("restored-without-unit", longAgo, null), null, "a session of the PAST may have no unit: it is never invented");
+    const now = new Date().toISOString().slice(0, 19).replace("T", " ");
+    const refused = await insert("new-without-unit", now, null);
+    assert.equal(refused?.code, "23514");
+    assert.match(refused.message, /must record the unit of its employee/);
+    assert.equal((await h.sql(`SELECT count(*)::int AS n FROM "Attendance" WHERE "id" IN ('new-without-unit')`))[0].n, 0);
+    // an existing session can still be closed and corrected (the snapshot columns are not in the statement)
+    const [open] = await h.sql(`SELECT "id" FROM "Attendance" WHERE "checkOutAt" IS NULL LIMIT 1`);
+    if (open) assert.equal(await h.failure(h.exec(`UPDATE "Attendance" SET "checkOutAt" = "checkInAt" + interval '1 hour' WHERE "id" = $1`, open.id)), null);
+    // ... but its snapshot can not be touched
+    const snapshot = await h.failure(h.exec(`UPDATE "Attendance" SET "orgUnitId" = $1 WHERE "id" = 'restored-without-unit'`, employee.orgUnitId));
+    assert.equal(snapshot?.code, "23514");
+    assert.match(snapshot.message, /cannot be changed/);
+  });
+
+  test("21. Phase 5, the privilege: it writes nothing (the staged database has no application role: the grant is conditional)", async () => {
+    const fingerprint = async () => (await h.sql(`SELECT md5(string_agg(t::text, '|' ORDER BY t."id")) AS h FROM "Attendance" t`))[0].h;
+    const before = await fingerprint();
+    assert.deepEqual(h.ctx.staged.through(ATT_PRIVILEGES), [ATT_PRIVILEGES]);
+    assert.equal(await fingerprint(), before);
+  });
+
+  test("22. Phase 5, the audit address: a nullable column, NULL for every row that exists, and the trail stays append-only", async () => {
+    const trail = async () =>
+      (await h.sql(`SELECT md5(coalesce(string_agg(concat_ws('|', t."id", t."action", t."entity", t."entityId", t."before"::text, t."after"::text, t."reason", t."requestId", t."createdAt"::text), ';' ORDER BY t."id"), '')) AS h, count(*)::int AS n FROM "AuditLog" t`))[0];
+    // the staged trail is empty: an existing row (of the kind every earlier phase wrote) makes the checks below mean something
+    await h.exec(`INSERT INTO "AuditLog" ("id", "action", "entity", "entityId", "reason", "requestId") VALUES ('p5-existing-audit', 'USER_RENAMED', 'User', 'someone', 'written before Phase 5', 'req-before-phase-5')`);
+    const before = await trail();
+    assert.equal(before.n >= 1, true, "the premise: the trail has a row");
+    assert.deepEqual(h.ctx.staged.through(AUDIT_IP), [AUDIT_IP]);
+    const after = await trail();
+    assert.deepEqual({ ...after }, { ...before }, "no audit row was read for a change or changed");
+    assert.equal((await h.sql(`SELECT count("ipAddress")::int AS n FROM "AuditLog"`))[0].n, 0, "every existing row has no address: none is invented");
+    assert.equal(await constraintExists("AuditLog_ipAddress_check"), true);
+    const backfill = await h.failure(h.exec(`UPDATE "AuditLog" SET "ipAddress" = '127.0.0.1' WHERE "id" = 'p5-existing-audit'`));
+    assert.equal(backfill?.code, "42501", "append-only: not even the address of an old row can be filled in");
+  });
+
+  test("23. the real deploy completes: every migration of the project is recorded as applied, in order", async () => {
     assert.deepEqual(h.ctx.staged.through(h.migrationNames().at(-1)), [], "nothing is left to apply");
     const recorded = await h.sql("SELECT migration_name FROM _prisma_migrations WHERE finished_at IS NOT NULL ORDER BY started_at");
     assert.deepEqual(recorded.map((r) => r.migration_name), h.migrationNames());

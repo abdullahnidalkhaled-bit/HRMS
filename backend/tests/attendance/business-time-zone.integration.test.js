@@ -56,8 +56,8 @@ describe("attendance service: the business time zone is the database's", () => {
     try {
       const employee = await h.createUser("EMPLOYEE");
       await h.exec(
-        `INSERT INTO "Attendance" ("id", "userId", "workDate", "checkInAt", "timeZoneSnapshot", "createdAt")
-         VALUES (gen_random_uuid()::text, $1, '2026-01-05', '2026-01-05 08:00', 'Asia/Riyadh', '2026-01-05 08:00')`,
+        `INSERT INTO "Attendance" ("id", "userId", "organizationId", "orgUnitId", "workDate", "checkInAt", "timeZoneSnapshot", "createdAt")
+         SELECT gen_random_uuid()::text, u."id", u."organizationId", u."orgUnitId", '2026-01-05', '2026-01-05 08:00', 'Asia/Riyadh', '2026-01-05 08:00' FROM "User" u WHERE u."id" = $1`,
         employee.id,
       );
       const res = await checkIn(employee);
@@ -73,6 +73,7 @@ describe("attendance service: the business time zone is the database's", () => {
 
   test("with NO configuration row nobody can check in: a generic 500, nothing stored, no guessed zone; with the row back it works again", async () => {
     const employee = await h.createUser("EMPLOYEE");
+    const [{ since }] = await h.sql(`SELECT "attendanceSnapshotsSince" AS since FROM "SystemConfiguration"`); // restored below, exactly as it was
     await h.exec(`ALTER TABLE "SystemConfiguration" DISABLE TRIGGER "SystemConfiguration_guard"`);
     await h.exec(`DELETE FROM "SystemConfiguration"`);
     try {
@@ -82,7 +83,7 @@ describe("attendance service: the business time zone is the database's", () => {
       assert.ok(!JSON.stringify(res.body).includes("SystemConfiguration"), "the cause is logged, not shown to the client");
       assert.equal((await h.sql(`SELECT count(*)::int AS n FROM "Attendance" WHERE "userId" = $1`, employee.id))[0].n, 0);
     } finally {
-      await h.exec(`INSERT INTO "SystemConfiguration" ("id", "businessTimeZone") VALUES (1, 'UTC')`);
+      await h.exec(`INSERT INTO "SystemConfiguration" ("id", "businessTimeZone", "attendanceSnapshotsSince") VALUES (1, 'UTC', $1::timestamp)`, since);
       await h.exec(`ALTER TABLE "SystemConfiguration" ENABLE TRIGGER "SystemConfiguration_guard"`);
     }
     assert.equal((await checkIn(employee)).status, 201);
@@ -91,7 +92,8 @@ describe("attendance service: the business time zone is the database's", () => {
   test("check-out, the team list and the response shape are unchanged", async () => {
     const employee = await h.createUser("EMPLOYEE");
     const created = await checkIn(employee);
-    assert.deepEqual(Object.keys(created.body).sort(), ["autoClosed", "checkInAt", "checkOutAt", "correctedAt", "id", "userId", "workDate"]);
+    // Phase 5 ADDS the two fields of the snapshot a client may know (the unit it was recorded in, the zone of its day); nothing is removed, and no Organization or marker is shown
+    assert.deepEqual(Object.keys(created.body).sort(), ["autoClosed", "checkInAt", "checkOutAt", "correctedAt", "id", "orgUnitId", "timeZoneSnapshot", "userId", "workDate"]);
     const out = await h.req(employee, "POST", "/api/attendance/check-out");
     assert.equal(out.status, 200);
     assert.notEqual(out.body.checkOutAt, null);

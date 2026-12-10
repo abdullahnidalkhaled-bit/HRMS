@@ -317,6 +317,35 @@ describe("prisma/db-roles.sql and the privilege statements of the migrations", (
       });
     });
 
+    test("attendance_runtime_privileges: the role loses the table-level UPDATE on Attendance and keeps UPDATE on exactly checkOutAt, autoClosed and correctedAt (and SELECT, INSERT)", async () => {
+      await withRole(async (role) => {
+        await h.exec(`GRANT SELECT, INSERT, UPDATE ON "Attendance" TO "${role}"`); // what it had before
+        const block = grantsBlock("20261213100200_attendance_runtime_privileges").replaceAll("hr_app", role);
+        assert.equal(await h.failure(h.exec(block)), null);
+        assert.deepEqual((await privilegesOf(role)).Attendance, ["INSERT", "SELECT", "UPDATE"], "it can still update (some columns)");
+        assert.equal((await h.sql(`SELECT has_table_privilege($1, '"Attendance"', 'UPDATE') AS whole`, role))[0].whole, false);
+        const columns = await h.sql(`SELECT a.attname AS name FROM pg_attribute a WHERE a.attrelid = '"Attendance"'::regclass AND a.attnum > 0 AND NOT a.attisdropped AND has_column_privilege($1, '"Attendance"', a.attname, 'UPDATE') ORDER BY 1`, role);
+        assert.deepEqual(columns.map((c) => c.name), ["autoClosed", "checkOutAt", "correctedAt"]);
+      });
+    });
+
+    test("the script grants the same column-level UPDATE on Attendance as on OrgUnit, and takes back a stray one that arrived through another role's membership (refused, rolled back)", async () => {
+      await withRole(async (role) => {
+        await withRole(async (group) => {
+          await h.exec(`GRANT UPDATE ("orgUnitId") ON "Attendance" TO "${group}"`);
+          await h.exec(`GRANT "${group}" TO "${role}"`);
+          const error = await runScript(role);
+          assert.match(error?.message ?? "", /Privilege check failed: role .* has UPDATE on column "Attendance"\."orgUnitId" \(the model says it must not have it\)/);
+          assert.deepEqual((await privilegesOf(role)).User, [], "rolled back with the rest");
+        });
+      });
+      await withRole(async (role) => {
+        assert.equal(await runScript(role), null);
+        const columns = await h.sql(`SELECT a.attname AS name FROM pg_attribute a WHERE a.attrelid = '"Attendance"'::regclass AND a.attnum > 0 AND NOT a.attisdropped AND has_column_privilege($1, '"Attendance"', a.attname, 'UPDATE') ORDER BY 1`, role);
+        assert.deepEqual(columns.map((c) => c.name), ["autoClosed", "checkOutAt", "correctedAt"]);
+      });
+    });
+
     test("the script grants the same column-level UPDATE: organizationId, id and createdAt are not updatable, and there is no table-level UPDATE", async () => {
       await withRole(async (role) => {
         assert.equal(await runScript(role), null);
@@ -336,7 +365,7 @@ describe("prisma/db-roles.sql and the privilege statements of the migrations", (
 
     test("both privilege statements do nothing when the role does not exist", async () => {
       const absent = `hr_it_absent_${crypto.randomBytes(3).toString("hex")}`;
-      for (const name of ["20261209130000_business_time_zone", "20261209130100_organization_check_gate", "20261209140000_orgunit_names_among_active_units", "20261210100000_organization_management_privilege", "20261211100000_manager_assignment_history", "20261212100000_employee_unit_history", "20261212100200_orgunit_organization_immutable"]) {
+      for (const name of ["20261209130000_business_time_zone", "20261209130100_organization_check_gate", "20261209140000_orgunit_names_among_active_units", "20261210100000_organization_management_privilege", "20261211100000_manager_assignment_history", "20261212100000_employee_unit_history", "20261212100200_orgunit_organization_immutable", "20261213100200_attendance_runtime_privileges"]) {
         assert.equal(await h.failure(h.exec(grantsBlock(name).replaceAll("hr_app", absent))), null, name);
       }
     });

@@ -3,7 +3,8 @@
 // DOCUMENTED BEHAVIOUR CHANGE: before Phase 1 an employee could check in again after checking out on the same day; the database
 // now refuses a second session for that work date (the approved policy), even when the first one is closed or was closed
 // automatically. The unchanged attendance service reports it as the same 409 ALREADY_CHECKED_IN it uses for a unique violation;
-// a precise message and the final API are part of Phase 5. Everything else is unchanged: the 16 h / 8 h forgotten-check-out
+// a precise message and the final API are part of Phase 5 (DONE: a second session on a work date is now 409 ALREADY_RECORDED_FOR_DATE, a distinct code with the date; ALREADY_CHECKED_IN
+// stays the answer for an open session). Everything else is unchanged: the 16 h / 8 h forgotten-check-out
 // policy, the response shape, the one-open-session rule. Needs TEST_DATABASE_URL (see README, "Testing").
 const { describe, test, before, after } = require("node:test");
 const assert = require("node:assert/strict");
@@ -26,10 +27,10 @@ describe("attendance: one session per work date", () => {
   });
   after(h.stop);
 
-  test("the first check-in of the day works and keeps its response shape (no snapshot or marker fields)", async () => {
+  test("the first check-in of the day works and keeps its response shape, plus the unit it was recorded in and the zone of its day (no Organization, no marker)", async () => {
     const res = await checkIn(employee);
     assert.equal(res.status, 201, JSON.stringify(res.body));
-    assert.deepEqual(Object.keys(res.body).sort(), ["autoClosed", "checkInAt", "checkOutAt", "correctedAt", "id", "userId", "workDate"]);
+    assert.deepEqual(Object.keys(res.body).sort(), ["autoClosed", "checkInAt", "checkOutAt", "correctedAt", "id", "orgUnitId", "timeZoneSnapshot", "userId", "workDate"]);
     assert.equal(res.body.checkOutAt, null);
     assert.equal(res.body.autoClosed, false);
   });
@@ -48,10 +49,11 @@ describe("attendance: one session per work date", () => {
     assert.equal(res.body.autoClosed, false);
   });
 
-  test("BEHAVIOUR CHANGE: after checking out, a SECOND session on the same work date is refused, and nothing is created", async () => {
+  test("BEHAVIOUR CHANGE: after checking out, a SECOND session on the same work date is refused with its OWN code, and nothing is created", async () => {
     const res = await checkIn(employee);
     assert.equal(res.status, 409);
-    assert.equal(res.body.error.code, "ALREADY_CHECKED_IN");
+    assert.equal(res.body.error.code, "ALREADY_RECORDED_FOR_DATE", "no longer the 'already checked in' of an open session: the employee is not checked in");
+    assert.match(res.body.error.details.workDate, /^\d{4}-\d{2}-\d{2}$/, "the details say which work date is taken");
     assert.equal((await sessions(employee)).length, 1, "still exactly one session for the day");
   });
 
@@ -103,13 +105,15 @@ describe("attendance: one session per work date", () => {
     });
   });
 
-  // The service writes the time zone it computed workDate in (the database checks the pair, tests/attendance/work-date-consistency).
-  // The organization and unit snapshots stay NULL until Phase 5 writes them; a new session is never legacy-exempt.
-  test("a new session carries its time-zone snapshot, no organization snapshot yet, and is never legacy-exempt", async () => {
+  // The service writes the time zone it computed workDate in (the database checks the pair, tests/attendance/work-date-consistency) and, since Phase 5, the Organization and the unit
+  // the employee belongs to at that moment; a new session is never legacy-exempt.
+  test("a new session carries its time-zone snapshot and the snapshot of its employee's Organization and unit, and is never legacy-exempt", async () => {
     const [session] = await sessions(employee);
+    const account = await h.ctx.prisma.user.findUnique({ where: { id: employee.id } });
     assert.equal(session.legacyMultiSessionExempt, false);
-    assert.equal(session.organizationId, null);
-    assert.equal(session.orgUnitId, null);
+    assert.equal(session.organizationId, account.organizationId);
+    assert.equal(session.orgUnitId, account.orgUnitId);
+    assert.ok(session.orgUnitId, "a unit was recorded");
     assert.equal(session.timeZoneSnapshot, "UTC", "the business time zone of the test application (COMPANY_TIMEZONE unset: UTC)");
   });
 });

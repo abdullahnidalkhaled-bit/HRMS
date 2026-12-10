@@ -113,11 +113,13 @@ model Attendance {
   autoClosed               Boolean       @default(false) // closed by the system because the employee forgot to check out
   correctedAt              DateTime? // set when an ADMIN corrected the session; the details are in AuditLog
   createdAt                DateTime      @default(now())
-  // Snapshots of the organizational context at check-in (Phase 1 adds the columns and backfills what is knowable). The service
-  // writes timeZoneSnapshot with every new session (it is NOT NULL); organizationId and orgUnitId are written from Phase 5 on:
-  organizationId           String?
-  organization             Organization? @relation(fields: [organizationId], references: [id], onDelete: Restrict)
-  orgUnitId                String? // unknown (NULL) for historical rows; "Attendance_unit_same_organization_fkey" ties it to organizationId
+  // Snapshots of the organizational context at check-in. The service writes all three with every new session (Phase 5); they never change afterwards (the trigger
+  // "Attendance_snapshot_is_immutable", and the application role has no UPDATE on them).
+  organizationId           String // the Organization of the employee at check-in (every historical row was backfilled by Phase 1)
+  organization             Organization  @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  // The unit of the employee at check-in. UNKNOWN (NULL) for historical rows, and NULL for ever: it is never filled in with the current unit. A session checked in at or
+  // after "SystemConfiguration.attendanceSnapshotsSince" must have it ("Attendance_snapshot_guard"). "Attendance_unit_same_organization_fkey" ties it to organizationId.
+  orgUnitId                String?
   // The IANA zone used to compute workDate. The trigger "Attendance_work_date_consistency" makes the database refuse a row whose
   // workDate is not the date of checkInAt in this zone. Historical rows hold 'UTC': strongly supported by the source code, the
   // configuration and the data, but not provable for every record (see the header of migration attendance_snapshots_...).
@@ -132,6 +134,8 @@ model Attendance {
   @@index([userId, workDate]) // date-range filters of one employee
   @@index([userId, checkInAt(sort: Desc)]) // GET /api/attendance/me: one employee, newest first
   @@index([checkInAt(sort: Desc)]) // team and admin lists: newest first across employees
+  @@index([organizationId, checkInAt(sort: Desc)]) // an ADMIN's list: one Organization, newest first
+  @@index([orgUnitId, checkInAt(sort: Desc)]) // a manager's list: the units of their subtree
 }
 
 // Append-only trail of changes that matter (written inside the same transaction as the change).
@@ -155,6 +159,8 @@ model AuditLog {
   after          Json?
   reason         String?
   requestId      String? // the x-request-id of the HTTP request that caused it (correlates with the application logs)
+  // The address of the connection of that request (req.ip: a proxy's, until the deployment trusts one); NULL for what no request caused and for every row written before Phase 5.
+  ipAddress      String?
   createdAt      DateTime      @default(now())
 
   @@index([requestId])
@@ -239,6 +245,9 @@ model EmployeeUnitHistory {
 model SystemConfiguration {
   id               Int      @id @default(1)
   businessTimeZone String // an IANA zone name known to PostgreSQL; the trigger "SystemConfiguration_guard" checks it
+  // From this moment (the migration that introduced it, Phase 5) every NEW attendance session must carry the unit of its employee; an older one may have none, and never gets
+  // one invented. Changed only by a privileged role, on purpose.
+  attendanceSnapshotsSince DateTime
   updatedAt        DateTime @default(now())
 }
 
@@ -294,6 +303,13 @@ model SystemConfiguration {
 //                                         (no baseline: earlier placements are not invented)
 //   orgunit_organization_immutable        "OrgUnit_organization_is_immutable"       trigger: a unit never changes Organization unless a maintenance operation declares it;
 //                                         + the application role's UPDATE on "OrgUnit" is column-level (name, parentId, isActive, updatedAt)
+//   Phase 5 (attendance):
+//   attendance_snapshot_cutover           "Attendance"."organizationId" NOT NULL; "SystemConfiguration"."attendanceSnapshotsSince" (the moment from which the unit snapshot is mandatory)
+//   attendance_snapshot_guards            "Attendance_snapshot_guard"               trigger: a NEW session has a complete, current, active snapshot of an active MANAGER / EMPLOYEE
+//                                         "Attendance_snapshot_is_immutable"        trigger: userId, organizationId and orgUnitId never change (unless a maintenance operation declares it)
+//   attendance_runtime_privileges         the application role's UPDATE on "Attendance" is column-level (checkOutAt, autoClosed, correctedAt)
+//   audit_log_ip_address                  "AuditLog_ipAddress_check"                CHECK: an address is at most 45 characters
+//   (the partial unique indexes "Attendance_one_open_per_user" and "Attendance_one_session_per_workdate" are Phase 1's)
 //
 // `prisma migrate diff` against this schema therefore lists these objects as "to be dropped": that output is expected and must
 // never be turned into a migration (see README, "Database migrations").

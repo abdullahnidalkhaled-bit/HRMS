@@ -28,8 +28,8 @@ describe("attendance: workDate and timeZoneSnapshot are consistent with the busi
   // checkIn is a UTC timestamp ("2026-12-10 21:30:00"), workDate a date, zone the snapshot the ROW carries.
   const insert = (userId, { checkIn, workDate, zone, checkOut = null }, client = rt) =>
     client.$executeRawUnsafe(
-      `INSERT INTO "Attendance" ("id", "userId", "workDate", "checkInAt", "checkOutAt", "timeZoneSnapshot", "createdAt")
-       VALUES (gen_random_uuid()::text, $1, $2::date, $3::timestamp, $4::timestamp, $5, $3::timestamp)`,
+      `INSERT INTO "Attendance" ("id", "userId", "organizationId", "orgUnitId", "workDate", "checkInAt", "checkOutAt", "timeZoneSnapshot", "createdAt")
+       SELECT gen_random_uuid()::text, u."id", u."organizationId", u."orgUnitId", $2::date, $3::timestamp, $4::timestamp, $5, $3::timestamp FROM "User" u WHERE u."id" = $1`,
       userId,
       workDate,
       checkIn,
@@ -62,9 +62,9 @@ describe("attendance: workDate and timeZoneSnapshot are consistent with the busi
       await setZone("Asia/Riyadh");
       const userId = await employee();
       await rt.$executeRawUnsafe(
-        `INSERT INTO "Attendance" ("id", "userId", "checkInAt", "workDate", "timeZoneSnapshot", "createdAt")
-         SELECT gen_random_uuid()::text, $1, (now() AT TIME ZONE 'UTC'), "hr_work_date"((now() AT TIME ZONE 'UTC'), c."businessTimeZone"), c."businessTimeZone", (now() AT TIME ZONE 'UTC')
-           FROM "SystemConfiguration" c WHERE c."id" = 1`,
+        `INSERT INTO "Attendance" ("id", "userId", "organizationId", "orgUnitId", "checkInAt", "workDate", "timeZoneSnapshot", "createdAt")
+         SELECT gen_random_uuid()::text, u."id", u."organizationId", u."orgUnitId", (now() AT TIME ZONE 'UTC'), "hr_work_date"((now() AT TIME ZONE 'UTC'), c."businessTimeZone"), c."businessTimeZone", (now() AT TIME ZONE 'UTC')
+           FROM "SystemConfiguration" c, "User" u WHERE c."id" = 1 AND u."id" = $1`,
         userId,
       );
       const [row] = await h.sql(`SELECT "timeZoneSnapshot" FROM "Attendance" WHERE "userId" = $1`, userId);
@@ -173,10 +173,10 @@ describe("attendance: workDate and timeZoneSnapshot are consistent with the busi
     }
 
     test("it is a singleton for everybody: a second row is impossible, the row cannot be deleted (not even by the owner)", async () => {
-      const second = await h.failure(h.exec(`INSERT INTO "SystemConfiguration" ("id", "businessTimeZone") VALUES (2, 'UTC')`));
+      const second = await h.failure(h.exec(`INSERT INTO "SystemConfiguration" ("id", "businessTimeZone", "attendanceSnapshotsSince") VALUES (2, 'UTC', now())`));
       assert.equal(second?.code, "23514");
       assert.equal(second.constraint, "SystemConfiguration_singleton");
-      const again = await h.failure(h.exec(`INSERT INTO "SystemConfiguration" ("id", "businessTimeZone") VALUES (1, 'UTC')`));
+      const again = await h.failure(h.exec(`INSERT INTO "SystemConfiguration" ("id", "businessTimeZone", "attendanceSnapshotsSince") VALUES (1, 'UTC', now())`));
       assert.equal(again?.code, "23505");
       const deleted = await h.failure(h.exec(`DELETE FROM "SystemConfiguration"`));
       assert.equal(deleted?.code, "23514");
@@ -184,6 +184,7 @@ describe("attendance: workDate and timeZoneSnapshot are consistent with the busi
     });
 
     test("with NO configuration row (the owner disabled the guard and emptied it) no session can be written: the database never guesses a zone", async () => {
+      const [{ since }] = await h.sql(`SELECT "attendanceSnapshotsSince" AS since FROM "SystemConfiguration"`); // restored below, exactly as it was
       await h.exec(`ALTER TABLE "SystemConfiguration" DISABLE TRIGGER "SystemConfiguration_guard"`);
       await h.exec(`DELETE FROM "SystemConfiguration"`);
       try {
@@ -193,7 +194,7 @@ describe("attendance: workDate and timeZoneSnapshot are consistent with the busi
         assert.match(error.message, /business time zone is not configured/);
         assert.equal(await count(userId), 0);
       } finally {
-        await h.exec(`INSERT INTO "SystemConfiguration" ("id", "businessTimeZone") VALUES (1, 'UTC')`);
+        await h.exec(`INSERT INTO "SystemConfiguration" ("id", "businessTimeZone", "attendanceSnapshotsSince") VALUES (1, 'UTC', $1::timestamp)`, since);
         await h.exec(`ALTER TABLE "SystemConfiguration" ENABLE TRIGGER "SystemConfiguration_guard"`);
       }
     });
@@ -284,7 +285,9 @@ describe("attendance: workDate and timeZoneSnapshot are consistent with the busi
         `"timeZoneSnapshot" = 'Asia/Riyadh'`, // 08:00 UTC is still the 10th in Riyadh: consistent with itself, but not the business zone
         `"timeZoneSnapshot" = 'Pacific/Pago_Pago', "workDate" = '2026-12-09'`, // 08:00 UTC is 21:00 on the 9th at UTC-11: a consistent re-dating
       ]) {
-        const error = await h.failure(rt.$executeRawUnsafe(`UPDATE "Attendance" SET ${change} WHERE "id" = $1`, sessionId));
+        // Since Phase 5 the application role has no UPDATE on these columns at all (42501, tested in tests/database/attendance-snapshot-integrity): these statements are made by the
+        // OWNER, so that it is the trigger - the layer that holds for every other role - that is judged here, exactly as before.
+        const error = await h.failure(h.ctx.prisma.$executeRawUnsafe(`UPDATE "Attendance" SET ${change} WHERE "id" = $1`, sessionId));
         assert.equal(error?.code, "23514", change);
         assert.match(error.message, FINAL, change);
       }
@@ -293,7 +296,7 @@ describe("attendance: workDate and timeZoneSnapshot are consistent with the busi
 
     test("a no-op assignment of the date columns is allowed (nothing changes, so nothing is checked)", async () => {
       const sessionId = await oneSession(await employee());
-      assert.equal(await h.failure(rt.$executeRawUnsafe(`UPDATE "Attendance" SET "workDate" = "workDate", "timeZoneSnapshot" = "timeZoneSnapshot" WHERE "id" = $1`, sessionId)), null);
+      assert.equal(await h.failure(h.ctx.prisma.$executeRawUnsafe(`UPDATE "Attendance" SET "workDate" = "workDate", "timeZoneSnapshot" = "timeZoneSnapshot" WHERE "id" = $1`, sessionId)), null);
     });
 
     test("changing the business zone later does not touch history: old sessions keep their snapshot, can still be closed, and cannot be re-dated into the new zone", async () => {
@@ -305,7 +308,7 @@ describe("attendance: workDate and timeZoneSnapshot are consistent with the busi
       assert.deepEqual(await stored(sessionId), before, "the history is exactly what it was");
       assert.equal(await h.failure(rt.$executeRawUnsafe(`UPDATE "Attendance" SET "checkOutAt" = '2026-12-10 22:30' WHERE "id" = $1`, sessionId)), null, "it can still be closed");
       // re-dating it into the NEW zone (21:30 UTC is the 11th in Riyadh) is refused, although the pair would be consistent with the new zone
-      const redate = await h.failure(rt.$executeRawUnsafe(`UPDATE "Attendance" SET "timeZoneSnapshot" = 'Asia/Riyadh', "workDate" = '2026-12-11' WHERE "id" = $1`, sessionId));
+      const redate = await h.failure(h.ctx.prisma.$executeRawUnsafe(`UPDATE "Attendance" SET "timeZoneSnapshot" = 'Asia/Riyadh', "workDate" = '2026-12-11' WHERE "id" = $1`, sessionId));
       assert.equal(redate?.code, "23514");
       assert.match(redate.message, FINAL);
       assert.equal((await stored(sessionId)).timeZoneSnapshot, "UTC");

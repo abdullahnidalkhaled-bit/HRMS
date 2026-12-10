@@ -229,8 +229,13 @@ async function prepare(options = {}) {
 
   // dotenv reads ".env" from the cwd: run from an empty directory so a developer's real .env is never used.
   process.chdir(fs.mkdtempSync(path.join(os.tmpdir(), "hr-it-")));
-  for (const name of ["ATTENDANCE_STALE_AFTER_HOURS", "ATTENDANCE_AUTO_CLOSE_AFTER_HOURS", "COMPANY_TIMEZONE", "TOKEN_TTL_SECONDS"]) {
+  for (const name of ["COMPANY_TIMEZONE", "TOKEN_TTL_SECONDS"]) {
     delete process.env[name];
+  }
+  // The attendance policy is set to "" (= "use the default of the code": 16 h and 8 h), NOT deleted: @prisma/client re-reads the project's .env when the client is created and fills a
+  // variable that is missing from it, so the tests would silently run with a developer's own numbers - and could not notice a change of the defaults themselves (found by the Phase 5 mutation check).
+  for (const name of ["ATTENDANCE_STALE_AFTER_HOURS", "ATTENDANCE_AUTO_CLOSE_AFTER_HOURS"]) {
+    process.env[name] = "";
   }
   // @prisma/client also loads the project's .env when it is first required, but only fills in variables that are not set yet,
   // so everything that matters is set here first.
@@ -604,13 +609,26 @@ async function createUser(role = "EMPLOYEE", orgUnitId = null, { password, isAct
 const startOfUtcDay = (d) => new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate()));
 
 // Inserts a session directly. Times are relative to now: `checkedInHoursAgo`, and `workedHours` when it is closed.
-async function seedSession(user, { checkedInHoursAgo, workedHours = null, autoClosed = false, now = Date.now() }) {
+// A session written the way the service writes it, with its snapshot (Phase 5: the Organization is mandatory, and so is the unit of a session checked in since the cutover).
+//   unit: undefined   the unit the employee belongs to NOW (the snapshot of a live check-in)
+//         a unit      `{ id }`: the session was recorded there (a back-dated session of a unit the employee has since left)
+//         null        NO unit snapshot: the shape of a session of the history, whose unit was never recorded (it must be back-dated: the database refuses it for a new session)
+//   zone: the business zone the session's day is computed in (default UTC, the zone of the test application); the database computes the date, as it does for a live check-in
+async function seedSession(user, { checkedInHoursAgo, workedHours = null, autoClosed = false, now = Date.now(), unit, zone = "UTC" } = {}) {
   const checkInAt = new Date(Math.floor(now - checkedInHoursAgo * HOUR));
+  const account = await ctx.prisma.user.findUnique({ where: { id: user.id }, select: { organizationId: true, orgUnitId: true } });
+  let workDate = startOfUtcDay(checkInAt);
+  if (zone !== "UTC") {
+    const [{ day }] = await ctx.prisma.$queryRaw`SELECT "hr_work_date"(${checkInAt.toISOString().slice(0, 23)}::timestamp, ${zone}) AS day`;
+    workDate = day;
+  }
   return ctx.prisma.attendance.create({
     data: {
       userId: user.id,
-      workDate: startOfUtcDay(checkInAt),
-      timeZoneSnapshot: "UTC", // the test application runs with the default business time zone (COMPANY_TIMEZONE is unset)
+      organizationId: account.organizationId,
+      orgUnitId: unit === undefined ? account.orgUnitId : (unit?.id ?? null),
+      workDate,
+      timeZoneSnapshot: zone, // "UTC" by default: the test application runs with the default business time zone (COMPANY_TIMEZONE is unset)
       checkInAt,
       checkOutAt: workedHours === null ? null : new Date(checkInAt.getTime() + workedHours * HOUR),
       autoClosed,

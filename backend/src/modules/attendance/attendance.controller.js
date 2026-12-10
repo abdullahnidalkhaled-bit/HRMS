@@ -1,12 +1,13 @@
 const asyncHandler = require("../../utils/asyncHandler");
 const attendanceService = require("./attendance.service");
 
+// Check-in and check-out are about the CALLER and nobody else: the service takes the authenticated user, there is no id in the request to name another employee.
 const checkIn = asyncHandler(async (req, res) => {
-  res.status(201).json(await attendanceService.checkIn(req.user.id));
+  res.status(201).json(await attendanceService.checkIn(req.user));
 });
 
 const checkOut = asyncHandler(async (req, res) => {
-  res.json(await attendanceService.checkOut(req.user.id));
+  res.json(await attendanceService.checkOut(req.user));
 });
 
 const correct = asyncHandler(async (req, res) => {

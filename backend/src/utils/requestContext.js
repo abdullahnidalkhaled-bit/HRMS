@@ -10,6 +10,8 @@ module.exports = {
   store: () => storage.getStore(),
   requestId: () => storage.getStore()?.requestId ?? null,
   actorId: () => storage.getStore()?.actorId ?? null,
+  // The address of the connection of this request (middlewares/observability.js), or null: what no request caused (the cleanup job, the bootstrap) has none.
+  ip: () => storage.getStore()?.ip ?? null,
   setActor: (actorId) => {
     const store = storage.getStore();
     if (store) store.actorId = actorId;

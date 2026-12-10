@@ -1,12 +1,14 @@
 const { Prisma } = require("@prisma/client");
 const prisma = require("../../config/db");
-const { attendance: policy } = require("../../config/env");
 const AppError = require("../../utils/AppError");
 const audit = require("../../utils/audit");
 const { getVisibleUnitIds } = require("../../utils/orgTree");
 const permissions = require("../../utils/permissions");
 const { toPrisma, buildMeta } = require("../../utils/pagination");
+const { isStaleAt, autoCheckOutAt, policy } = require("./attendance.rules");
 
+// What the API shows of a session. "orgUnitId" is the unit the session was RECORDED in (the snapshot at check-in): NULL for a session of the history, whose unit was never
+// recorded and is never guessed. "timeZoneSnapshot" is the zone its workDate was computed in.
 const ATTENDANCE_SELECT = {
   id: true,
   userId: true,
@@ -15,6 +17,8 @@ const ATTENDANCE_SELECT = {
   checkOutAt: true,
   autoClosed: true, // closed by the system because the check-out was forgotten
   correctedAt: true, // set when an ADMIN corrected the session (details: AuditLog)
+  orgUnitId: true,
+  timeZoneSnapshot: true,
 };
 
 // ---- ONE clock: PostgreSQL (BIZ-3) ----------------------------------------------------------------
@@ -27,100 +31,34 @@ const ATTENDANCE_SELECT = {
 //   now()             = start of the current transaction (a single statement outside a transaction)
 //   clock_timestamp() = the real time of the call
 const NOW = Prisma.sql`(now() AT TIME ZONE 'UTC')`;
-const COLUMNS = Prisma.sql`"id", "userId", "workDate", "checkInAt", "checkOutAt", "autoClosed", "correctedAt"`;
+const COLUMNS = Prisma.sql`"id", "userId", "organizationId", "workDate", "checkInAt", "checkOutAt", "autoClosed", "correctedAt", "orgUnitId", "timeZoneSnapshot"`;
 
-// The rules for a session that was left open (BIZ-1). Numbers come from the configuration (milliseconds).
-//   stale:   it has been open at least STALE_AFTER hours; it no longer blocks a new check-in
-//   closing: check-in + AUTO_CLOSE_AFTER hours, never before the check-in and never after the moment of closing
-const STALE_MS = Prisma.sql`${policy.staleAfterMs}::double precision`;
-const AUTO_MS = Prisma.sql`${policy.autoCloseAfterMs}::double precision`;
-const IS_STALE = Prisma.sql`"checkInAt" <= ${NOW} - (${STALE_MS} * interval '1 millisecond')`;
-const AUTO_CHECK_OUT = Prisma.sql`GREATEST("checkInAt", LEAST("checkInAt" + (${AUTO_MS} * interval '1 millisecond'), ${NOW}))`;
-
-// Raw statements report a unique violation as P2010 with the SQLSTATE in meta (the Prisma API reports P2002).
-const isUniqueViolation = (err) => err.code === "P2002" || (err.code === "P2010" && String(err.meta?.code) === "23505");
+// The rules for a session that was left open (BIZ-1): see attendance.rules.js (stale = open at least 16 h, inclusive; closed at check-in + 8 h).
+const IS_STALE = isStaleAt(NOW);
+const AUTO_CHECK_OUT = autoCheckOutAt(NOW);
+const AUTO_CLOSE_HOURS = policy.autoCloseAfterMs / (60 * 60 * 1000);
 
 const alreadyCheckedIn = (details) => new AppError(409, "ALREADY_CHECKED_IN", "You are already checked in", details);
+const alreadyRecorded = (details) =>
+  new AppError(409, "ALREADY_RECORDED_FOR_DATE", "You already have an attendance session for this work date: only one session per day is recorded, even after check-out", details);
 const notCheckedIn = () => new AppError(409, "NOT_CHECKED_IN", "You have no open check-in");
 
-// The day an attendance session belongs to is the calendar day in the COMPANY's time zone (BIZ-2): see the SQL function
-// hr_work_date (migration attendance_user_indexes_and_work_date). That zone is DATA OF THE DATABASE, "SystemConfiguration"
-// ("businessTimeZone", migration business_time_zone), which this role can only read: the same statement reads it, derives the
-// workDate from it and stores it with the session ("timeZoneSnapshot"). The trigger "Attendance_work_date_consistency" checks that
-// pair again, whoever writes. No row (the table was emptied) means no session: the INSERT stores nothing and this throws.
-async function insertSession(db, userId) {
-  const rows = await db.$queryRaw`
-    INSERT INTO "Attendance" ("id", "userId", "checkInAt", "workDate", "timeZoneSnapshot", "createdAt")
-    SELECT gen_random_uuid()::text, ${userId}, ${NOW}, "hr_work_date"(${NOW}, c."businessTimeZone"), c."businessTimeZone", ${NOW}
-      FROM "SystemConfiguration" c WHERE c."id" = 1
-    RETURNING ${COLUMNS}`;
-  if (rows.length === 0) throw new Error("The business time zone is not configured (the SystemConfiguration row is missing)");
-  return rows[0];
-}
+const dateOnly = (date) => date.toISOString().slice(0, 10);
+const iso = (date) => (date ? date.toISOString() : null);
 
-// ONE statement that deals with the open session that refused an INSERT: it closes the session when it was forgotten
-// (conditional on "still open": whoever gets there first - this request, the cleanup job, an admin - closes it, the
-// others find nothing to do) and reports how many it closed and the check-in of the open session it saw. Both parts
-// read the same snapshot, so `checkInAt` is the open session even when this very statement just closed it.
-function closeForgotten(db, userId) {
-  return db.$queryRaw`
-    WITH closed AS (
-      UPDATE "Attendance"
-         SET "checkOutAt" = ${AUTO_CHECK_OUT}, "autoClosed" = true
-       WHERE "userId" = ${userId} AND "checkOutAt" IS NULL AND ${IS_STALE}
-      RETURNING "id"
-    )
-    SELECT (SELECT count(*) FROM closed)::int AS "closed",
-           (SELECT "checkInAt" FROM "Attendance" WHERE "userId" = ${userId} AND "checkOutAt" IS NULL) AS "checkInAt"`;
-}
-
-// The normal case is ONE statement: the INSERT. The partial unique index (one open session per employee) is the
-// only guard needed, and it is concurrency-proof. Only when it refuses (an open session exists) do we look closer,
-// with one more statement: a forgotten session is closed and the INSERT is repeated; a session still in use is a 409.
-// Closing the old session and opening the new one do not need to be one transaction: closing a forgotten session is
-// correct on its own (the cleanup job does exactly that), and if another request opens a session first, the repeated
-// INSERT is refused by the same index.
-async function checkIn(userId) {
-  try {
-    return await insertSession(prisma, userId);
-  } catch (err) {
-    if (!isUniqueViolation(err)) throw err;
-  }
-
-  const [open] = await closeForgotten(prisma, userId);
-  if (open.closed === 0 && open.checkInAt) throw alreadyCheckedIn({ checkInAt: open.checkInAt });
-
-  try {
-    return await insertSession(prisma, userId); // the old session was closed (or closed meanwhile by someone else)
-  } catch (err) {
-    // two simultaneous check-ins: the other one won the index
-    if (isUniqueViolation(err)) throw alreadyCheckedIn();
-    throw err;
-  }
-}
-
-// ONE conditional statement: closes this employee's open session and returns it. A forgotten session is closed by
-// the system (autoClosed) instead of being stretched to "now", which would record days of work.
-async function checkOut(userId) {
-  const rows = await prisma.$queryRaw`
-    UPDATE "Attendance"
-       SET "checkOutAt" = CASE WHEN ${IS_STALE} THEN ${AUTO_CHECK_OUT} ELSE GREATEST("checkInAt", ${NOW}) END,
-           "autoClosed" = (${IS_STALE})
-     WHERE "userId" = ${userId} AND "checkOutAt" IS NULL
-    RETURNING ${COLUMNS}`;
-  if (rows.length === 0) throw notCheckedIn();
-  return rows[0];
-}
-
-const snapshot = (row) => ({
-  checkInAt: row.checkInAt.toISOString(),
-  checkOutAt: row.checkOutAt ? row.checkOutAt.toISOString() : null,
+// A session as the audit trail records it (the fields the allowlist of utils/audit.js knows). The snapshot (unit, zone) is in both the "before" and the "after" of every
+// event, so that the trail itself shows that an operation never changed it.
+const view = (row) => ({
+  workDate: dateOnly(row.workDate),
+  checkInAt: iso(row.checkInAt),
+  checkOutAt: iso(row.checkOutAt),
   autoClosed: row.autoClosed,
-  correctedAt: row.correctedAt ? row.correctedAt.toISOString() : null,
+  correctedAt: iso(row.correctedAt),
+  orgUnitId: row.orgUnitId,
+  timeZoneSnapshot: row.timeZoneSnapshot,
 });
-
-const invalidInterval = (message, details) =>
-  new AppError(400, "INVALID_ATTENDANCE_INTERVAL", message, details);
+// What the API answers: the session without the Organization (an ADMIN's answers never name it; a member does not need it).
+const present = ({ organizationId: _organization, ...visible }) => visible;
 
 // The database's wall clock, as a UTC Date.
 async function databaseClock(db) {
@@ -128,19 +66,179 @@ async function databaseClock(db) {
   return now;
 }
 
-// ADMIN (or SUPER_ADMIN) correction of a session's check-out (also how an admin closes a session that is still open). A session of
-// ANOTHER Organization does not exist for an ADMIN: the answer is the same 404 as for an unknown id.
-// The update and its audit record are one transaction: either both exist or neither does.
-// The update is a compare-and-swap on the values that were read, so two admins (or an admin and the
-// employee, or the cleanup job) changing the same record cannot overwrite each other unnoticed:
-// the one that lost gets 409 and has to look at the record again.
+// ---- the system closes a forgotten session ----------------------------------------------------------
+// The audit event of an automatic closure: done by the SYSTEM (no actor), about the employee, with the way it was found in the reason. Nothing is written for a session that
+// was not closed by this very statement, so a repeated run, or a concurrent one, can never audit the same closure twice.
+function autoClosedEvent(row, found, at) {
+  return {
+    action: "ATTENDANCE_AUTO_CLOSED",
+    entity: "Attendance",
+    entityId: row.id,
+    organizationId: row.organizationId,
+    actorId: null,
+    subjectUserId: row.userId,
+    before: { ...view(row), checkOutAt: null, autoClosed: false },
+    after: view(row),
+    reason: `Forgotten check-out: closed automatically at check-in + ${AUTO_CLOSE_HOURS} hours (${found})`,
+    at,
+  };
+}
+
+// ONE conditional statement that closes this employee's forgotten session (conditional on "still open": whoever gets there first - this request, the cleanup job, an admin -
+// closes it, the others find nothing to do). It answers the sessions it really closed.
+function closeForgotten(db, userId) {
+  return db.$queryRaw`
+    UPDATE "Attendance"
+       SET "checkOutAt" = ${AUTO_CHECK_OUT}, "autoClosed" = true
+     WHERE "userId" = ${userId} AND "checkOutAt" IS NULL AND ${IS_STALE}
+    RETURNING ${COLUMNS}`;
+}
+
+// ---- check-in ---------------------------------------------------------------------------------------
+// WHO and WHERE the session is recorded. The account is locked FOR SHARE and so are its unit and Organization (an employee transfer, a deactivation of the unit or of the
+// Organization wait for this transaction, or it waits for them): the snapshot that is written is the assignment as it really is at that moment. Lock order: account, unit,
+// Organization - the transfer of an employee takes the unit first and then asks for the account's row, which waits for this share lock and never the other way round.
+// A refusal here is a DECISION of the policy (a 403 that is audited): an inactive account, a unit or an Organization that is not active, an account that has no unit.
+async function lockedScope(tx, userId) {
+  const [account] = await tx.$queryRaw`SELECT "id", "role", "isActive", "organizationId", "orgUnitId" FROM "User" WHERE "id" = ${userId} FOR SHARE`;
+  if (!account || !account.isActive) throw permissions.deny(403, "FORBIDDEN", "An inactive account cannot check in", "INACTIVE_ACCOUNT");
+  permissions.assertCanRecordAttendance(account);
+  if (!account.organizationId || !account.orgUnitId) throw permissions.deny(403, "FORBIDDEN", "You do not belong to a unit: there is nowhere to record your attendance", "NO_UNIT");
+
+  const [place] = await tx.$queryRaw`
+    SELECT ou."isActive" AS "unitActive", o."isActive" AS "organizationActive"
+      FROM "OrgUnit" ou JOIN "Organization" o ON o."id" = ou."organizationId"
+     WHERE ou."id" = ${account.orgUnitId} AND ou."organizationId" = ${account.organizationId}
+       FOR SHARE OF ou, o`;
+  if (!place) throw permissions.deny(403, "FORBIDDEN", "Your unit was not found in your organization", "NO_UNIT");
+  if (!place.organizationActive) throw permissions.deny(403, "FORBIDDEN", "Your organization is not active: attendance cannot be recorded", "INACTIVE_ORGANIZATION");
+  if (!place.unitActive) throw permissions.deny(403, "FORBIDDEN", "Your unit is not active: attendance cannot be recorded", "INACTIVE_UNIT");
+
+  const [config] = await tx.$queryRaw`SELECT "businessTimeZone" FROM "SystemConfiguration" WHERE "id" = 1`;
+  if (!config) throw new Error("The business time zone is not configured (the SystemConfiguration row is missing)");
+  return { userId, organizationId: account.organizationId, orgUnitId: account.orgUnitId };
+}
+
+// The session, with its snapshot, in ONE statement. The business time zone is DATA OF THE DATABASE, "SystemConfiguration" ("businessTimeZone"), which this role can only
+// read: the same statement reads it, derives the workDate from it (SQL function hr_work_date) and stores it with the session ("timeZoneSnapshot"). The triggers of the
+// table check the pair and the snapshot again, whoever writes. ON CONFLICT DO NOTHING (no target: any unique index) turns "an open session exists" and "this work date
+// already has its session" into an empty answer instead of an error that would end the transaction.
+async function insertSession(tx, scope) {
+  const rows = await tx.$queryRaw`
+    INSERT INTO "Attendance" ("id", "userId", "organizationId", "orgUnitId", "checkInAt", "workDate", "timeZoneSnapshot", "createdAt")
+    SELECT gen_random_uuid()::text, ${scope.userId}, ${scope.organizationId}, ${scope.orgUnitId}, ${NOW}, "hr_work_date"(${NOW}, c."businessTimeZone"), c."businessTimeZone", ${NOW}
+      FROM "SystemConfiguration" c WHERE c."id" = 1
+    ON CONFLICT DO NOTHING
+    RETURNING ${COLUMNS}`;
+  return rows[0] ?? null;
+}
+
+// Why the INSERT was refused: the employee has an open session (409 ALREADY_CHECKED_IN, with its check-in time), or already has their session for this work date (409
+// ALREADY_RECORDED_FOR_DATE: the one-session-per-day rule of Phase 1, even when the first one is closed or was closed automatically), or - two requests at the same moment
+// whose first one has not committed yet - something else that is worth a retry.
+async function explainRefusal(tx, userId) {
+  const [open] = await tx.$queryRaw`SELECT "checkInAt" FROM "Attendance" WHERE "userId" = ${userId} AND "checkOutAt" IS NULL`;
+  if (open) return alreadyCheckedIn({ checkInAt: open.checkInAt });
+  const [recorded] = await tx.$queryRaw`
+    SELECT a."workDate" FROM "Attendance" a JOIN "SystemConfiguration" c ON c."id" = 1
+     WHERE a."userId" = ${userId} AND NOT a."legacyMultiSessionExempt" AND a."workDate" = "hr_work_date"(${NOW}, c."businessTimeZone") LIMIT 1`;
+  if (recorded) return alreadyRecorded({ workDate: dateOnly(recorded.workDate) });
+  return new AppError(409, "CONFLICT", "The check-in conflicted with a concurrent request, please retry", { retryable: true });
+}
+
+// ONE transaction: the scope (locked), the INSERT and its audit row - or, when the INSERT is refused, the closure of a forgotten session (audited), a second INSERT, and the
+// reason when that is refused as well. A forgotten session that was closed STAYS closed even when the check-in is then refused (closing it is correct on its own, and the cleanup
+// job would do the same): the refusal is returned as a value, so that the transaction commits it, and thrown afterwards.
+async function checkIn(actor) {
+  const denied = { action: "ATTENDANCE_CHECK_IN_DENIED", entity: "User", entityId: actor.id, subjectUserId: actor.id }; // no session exists: the entity is the caller
+  const outcome = await audit.guarded(actor, denied, async () => {
+    permissions.assertCanRecordAttendance(actor);
+    return prisma.$transaction(async (tx) => {
+      const scope = await lockedScope(tx, actor.id);
+      let row = await insertSession(tx, scope);
+      if (!row) {
+        const closed = await closeForgotten(tx, actor.id);
+        if (closed.length > 0) {
+          const at = await databaseClock(tx);
+          await audit.recordMany(tx, closed.map((session) => autoClosedEvent(session, "found at the employee's next check-in", at)));
+          row = await insertSession(tx, scope); // the old session was closed (or closed meanwhile by someone else)
+        }
+      }
+      if (!row) return { refusal: await explainRefusal(tx, actor.id) };
+      await audit.record(tx, {
+        action: "ATTENDANCE_CHECKED_IN",
+        entity: "Attendance",
+        entityId: row.id,
+        organizationId: row.organizationId,
+        actorId: actor.id,
+        subjectUserId: row.userId,
+        after: view(row),
+        at: await databaseClock(tx),
+      });
+      return { row };
+    });
+  });
+  if (outcome.refusal) throw outcome.refusal;
+  return present(outcome.row);
+}
+
+// ---- check-out --------------------------------------------------------------------------------------
+// ONE conditional statement closes this employee's open session and returns it - and its audit row is written in the same transaction. A forgotten session is closed by the
+// system (autoClosed, at check-in + 8 h) instead of being stretched to "now", which would record days of work; that is audited as the automatic closure it is, not as a check-out.
+async function checkOut(actor) {
+  const denied = { action: "ATTENDANCE_CHECK_OUT_DENIED", entity: "User", entityId: actor.id, subjectUserId: actor.id };
+  return audit.guarded(actor, denied, async () => {
+    permissions.assertCanRecordAttendance(actor);
+    return prisma.$transaction(async (tx) => {
+      const rows = await tx.$queryRaw`
+        UPDATE "Attendance"
+           SET "checkOutAt" = CASE WHEN ${IS_STALE} THEN ${AUTO_CHECK_OUT} ELSE GREATEST("checkInAt", ${NOW}) END,
+               "autoClosed" = (${IS_STALE})
+         WHERE "userId" = ${actor.id} AND "checkOutAt" IS NULL
+        RETURNING ${COLUMNS}`;
+      if (rows.length === 0) throw notCheckedIn();
+      const row = rows[0];
+      const at = await databaseClock(tx);
+      if (row.autoClosed) {
+        await audit.record(tx, autoClosedEvent(row, "found at the employee's check-out", at));
+      } else {
+        await audit.record(tx, {
+          action: "ATTENDANCE_CHECKED_OUT",
+          entity: "Attendance",
+          entityId: row.id,
+          organizationId: row.organizationId,
+          actorId: actor.id,
+          subjectUserId: row.userId,
+          before: { ...view(row), checkOutAt: null },
+          after: view(row),
+          at,
+        });
+      }
+      return present(row);
+    });
+  });
+}
+
+const invalidInterval = (message, details) => new AppError(400, "INVALID_ATTENDANCE_INTERVAL", message, details);
+
+// ---- correction ---------------------------------------------------------------------------------------
+// SUPER_ADMIN (any Organization) and ADMIN (their own) correct the check-out of a session - which is also how an administrator closes a session that is still open. A session of
+// ANOTHER Organization does not exist for an ADMIN: the answer is the same 404 as for an unknown id, and the attempt is audited as a refusal. The Organization that decides is the one the
+// session was RECORDED in. What a correction changes is "checkOutAt", "autoClosed" (it is no longer the system's closure) and "correctedAt"; whose session it is, its day, its zone
+// and its snapshot are never touched (the application role has no UPDATE on them, and the database refuses it for every role).
+// The update and its audit record are one transaction: either both exist or neither does. The update is a compare-and-swap on the values that were read, so two admins (or an admin
+// and the employee, or the cleanup job) changing the same record cannot overwrite each other unnoticed: the one that lost gets 409 and has to look at the record again.
 async function correctAttendance(actor, id, { checkOutAt, reason }) {
+  const target = await prisma.attendance.findUnique({ where: { id }, select: { userId: true, organizationId: true } });
+  if (!target) throw new AppError(404, "NOT_FOUND", "Attendance record not found");
+  const denied = { action: "ATTENDANCE_CORRECTION_DENIED", entity: "Attendance", entityId: id, subjectUserId: target.userId };
+  await audit.guarded(actor, denied, () => permissions.assertCanCorrectAttendance(actor, target));
+
   return prisma.$transaction(async (tx) => {
     const now = await databaseClock(tx);
-    const current = await tx.attendance.findUnique({ where: { id }, select: ATTENDANCE_SELECT });
+    const current = await tx.attendance.findUnique({ where: { id }, select: { ...ATTENDANCE_SELECT, organizationId: true } });
     if (!current) throw new AppError(404, "NOT_FOUND", "Attendance record not found");
-    const owner = await tx.user.findUnique({ where: { id: current.userId }, select: { organizationId: true } });
-    permissions.assertSameOrganization(actor, owner.organizationId, "Attendance record not found");
+    permissions.assertCanCorrectAttendance(actor, current); // the decision again, on the row this transaction reads
 
     if (checkOutAt < current.checkInAt) {
       throw invalidInterval("checkOutAt cannot be earlier than the check-in", {
@@ -190,10 +288,10 @@ async function correctAttendance(actor, id, { checkOutAt, reason }) {
       action: "ATTENDANCE_CORRECTED",
       entity: "Attendance",
       entityId: id,
-      organizationId: owner.organizationId,
+      organizationId: current.organizationId,
       subjectUserId: current.userId,
-      before: snapshot(current),
-      after: snapshot(updated),
+      before: view(current),
+      after: view(updated),
       reason,
       at: await databaseClock(tx),
     });
@@ -201,19 +299,26 @@ async function correctAttendance(actor, id, { checkOutAt, reason }) {
   });
 }
 
-// Housekeeping for the cleanup job (src/jobs/closeStaleAttendance.js): closes every forgotten session that nobody
-// has checked in over yet. Safe to repeat and to run next to check-ins and corrections:
-//  - every update is conditional ("still open"), so a session is closed at most once;
+// ---- housekeeping -----------------------------------------------------------------------------------
+// For the cleanup job (src/jobs/closeStaleAttendance.js): closes every forgotten session that nobody has checked in over yet. Safe to repeat and to run next to check-ins and
+// corrections:
+//  - every update is conditional ("still open"), so a session is closed at most once - and audited exactly once: the audit rows are written from what the UPDATE returned, in
+//    the same transaction;
 //  - rows another transaction is working on right now are skipped (SKIP LOCKED): that transaction deals with them;
-//  - a transaction-level advisory lock lets only one run work at a time (the others report locked);
-//  - the work is done in batches, so no single statement runs long (the application role has a statement timeout).
+//  - a transaction-level advisory lock (keyed by the schema of the installation) lets only one run work at a time (the others report locked);
+//  - the work is done in batches, so no single statement runs long (the application role has a statement timeout);
+//  - it never creates a session and never changes a day: workDate, the zone and the snapshot stay as they were recorded.
+// It does not look at the Organization: a session of a DEACTIVATED Organization is preserved by its deactivation and closed by this job like any other when it is forgotten.
 const CLEANUP_LOCK_KEY = 71_540_201;
 const BATCH_SIZE = 500;
 
 async function closeStaleSessions() {
   return prisma.$transaction(
     async (tx) => {
-      const [{ locked }] = await tx.$queryRaw`SELECT pg_try_advisory_xact_lock(${CLEANUP_LOCK_KEY}) AS locked`;
+      // One run at a time PER INSTALLATION: an advisory lock belongs to the whole database, the sessions it protects belong to a schema, so the key is (this constant, the schema) - the
+      // pattern of the Organization check gate. A deployment has one schema, so for it nothing changes; two installations in one database (the test harness runs several in parallel)
+      // no longer make each other's run report "locked" and close nothing.
+      const [{ locked }] = await tx.$queryRaw`SELECT pg_try_advisory_xact_lock(${CLEANUP_LOCK_KEY}::int, hashtext(current_schema())) AS locked`;
       if (!locked) return { locked: false, found: 0, closed: 0, skipped: 0 };
 
       let closed = 0;
@@ -228,7 +333,11 @@ async function closeStaleSessions() {
           UPDATE "Attendance" a
              SET "checkOutAt" = ${AUTO_CHECK_OUT}, "autoClosed" = true
             FROM due WHERE a."id" = due."id"
-          RETURNING a."id"`;
+          RETURNING a."id", a."userId", a."organizationId", a."orgUnitId", a."workDate", a."checkInAt", a."checkOutAt", a."autoClosed", a."correctedAt", a."timeZoneSnapshot"`;
+        if (batch.length > 0) {
+          const at = await databaseClock(tx);
+          await audit.recordMany(tx, batch.map((session) => autoClosedEvent(session, "found by the cleanup job", at)));
+        }
         closed += batch.length;
         if (batch.length < BATCH_SIZE) break;
       }
@@ -263,27 +372,21 @@ function listMine(actor, query) {
   return findPage({ userId: actor.id, ...dateCondition(query) }, query);
 }
 
-// SUPER_ADMIN: everyone (or one Organization). ADMIN: everyone of their own Organization. MANAGER: self + users inside their unit tree.
+// SUPER_ADMIN: everyone (or one Organization). ADMIN: everyone of their own Organization. MANAGER: their own sessions + the sessions recorded in the units of their CURRENT subtree.
+// The Organization that decides is the one the session was RECORDED in.
 async function listTeam(actor, query) {
   const conditions = [dateCondition(query)];
 
   const organizationId = permissions.resolveOrganization(actor, query.organizationId); // naming another Organization is refused (403)
-  if (organizationId) conditions.push({ user: { organizationId } });
+  if (organizationId) conditions.push({ organizationId });
 
   if (actor.role === "MANAGER") {
-    // A manager's access to HISTORY is decided by the CURRENT scope intersected with the unit recorded on the session: a session is visible when the unit it
-    // was recorded in (the snapshot, never altered) is in the manager's CURRENT subtree - so a manager keeps no access to a unit they were once assigned to
-    // and left, and loses none by the employee moving elsewhere afterwards. A session that has no snapshot (the column is written from Phase 5 on, and is
-    // unknown for every older row) falls back to where its employee is NOW, which is what the rule was before the snapshot existed. Their own sessions
-    // are always theirs.
+    // THE APPROVED RULE (Phase 5): a manager sees a session when the unit it was RECORDED in (the snapshot, never altered) is in the manager's CURRENT subtree. So a manager keeps no
+    // access to a unit they were once assigned to and left, and an employee's transfer neither moves their past to the new manager nor takes it from the old one. A session
+    // with NO unit snapshot (every row of the history: the unit was never recorded) is NOT visible to a manager - it is never judged by where its employee is now; that fallback of
+    // Phase 4 is gone. An ADMIN or a SUPER_ADMIN reads it, within their scope. A manager's OWN sessions are always theirs (GET /api/attendance/me says the same).
     const visible = await getVisibleUnitIds(actor);
-    conditions.push({
-      OR: [
-        { userId: actor.id },
-        { orgUnitId: { in: visible } },
-        { orgUnitId: null, user: { orgUnitId: { in: visible } } },
-      ],
-    });
+    conditions.push({ OR: [{ userId: actor.id }, { orgUnitId: { in: visible } }] });
   }
   if (query.userId) conditions.push({ userId: query.userId });
 

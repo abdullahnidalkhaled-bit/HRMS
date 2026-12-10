@@ -175,13 +175,12 @@ describe("manager visibility", () => {
   });
 
   describe("historical attendance: the manager's CURRENT subtree intersected with the unit recorded on the session", () => {
-    // A session of `user`, recorded in `unit` (the snapshot columns, which the application writes from Phase 5 on: here the owner sets them), or with NO snapshot (unit = null).
+    // A session of `user`, recorded in `unit` (the snapshot the service writes at check-in: here the fixture writes it at INSERT - the snapshot is immutable afterwards), or with NO
+    // unit snapshot (unit = null: the shape of a session of the history, whose unit was never recorded).
     let day = 0;
     async function session(user, unit) {
       day += 1;
-      const created = await h.seedSession(user, { checkedInHoursAgo: 24 * (day + 1), workedHours: 4 });
-      if (unit) await h.exec(`UPDATE "Attendance" SET "organizationId" = $2, "orgUnitId" = $3 WHERE "id" = $1`, created.id, unit.organizationId, unit.id);
-      return created.id;
+      return (await h.seedSession(user, { checkedInHoursAgo: 24 * (day + 1), workedHours: 4, unit: unit ?? null })).id;
     }
     const salesUnit = () => ({ id: w.units.sales.id, organizationId: w.organization.id });
     const opsUnit = () => ({ id: w.units.ops.id, organizationId: w.organization.id });
@@ -206,13 +205,12 @@ describe("manager visibility", () => {
       assert.ok(!(await sessionsOf(w.outsiderManager)).includes(recorded), "the Ops manager does not inherit the past of an employee who just arrived");
     });
 
-    test("a session with NO snapshot (every older row: the column is written from Phase 5 on) is the unit its employee is in NOW", async () => {
+    test("PHASE 5: a session with NO unit snapshot (every row of the history) is NEVER a manager's - not the unit its employee is in now, not any unit: the Phase 4 fallback is gone", async () => {
       const legacy = await session(w.employee, null);
-      assert.ok((await sessionsOf(w.manager)).includes(legacy));
-      assert.ok(!(await sessionsOf(w.outsiderManager)).includes(legacy));
+      for (const manager of [w.manager, hqManager, w.outsiderManager, salesManager2]) assert.ok(!(await sessionsOf(manager)).includes(legacy), `${manager.id}: not visible`);
       await h.req(w.admin, "patch", `/api/users/${w.employee.id}`, { orgUnitId: w.units.ops.id });
-      assert.ok((await sessionsOf(w.outsiderManager)).includes(legacy), "unknown history falls back to where the employee is now");
-      assert.ok(!(await sessionsOf(w.manager)).includes(legacy));
+      for (const manager of [w.manager, hqManager, w.outsiderManager, salesManager2]) assert.ok(!(await sessionsOf(manager)).includes(legacy), `${manager.id}: still not visible after the employee moved`);
+      for (const actor of [w.admin, w.superAdmin]) assert.ok((await sessionsOf(actor)).includes(legacy), "an ADMIN and a SUPER_ADMIN read it, within their scope");
     });
 
     test("A MANAGER KEEPS NO ACCESS TO A UNIT THEY LEFT: reassigned from Sales to Ops, they stop seeing Sales' sessions and start seeing Ops'", async () => {
@@ -220,6 +218,7 @@ describe("manager visibility", () => {
       const legacySales = await session(w.peer, null);
       const inOps = await session(w.outsider, opsUnit());
       assert.ok((await sessionsOf(w.manager)).includes(inSales));
+      assert.ok(!(await sessionsOf(w.manager)).includes(legacySales), "an unrecorded session was never theirs");
       assert.equal((await assign(w.manager, w.units.ops)).status, 200);
       const now = await sessionsOf(w.manager);
       assert.ok(!now.includes(inSales) && !now.includes(legacySales), "the former unit's past is not theirs any more");

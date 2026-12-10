@@ -1,4 +1,5 @@
 const crypto = require("node:crypto");
+const net = require("node:net");
 const pinoHttp = require("pino-http");
 const { logger } = require("../config/logger");
 const requestContext = require("../utils/requestContext");
@@ -9,12 +10,16 @@ const requestContext = require("../utils/requestContext");
 // characters, so it cannot forge or break a log line); otherwise a random one is generated.
 const WELL_FORMED_ID = /^[A-Za-z0-9._-]{8,128}$/;
 
+// The address of the connection (req.ip). Express does not read it from a header unless the deployment configures "trust proxy" (this application does not), so a client
+// cannot choose it; it is kept only when it really is an IPv4 / IPv6 address (the audit table checks its length as well).
+const clientAddress = (req) => (typeof req.ip === "string" && net.isIP(req.ip) !== 0 && req.ip.length <= 45 ? req.ip : null);
+
 function requestId(req, res, next) {
   const incoming = req.get("x-request-id");
   const id = incoming && WELL_FORMED_ID.test(incoming) ? incoming : crypto.randomUUID();
   req.id = id;
   res.setHeader("x-request-id", id);
-  requestContext.run({ requestId: id, actorId: null }, next);
+  requestContext.run({ requestId: id, actorId: null, ip: clientAddress(req) }, next);
 }
 
 // One structured line per request, written when the response ends: method, path, status, duration

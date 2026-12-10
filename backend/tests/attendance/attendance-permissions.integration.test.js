@@ -37,12 +37,18 @@ describe("attendance permissions", () => {
   describe("check-out", () => {
     for (const [who, expected] of [["superAdmin", 403], ["admin", 403], ["manager", 200], ["employee", 200]]) {
       test(`${who} -> ${expected}`, async () => {
-        // every role gets an OPEN session, so that a refusal can only come from the role, not from "nothing to close"
-        await h.seedSession(w[who], { checkedInHoursAgo: 1 });
+        // every role that CAN have one gets an OPEN session, so that a refusal can only come from the role, not from "nothing to close". A SUPER_ADMIN cannot: it has no
+        // Organization, and since Phase 5 the snapshot Organization of a session is mandatory - the database cannot even hold a session for them.
+        if (who === "superAdmin") {
+          assert.ok(await h.failure(h.seedSession(w[who], { checkedInHoursAgo: 1 })), "no session can exist for a SUPER_ADMIN");
+        } else {
+          await h.seedSession(w[who], { checkedInHoursAgo: 1 });
+        }
         const res = await h.req(w[who], "post", "/api/attendance/check-out");
         assert.equal(res.status, expected, JSON.stringify(res.body));
         const [session] = await h.rows(w[who].id);
-        if (expected === 403) assert.equal(session.checkOutAt, null, "the session stayed open");
+        if (who === "superAdmin") assert.equal(session, undefined, "and nothing was created");
+        else if (expected === 403) assert.equal(session.checkOutAt, null, "the session stayed open");
         else assert.ok(session.checkOutAt);
       });
     }

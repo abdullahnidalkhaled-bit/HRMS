@@ -98,7 +98,12 @@ Then use the [Postman collection](#postman) to try the API.
 
 ## Postman
 
-Files: `postman/hr-system.postman_collection.json` (85 requests, each with tests) and `postman/hr-system.postman_environment.json`.
+Files: `postman/hr-system.postman_collection.json` (143 requests, each with tests) and `postman/hr-system.postman_environment.json`.
+
+Phase 5 added folder **9. Attendance rules, snapshots and corrections** and brought three requests of folder **4. Attendance** up to date with the approved rule *one session per work date*: the request that
+expected a second session on the same day now expects `409 ALREADY_RECORDED_FOR_DATE`, "My records" expects the one session (with its unit and zone), and the administrator's correction closes an open
+session of the MANAGER (a new request checks the manager in just before it). Folders 4, 7, 8 and 9 were run in that order against the real application (the test harness's app and database, through a small
+runner that evaluates every request, pre-request script and test script: there is no Newman in this environment): 63 requests, 118 checks, all passed. Folders 0 to 3, 5 and 6 were not part of that run.
 
 1. In Postman: **Import** both files.
 2. Select the environment **HRMS (local)** (top right).
@@ -222,7 +227,7 @@ actor, the affected user, the **Organization** it is about (NULL for what is in 
 system), the entity, the action, `before`/`after` (only allow-listed fields; passwords, hashes and tokens are never stored), a reason where
 one is required, and the `requestId` of the HTTP request (the `x-request-id` response header and the log lines carry the same id). Since
 Phase 2 a **refused** privileged account operation is a row too (see [Audit, Phase 2](#audit-phase-2)).
-The table is append-only: a database trigger refuses `UPDATE` and `DELETE` on it.
+The table is append-only: a database trigger refuses `UPDATE` and `DELETE` on it. Since Phase 5 the attendance events (check-in, check-out, automatic closure, correction and the refusals of the policy) are rows too, and every row written by a request records the `ipAddress` of its connection: see [Audit, Phase 5](#audit-phase-5).
 
 ## Roles, Organizations and account management (Phase 2)
 
@@ -564,6 +569,125 @@ the "an Organization keeps a unit" triggers and the name indexes still apply, so
 * The first row of an employee that existed before the history has no earlier row to check its source unit against (it is the unit of the account just before the statement); every later row is checked.
 * The test command is `node --test --test-concurrency=6` (Phase 3); Phase 4 did not change it.
 
+## Attendance rules, historical snapshots and audit integrity (Phase 5)
+
+Phase 5 makes attendance a record that stays true after people are transferred, units are moved or deactivated and Organizations change. Nothing that already exists is rewritten:
+the new rules apply to **new** sessions, and what matters is enforced by PostgreSQL for every writer, not only by the service. The forgotten check-out policy, the correction route and the
+time zone of the earlier sections are unchanged in intent; this section is where the rules are stated together.
+
+### The rules
+
+| Rule | How it is enforced |
+|---|---|
+| Only a **MANAGER** or an **EMPLOYEE** checks in or out, **for themselves** (the two endpoints take no user id) | the route (`403`); again in the service (`assertCanRecordAttendance`), where a refusal is audited as `ATTENDANCE_CHECK_IN_DENIED` / `ATTENDANCE_CHECK_OUT_DENIED`; and the database refuses a new session of any other role (`Attendance_new_session_member_role`). A manager cannot check in, check out or correct for anybody else |
+| No new session for an inactive account, an account without a unit, an inactive unit or an inactive Organization | `403 FORBIDDEN`, audited, reason `INACTIVE_ACCOUNT`, `NO_UNIT`, `INACTIVE_UNIT` or `INACTIVE_ORGANIZATION`. It is decided on the account, unit and Organization rows **locked** (`FOR SHARE`) by the check-in's own transaction, so a transfer or a deactivation cannot slip in between the decision and the insert. The database refuses the same sessions (`Attendance_new_session_active_employee`, `…_unit`, `…_active_unit`, `…_active_organization`). People of a deactivated Organization are already `401` at authentication |
+| **One session per employee per work date**, closed or not, forgotten or not | the partial unique index `Attendance_one_session_per_workdate`. A second check-in on the day is `409 ALREADY_RECORDED_FOR_DATE` (`details.workDate`); while a session is open it is `409 ALREADY_CHECKED_IN` (`details.checkInAt`). The old duplicate days stay exempt (`legacyMultiSessionExempt`): they are never deleted and never weaken the rule for new rows |
+| A **forgotten check-out** is closed by the system at **exactly check-in + 8 hours** | an open session is *forgotten* when it is open for **at least 16 hours (inclusive)**. It is closed by whoever gets there first: the employee's next check-in, their check-out, or the cleanup job (`autoClosed = true`). It is never stretched to "now"; `workDate`, zone and snapshot do not change even when the automatic check-out falls on the next calendar day; closing creates no session, and a closed forgotten session still counts for its work date. One conditional `UPDATE` (still open) per closure, so a repeated or concurrent run changes and audits each session once |
+| The **time zone** is global | `SystemConfiguration.businessTimeZone`; every session stores the zone it was dated in (`timeZoneSnapshot`). No per-Organization or per-user zones. Midnight and daylight-saving boundaries are tested (UTC, New York, Kathmandu, Lord Howe, Kiritimati, Pago Pago) |
+
+The two numbers (16 h and 8 h) are the audit's example values and still need a business decision (see Assumptions). They live in `src/modules/attendance/attendance.rules.js`, which gives
+the check-in, the check-out and the cleanup job the **same** SQL fragments (`isStaleAt`, `autoCheckOutAt`), so they cannot disagree.
+
+### The snapshot, the legacy history and the cutover
+
+Every new session records, at check-in, **where it happened**: the employee's Organization (`organizationId`, NOT NULL), the unit they belonged to at that moment (`orgUnitId`) and the zone
+(`timeZoneSnapshot`). The snapshot is the employee's actual assignment: a later transfer, promotion, move or deactivation **never rewrites it**.
+
+- **History is preserved.** Every session that existed before Phase 5 keeps all its values. Their Organization was backfilled in Phase 1 from the employee's Organization (an employee has one for life);
+  their unit is `NULL` and **stays `NULL`**: the unit of a past day is not known, and it is never replaced with the unit the employee has now. The migration changes no attendance row.
+- **The cutover.** "Every session records its unit" cannot be a plain `NOT NULL`: the history has none, and an old backup restored into this schema must stay possible. So the rule is about *new*
+  sessions, and "new" is a point in time kept in the one place where the installation keeps its settings: `SystemConfiguration."attendanceSnapshotsSince"` (the database clock at the moment of
+  the migration, no default, not changeable by the application role). A session checked in **at or after** it must carry a complete, current snapshot; one checked in before it may have no unit.
+- **The database enforces it for every writer** (trigger `Attendance_snapshot_guard`, BEFORE INSERT, SQLSTATE `23514`):
+
+  | Constraint named in the error | Refuses |
+  |---|---|
+  | `Attendance_snapshot_organization` | an Organization that is not the employee's (always, history included) |
+  | `Attendance_new_session_member_role` | a new session of an ADMIN or a SUPER_ADMIN |
+  | `Attendance_new_session_active_employee` | a new session of an inactive account |
+  | `Attendance_new_session_unit` | a new session without a unit |
+  | `Attendance_snapshot_is_current_assignment` | a unit that is not the employee's current unit |
+  | `Attendance_new_session_active_unit` / `Attendance_new_session_active_organization` | an inactive unit / Organization |
+
+- **The snapshot is immutable** (trigger `Attendance_snapshot_is_immutable`, BEFORE UPDATE OF `userId`, `organizationId`, `orgUnitId`): only a maintenance operation that declares itself
+  (`SET LOCAL hr.allow_attendance_snapshot_change = 'on'`, as for the unit's Organization in Phase 4) can change them. On top of that the application role has **UPDATE on three columns only**,
+  `checkOutAt`, `autoClosed` and `correctedAt` (migration `…attendance_runtime_privileges` and `prisma/db-roles.sql`): it cannot change whose session it is, its day, its zone or its snapshot
+  even by a mistake in the code, and a correction is tested to leave all of them untouched.
+
+### Correction: `PATCH /api/attendance/:id`
+
+The correction is the only way a recorded session changes after the fact, and the only thing it can change is the **check-out**.
+
+| | |
+|---|---|
+| Who | **SUPER_ADMIN**: any Organization. **ADMIN**: the Organization the session was **recorded in** (another Organization's session is `404`, the same answer as an unknown id). **MANAGER** and **EMPLOYEE**: never, not even their own session (`403`) |
+| Body | `{ "checkOutAt": "2026-12-04T17:30:00Z", "reason": "…" }`, nothing else (unknown fields such as `userId`, `orgUnitId`, `workDate`, `checkInAt`, `autoClosed`, `timeZoneSnapshot` are `400`). `checkOutAt` is ISO 8601 **with** an offset; `reason` is required, 3 to 500 characters after trimming |
+| Dates | not before the check-in, not in the future, not after the same employee's **next** session's check-in (`400 INVALID_ATTENDANCE_INTERVAL`, with `details.checkInAt` / `details.nextCheckInAt`). The same time as the current check-out is `400 VALIDATION_ERROR` ("Nothing to update"), except for an automatic closure, where confirming the time is a real correction |
+| Open sessions | an administrator may also close a session that is still open with this route (reason and audit included) |
+| Effect | `checkOutAt` is set, `autoClosed` becomes `false`, `correctedAt` is the database clock. Owner, Organization, unit, day, check-in and zone are untouched (they cannot be changed by this role, and a trigger refuses it for the others). It cannot break one-session-per-work-date: it moves nothing the index looks at |
+| Success | `200` `{ id, userId, workDate, checkInAt, checkOutAt, autoClosed, correctedAt, orgUnitId, timeZoneSnapshot }` |
+| Errors | `400 VALIDATION_ERROR` · `400 INVALID_ATTENDANCE_INTERVAL` · `401` · `403 FORBIDDEN` · `404 NOT_FOUND` · `409 CONFLICT` (the record changed since it was read: the update is a compare-and-swap, reload and retry) |
+| Atomic | the update and its audit row are one transaction: a correction whose audit row cannot be written is not applied |
+
+### Who sees what, historically
+
+- **MANAGER**: the sessions **recorded in a unit of their current subtree**, plus their own sessions. The visible set is *the snapshot ∩ today's subtree*, so a manager keeps no access to a unit they were
+  once assigned to and left, an employee's transfer neither moves the employee's past to the new manager nor takes it from the old one, and a unit that is moved to another branch takes its history with
+  it. The Phase 4 fallback (a session without a unit snapshot judged by where its employee is **now**) is **gone**: a session of the history is **never** a manager's, whatever happens afterwards.
+- **ADMIN**: every session recorded in their Organization, history included. **SUPER_ADMIN**: all of them, or one Organization (`?organizationId=`). An ADMIN or a manager who names another Organization gets `403`.
+- **EMPLOYEE**: their own sessions (`GET /api/attendance/me`), history included; no team list.
+- The Organization that decides is the one the session was recorded in (`Attendance.organizationId`), not the employee's current one. The count (`meta.total`) is of the same set as the page.
+
+### Audit, Phase 5
+
+Every attendance event is a row written **in the same transaction** as the operation, with the actor, the Organization of the session, the entity (`Attendance`) and its id, `before` / `after`, a reason where one
+exists, the request id and, new in Phase 5, the **address** of the request. An operation that fails leaves no row of success, and a row that cannot be written undoes the operation (tested with revoked privileges
+and with a failing trigger, for check-in, check-out, correction, the automatic closures and the cleanup job).
+
+| Action | Written when | Actor | before → after |
+|---|---|---|---|
+| `ATTENDANCE_CHECKED_IN` | a session is recorded | the employee | none → the session |
+| `ATTENDANCE_CHECKED_OUT` | a normal check-out | the employee | open → closed |
+| `ATTENDANCE_AUTO_CLOSED` | a forgotten session is closed, once per closure | **none (the system)**; the employee is the subject; the reason says whether it was found at their next check-in, at their check-out or by the cleanup job | open → closed, `autoClosed` |
+| `ATTENDANCE_CORRECTED` | a correction | the administrator | the session before → after, with the reason |
+| `ATTENDANCE_CHECK_IN_DENIED`, `ATTENDANCE_CHECK_OUT_DENIED`, `ATTENDANCE_CORRECTION_DENIED` | the **policy** refuses (a role that got past the route, an inactive account, unit or Organization, another Organization's session) | the one who tried | the reason code only; nothing of the request is stored |
+
+`before` / `after` hold only the allow-listed fields of a session (`workDate, checkInAt, checkOutAt, autoClosed, correctedAt, orgUnitId, timeZoneSnapshot`), so the snapshot is in both sides of every event and the trail
+itself shows that no operation changed it. No password, hash or token is ever in a row. Refusals by the **route** (an employee calling the correction, an administrator calling check-in) are not audited: they carry
+no decision about a record, and would let anyone fill the table. The table is still append-only (the trigger and the missing privileges of the application role are both tested); old rows are not backfilled.
+
+**`AuditLog.ipAddress`** (migration `…audit_log_ip_address`, a nullable `TEXT` with a CHECK on its length) is the address of the **connection** of the request (`req.ip`). A client cannot choose it: `X-Forwarded-For` and similar headers
+are not read, because the application does not configure `trust proxy`. It is `NULL` for rows that no request caused (the cleanup job) and for every row written before Phase 5.
+
+### An Organization's deactivation preserves its attendance
+
+Deactivating an Organization touches no session: open sessions stay open, nothing is closed or deleted, and **no new session can be recorded** (its people are `401` and the database refuses it too). The cleanup job
+keeps closing its forgotten sessions like any other, and a **SUPER_ADMIN** can still read and correct them (`?organizationId=`, `PATCH`). Re-activating the Organization gives its people their attendance back; the open
+session they left is theirs to close.
+
+### Concurrency
+
+The decisions are made by PostgreSQL, not by a read followed by a write: check-in is one `INSERT … ON CONFLICT DO NOTHING` (the unique indexes decide), the closure of a forgotten session is one conditional `UPDATE`, the
+correction is a compare-and-swap, the cleanup job takes an advisory lock and `FOR UPDATE SKIP LOCKED`. A check-in locks the account, then its unit and its Organization, `FOR SHARE`, so that a transfer or a
+deactivation waits for it (or it for them) instead of racing it: the snapshot written is the assignment as it was when the locks were taken.
+Tested with 12 simultaneous check-ins of one employee, parallel employees, check-in racing check-out, two administrators correcting one record, a correction racing the cleanup job and the employee's check-out, and four
+concurrent cleanup runs over thirty sessions.
+
+### Decisions and limits of Phase 5
+
+These need your confirmation; none was made silently.
+
+- **`ipAddress` is personal data in an append-only table**: it can never be corrected or erased by the application, and the schema does not let anyone try. Behind a reverse proxy it is the **proxy's** address until
+  `trust proxy` is configured deliberately for the real topology (not done: it is a deployment decision, and a wrong value would let a client choose the address).
+- **A session of the history is invisible to managers** (their own sessions aside). Its unit is unknown and Phase 4 recorded no baseline for transfers, so any derivation would be a guess. The employee, the ADMIN and the
+  SUPER_ADMIN read it. If managers must see history, that needs an approved way of proving the unit first.
+- **Behaviour changes on purpose**: a check-in in a deactivated unit is now `403` (Phase 1 let it through); a second session on the same day is `409 ALREADY_RECORDED_FOR_DATE` (it was `ALREADY_CHECKED_IN`);
+  session responses gain `orgUnitId` and `timeZoneSnapshot`; the application role lost its table-level `UPDATE` on `"Attendance"`. A check-**out** of an account that an operator left in a deactivated unit by direct SQL still works.
+- **The cutover is the moment of the migration.** Sessions before it may have no unit; restoring an older backup stays possible. A privileged role can change `attendanceSnapshotsSince` or disable a trigger: like
+  every other maintenance act, that is the owner's decision and is visible in the database log.
+- A check-in fails with `500` if the `SystemConfiguration` row is missing (it cannot be deleted by the application role, and a second row is impossible).
+- Corrections of a session in a **deactivated** Organization are for a SUPER_ADMIN only (its ADMIN is `401`).
+
 ## Rate limiting
 
 `POST /api/auth/login` has three layers. They run in this order, and validation sits between the first two because the email must be trimmed and lower-cased before it is used as a key:
@@ -631,7 +755,7 @@ An employee who forgets to check out must not be locked out of attendance, and t
 
 Both are whole hours between 1 and 720; anything else stops the startup.
 
-- **Check-in** (`POST /api/attendance/check-in`): the normal case is a single `INSERT`; the partial unique index (one open session per employee) is the guard, so simultaneous check-ins of one employee are decided by the database: one wins, the others get `409 ALREADY_CHECKED_IN`. Only when the index refuses is the open session examined: one younger than the threshold stays a `409`; a forgotten one is closed (`checkOutAt` = check-in + 8 h, `autoClosed = true`, the original `checkInAt` untouched) and the new session is opened, in one transaction, so if anything fails nothing changes.
+- **Check-in** (`POST /api/attendance/check-in`): the normal case is a single `INSERT`; the partial unique index (one open session per employee) is the guard, so simultaneous check-ins of one employee are decided by the database: one wins, the others get `409 ALREADY_CHECKED_IN`. Only when the index refuses is the open session examined: one younger than the threshold stays a `409`; a forgotten one is closed (`checkOutAt` = check-in + 8 h, `autoClosed = true`, the original `checkInAt` untouched) and the new session is opened, in one transaction, so if anything fails nothing changes. Since Phase 5 the threshold is inclusive (a session open for exactly 16 hours is forgotten), the closure is audited (`ATTENDANCE_AUTO_CLOSED`) in that same transaction and a second session on the same work date is `409 ALREADY_RECORDED_FOR_DATE`; see [Attendance rules, Phase 5](#attendance-rules-historical-snapshots-and-audit-integrity-phase-5).
 - **Check-out** (`POST /api/attendance/check-out`) on a forgotten session closes it the same way (`autoClosed = true`) instead of recording days of work.
 - Responses and lists now show `autoClosed` (closed by the system) and `correctedAt` (touched by an admin). A normal check-out has both empty/false. The database also refuses an `autoClosed` session without a check-out.
 
@@ -642,7 +766,7 @@ Both are whole hours between 1 and 720; anything else stops the startup.
 - **Changing the business time zone affects new sessions only.** It is done by the migration role, deliberately, with one statement (`UPDATE "SystemConfiguration" SET "businessTimeZone" = 'Asia/Riyadh';`: the name is checked against PostgreSQL's list of zones; a second row is impossible and the row cannot be deleted). Existing sessions are history: their `workDate`, `checkInAt` and `timeZoneSnapshot` are **final**, so they are not rewritten and cannot be re-dated into the new zone even by direct SQL; a report that spans the change sees both rules. **A new installation whose company is not on UTC must make this change before the first check-in** (until then a check-in in the wrong zone is refused, never recorded): the migration starts the row at the zone of the newest existing session, or `UTC` when there is none. It is a company-wide setting: per-employee or per-unit time zones are not implemented.
 - The `from`/`to` filters of the list endpoints compare with `workDate` (a plain date, `YYYY-MM-DD`).
 
-### Admin correction: `PATCH /api/attendance/:id` (ADMIN only)
+### Correction: `PATCH /api/attendance/:id` (SUPER_ADMIN, and ADMIN in their own Organization)
 
 ```http
 PATCH /api/attendance/6c1f0a52-8f0e-4a39-bd1b-2d3a5c7e9f10
@@ -657,9 +781,9 @@ Content-Type: application/json
 | `checkOutAt` | required, ISO 8601 **with** an offset (`Z` or `+03:00`); not before the session's check-in, not in the future, not after the employee's next check-in |
 | `reason` | required, 3 to 500 characters after trimming |
 
-Unknown fields are refused (`checkInAt` and `userId` cannot be changed through this route). Success: `200` with the session (`id, userId, workDate, checkInAt, checkOutAt, autoClosed: false, correctedAt`). Errors use the usual format: `400 VALIDATION_ERROR` (shape, missing reason, "Nothing to update"), `400 INVALID_ATTENDANCE_INTERVAL` (before check-in, in the future, overlapping the next session), `401`, `403 FORBIDDEN` (EMPLOYEE and MANAGER, including for their own record), `404 NOT_FOUND`, `409 CONFLICT` (the record changed since it was read, reload and retry).
+Unknown fields are refused (`checkInAt` and `userId` cannot be changed through this route). Success: `200` with the session (`id, userId, workDate, checkInAt, checkOutAt, autoClosed: false, correctedAt, orgUnitId, timeZoneSnapshot`). Errors use the usual format: `400 VALIDATION_ERROR` (shape, missing reason, "Nothing to update"), `400 INVALID_ATTENDANCE_INTERVAL` (before check-in, in the future, overlapping the next session), `401`, `403 FORBIDDEN` (EMPLOYEE and MANAGER, including for their own record), `404 NOT_FOUND` (an unknown record, and for an ADMIN another Organization's record: the same answer), `409 CONFLICT` (the record changed since it was read, reload and retry). The complete contract of Phase 5 is in [Correction: `PATCH /api/attendance/:id`](#correction-patch-apiattendanceid).
 
-Every successful correction writes an `AuditLog` row **in the same transaction**: `actorId` (the admin), `subjectUserId` (the employee), `entity = "Attendance"`, `entityId`, `action = "ATTENDANCE_CORRECTED"`, `before` and `after` (`checkInAt, checkOutAt, autoClosed, correctedAt`), `reason`, `createdAt`. If the log cannot be written the correction is not applied. Two admins editing the same record cannot overwrite each other: the update is a compare-and-swap on the values that were read, and the loser gets `409`.
+Every successful correction writes an `AuditLog` row **in the same transaction**: `actorId` (the admin), `subjectUserId` (the employee), `entity = "Attendance"`, `entityId`, `action = "ATTENDANCE_CORRECTED"`, `before` and `after` (`checkInAt, checkOutAt, autoClosed, correctedAt`), `reason`, `createdAt`. If the log cannot be written the correction is not applied. Two admins editing the same record cannot overwrite each other: the update is a compare-and-swap on the values that were read, and the loser gets `409`. A correction that the policy refuses (a role that got past the route, another Organization's session) is a row too: `ATTENDANCE_CORRECTION_DENIED`.
 
 ### Cleanup job
 
@@ -699,7 +823,7 @@ output: it would remove those objects. (Checked on a scratch schema with all 11 
 (`…_manager_same_organization_fkey`, `…_previous_unit_same_organization_fkey`, `…_new_unit_same_organization_fkey`). Nothing else differs
 (checked on a scratch schema with all 22 migrations applied). With the Phase 4 migrations it is **eleven**: the same eight, and `DROP CONSTRAINT` for the three composite
 same-Organization foreign keys of `EmployeeUnitHistory` (`…_employee_same_organization_fkey`, `…_from_unit_same_organization_fkey`, `…_to_unit_same_organization_fkey`); nothing else
-differs (checked with all 25 migrations applied).
+differs (checked with all 25 migrations applied). The Phase 5 migrations add **nothing** to it: a NOT NULL, a column, indexes, a CHECK, triggers and privileges are either described by `schema.prisma` or ignored by Prisma, so the output is still those eleven statements and nothing else (checked with all 29 migrations applied).
 
 ### Phase 1: multi-organization foundation (migrations `20261209090000` to `20261209090500`)
 
@@ -775,6 +899,20 @@ close the Organization-integrity gap of Phase 3. Nothing existing is dropped, re
 
 `prisma/db-roles.sql` was updated in step (`EmployeeUnitHistory` and the column-level UPDATE): run it after `migrate deploy`, as always. Recovery notes are in each file.
 
+### Phase 5: attendance snapshots and audit integrity (migrations `20261213100000` to `20261213100300`)
+
+Four further forward-only migrations; none of the twenty-five before them was touched (the executable SQL of these four is sealed by a test too). **No attendance row and no audit row is changed**:
+the one row that changes is `SystemConfiguration`, which gains a column.
+
+| Migration | What it does |
+|---|---|
+| `…attendance_snapshot_cutover` | `Attendance."organizationId"` becomes NOT NULL (the migration **stops and reports how many** if a session has none: it never guesses an Organization; with the Phase 1 backfill there is none); `SystemConfiguration."attendanceSnapshotsSince"` (the moment of the migration, no default); two indexes for the team lists, `(organizationId, checkInAt)` and `(orgUnitId, checkInAt)` |
+| `…attendance_snapshot_guards` | the trigger `Attendance_snapshot_guard` (a new session must carry a complete, current snapshot; the Organization must always be the employee's; `23514` with a named constraint) and `Attendance_snapshot_is_immutable` (the owner, Organization and unit of a session cannot change unless a maintenance operation declares it) |
+| `…attendance_runtime_privileges` | for `hr_app` if it exists: UPDATE on `"Attendance"` **on three columns instead of the table** (`checkOutAt`, `autoClosed`, `correctedAt`) |
+| `…audit_log_ip_address` | `"AuditLog"."ipAddress"` (nullable) with a CHECK on its length. Existing rows keep `NULL`: the table is append-only and nothing is backfilled |
+
+`prisma/db-roles.sql` was updated in step (the column-level UPDATE on `"Attendance"` and its verification): run it after `migrate deploy`, as always. Recovery notes are in each file.
+
 ### Organizational units are deactivated, never deleted
 
 The approved architecture says units are **deactivated**, never physically deleted: users, attendance sessions and the audit trail keep
@@ -799,7 +937,8 @@ transfers employees; transfers are explicit; history is preserved):
 | Unit with only **inactive** employees | **can** be deactivated. Their `orgUnitId` is kept exactly as it is (rewriting it would rewrite history, and it was the only way out before) |
 | Unit with child units | only ACTIVE children block; deactivate them first, bottom-up. Nothing cascades |
 | Users "assigned to a deactivated unit" | through the API only former employees can be: they keep the link. A user cannot be put into a deactivated unit (`400 INVALID_ORG_UNIT`), nor **re-activated** while still in one (`400`, assign an active unit in the same request) |
-| Access, check-in, check-out | do not depend on the unit's status (authentication checks the user, attendance never looks at the unit): a user an operator left in a deactivated unit by direct SQL is not locked out. The API itself never creates that state |
+| Access, check-out | do not depend on the unit's status (authentication checks the user): a user an operator left in a deactivated unit by direct SQL is not locked out and can still check OUT. The API itself never creates that state |
+| Check-in | **refused since Phase 5** (`403`, audited, `INACTIVE_UNIT`; the database refuses it too): a new session is never recorded in a deactivated unit. Phase 1 let it through |
 | A MANAGER above it | no longer sees the unit in the tree; **still sees** the former employees and their attendance history (the users list and attendance use the structure, not the active flag) |
 | Re-activation | **not an API operation** (`PATCH /api/org-units/:id` rejects `isActive`); a privileged operator can `UPDATE` it. The name index refuses it (`23505`) when an active unit has taken the name since. PostgreSQL does **not** check that the parent is active: a re-activation API (a later phase) must |
 
@@ -905,6 +1044,8 @@ DELETE and TRUNCATE on `"OrgUnit"` with SQLSTATE `42501` and can still select, i
 try, SQLSTATE `23514`: `integrity-role`, `active-unit-invariant`, `organization-lock-ordering`). Fixtures are built by the harness's own
 privileged client; no statement under test is made by a superuser.
 
+**The attendance policy in the tests.** The harness sets `ATTENDANCE_STALE_AFTER_HOURS` and `ATTENDANCE_AUTO_CLOSE_AFTER_HOURS` to the empty string, i.e. "use the defaults of the code" (16 and 8), so the tests never run with the numbers of a developer's own `.env` (@prisma/client would fill a *deleted* variable from it) and a change of the defaults is noticed.
+
 **PostgreSQL version.** The primary, verified target is **PostgreSQL 19**. Each run states the version it really used (`SELECT version()`):
 `node --test tests/database/restricted-role.integration.test.js` prints it, with the migration role, the application role and the integrity role, as test
 diagnostics. PostgreSQL 18 is not tested and not claimed.
@@ -938,6 +1079,12 @@ diagnostics. PostgreSQL 18 is not tested and not claimed.
 | Phase 4: what a transfer does to what managers see (the old manager loses, the new one gains, historical attendance by snapshot) | `tests/employees/employee-transfer-visibility…` |
 | Phase 4: PostgreSQL's own guarantees for the employee history, and a unit that never changes Organization (privilege layer, trigger layer, the maintenance declaration) | `tests/database/employee-unit-history…`, `tests/database/orgunit-organization-immutable…` |
 | Phase 3: PostgreSQL's own guarantees (history append-only, consistent, same Organization, recorded for every writer, races; no cycle can be written by anybody) | `tests/database/manager-assignment-history…`, `tests/database/unit-hierarchy-integrity…` |
+| Phase 5: the snapshot at check-in (the employee's actual assignment; transfers, moves, promotions and deactivations never rewrite it), who may record, inactive scope, one session per work date, concurrent check-ins, legacy duplicate days | `tests/attendance/attendance-snapshots…` |
+| Phase 5: the forgotten check-out policy at its exact boundaries (16 h inclusive, check-in + 8 h), the cleanup job (repeated, concurrent, as a script), midnight crossings, an Organization's deactivation preserving attendance | `tests/attendance/attendance-cleanup…` |
+| Phase 5: corrections (the contract, every refusal, who may, what can never change, concurrency, one session per day intact) | `tests/attendance/attendance-corrections…` |
+| Phase 5: the audit trail of attendance (every event, the denials, atomicity with revoked privileges and failing triggers, the address, no secrets, append-only) | `tests/attendance/attendance-audit…` |
+| Phase 5: who sees which session, end to end (snapshot ∩ current subtree, transfers, moved units, NULL snapshot denied to managers, Organization isolation) | `tests/attendance/attendance-visibility…`, `tests/managers/manager-visibility…`, `tests/employees/employee-transfer-visibility…` |
+| Phase 5: PostgreSQL's own guarantees (the snapshot guard, the cutover to the millisecond, immutability and its maintenance declaration, the column-level privilege, DST and midnight zones, the audit address) | `tests/database/attendance-snapshot-integrity…`, `tests/database/migration-fail-closed…`, `tests/database/db-roles-script…` |
 
 ## Endpoints
 
@@ -970,11 +1117,11 @@ All routes except the public ones below require `Authorization: Bearer <token>`.
 | GET | /api/organizations, /api/organizations/:id | SUPER_ADMIN | List (`isActive`, `search`, `page`, `limit`), read |
 | PATCH | /api/organizations/:id | SUPER_ADMIN | Rename, deactivate or re-activate (`{ name, isActive }`; re-activation needs an active unit) |
 | DELETE | /api/organizations/:id | SUPER_ADMIN | Deactivate (never deleted): its people lose access, nothing is touched |
-| POST | /api/attendance/check-in | MANAGER, EMPLOYEE | Start a work session (SUPER_ADMIN and ADMIN: 403) |
+| POST | /api/attendance/check-in | MANAGER, EMPLOYEE | Start a work session, recorded with the employee's Organization, unit and zone (SUPER_ADMIN and ADMIN: 403; see [Phase 5](#attendance-rules-historical-snapshots-and-audit-integrity-phase-5)) |
 | POST | /api/attendance/check-out | MANAGER, EMPLOYEE | End the open session (SUPER_ADMIN and ADMIN: 403) |
 | GET | /api/attendance/me | any | Own records, filters `from, to` (YYYY-MM-DD) |
 | GET | /api/attendance | SUPER_ADMIN (all or `organizationId`), ADMIN (own Organization), MANAGER (own tree) | Team records, filters `from, to, userId, organizationId (SUPER_ADMIN)` |
-| PATCH | /api/attendance/:id | SUPER_ADMIN, ADMIN (own Organization) | Correct a session's check-out, with a mandatory reason (audited) |
+| PATCH | /api/attendance/:id | SUPER_ADMIN, ADMIN (own Organization) | Correct a session's check-out, with a mandatory reason (audited); contract in [Phase 5](#correction-patch-apiattendanceid) |
 
 ## Database design
 
@@ -990,11 +1137,11 @@ All routes except the public ones below require `Authorization: Bearer <token>`.
   moving the last (active) unit fails, also under concurrency (the triggers lock the Organization row first). An inactive
   Organization may have no active unit (deactivating it does not touch its units), and it can be **re-activated only while it has an
   active unit**. Deactivating a unit does not transfer its employees: an ACTIVE employee is moved first by an explicit user update (a transfer with history is an operation of a later phase), and former employees keep their link.
-- `Attendance` keeps `organizationId`, `orgUnitId` and `timeZoneSnapshot` as written at check-in time. For history they are
-  `NULL` / `NULL` / `UTC`: the unit at the time is not known and is not guessed. `legacyMultiSessionExempt` marks the old duplicate
+- `Attendance` keeps `organizationId` (NOT NULL), `orgUnitId` and `timeZoneSnapshot` as written at check-in time. For history they are
+  the employee's Organization / `NULL` / `UTC`: the unit at the time is not known and is not guessed. `legacyMultiSessionExempt` marks the old duplicate
   rows. **`workDate` is always the date of `checkInAt` in the zone of `timeZoneSnapshot`**: the trigger
   `Attendance_work_date_consistency` refuses an insert or a change of these three columns that breaks it, so the one-session-per-day
-  index cannot be dodged with a wrong `workDate`. The snapshot must BE the business time zone of the installation, which is a row of the database (`SystemConfiguration`) that the application role cannot change; once written, `workDate`, `checkInAt` and `timeZoneSnapshot` of a session are final.
+  index cannot be dodged with a wrong `workDate`. The snapshot must BE the business time zone of the installation, which is a row of the database (`SystemConfiguration`) that the application role cannot change; once written, `workDate`, `checkInAt` and `timeZoneSnapshot` of a session are final. Since Phase 5 a session checked in at or after `SystemConfiguration.attendanceSnapshotsSince` must also carry a complete, current snapshot (`Attendance_snapshot_guard`), and `userId`, `organizationId` and `orgUnitId` can no longer change (`Attendance_snapshot_is_immutable`); `AuditLog.ipAddress` is the address of the request's connection.
 - UUID primary keys; unique email; sibling organization units cannot share a name **ignoring case** (two partial unique
   indexes on `lower(name)`: one per parent, one for root units **per Organization**, so `NULL` parents are covered too). They are
   over ACTIVE units only: the name of a deactivated unit is free.
@@ -1042,8 +1189,7 @@ All routes except the public ones below require `Authorization: Bearer <token>`.
   `ORG_TREE_CACHE_SECONDS` (default 30; cleared on this instance by any hierarchy change; other instances see a change after at most
   that many seconds). The cache holds only the administrator's view and is never used for other roles.
 - **Attendance:** one session per user per work date: after a check-out, a second check-in the same day is refused (409
-  `ALREADY_CHECKED_IN`, the code the service uses for any unique violation; a dedicated answer is planned with the attendance
-  rework). No second check-in while one is open, no check-out without check-in, race conditions covered
+  `ALREADY_RECORDED_FOR_DATE`, with the date; an open session is `ALREADY_CHECKED_IN`). No second check-in while one is open, no check-out without check-in, race conditions covered
   by the partial unique index and a conditional update (check-in is one `INSERT`, check-out one `UPDATE … RETURNING`),
   timestamps from the database clock, `workDate` in the company time zone, date filters validated (real calendar dates, `from <= to`).
 
@@ -1059,11 +1205,11 @@ password hashes never selected in responses, internal errors never leaked (singl
 
 ## Assumptions and known limitations
 
-- Timestamps are stored as UTC in `timestamp without time zone` columns (a move to `timestamptz` is a separate, deliberate migration that was not combined with the clock fix). `workDate` follows the company time zone (`COMPANY_TIMEZONE`); there is one time zone per installation.
+- Timestamps are stored as UTC in `timestamp without time zone` columns (a move to `timestamptz` is a separate, deliberate migration that was not combined with the clock fix). `workDate` follows the business time zone of the installation (`SystemConfiguration.businessTimeZone`); there is one time zone per installation.
 - **Historical time zone.** The 28 sessions that existed before Phase 1 carry `timeZoneSnapshot = 'UTC'`. *Historical UTC is strongly supported by the available source code, configuration, and data evidence, but cannot be conclusively proven for every historical record.* The evidence: the first versions of the attendance service computed the work date with `startOfUtcDay()` (explicit UTC, not the server's zone: the development server's zone is `Asia/Damascus`); the later database function defaults to `COMPANY_TIMEZONE = UTC`, which the installation's `.env` also states, unchanged since before the last 24 sessions were written; and every stored `workDate` is the UTC date of its check-in. What it cannot show: the process environment at the moment of each write is not recorded, and these values cannot tell UTC from a zone between UTC+0 and UTC+3 (no check-in fell between 21:00 and 23:59 UTC). The migration therefore verifies only *consistency with UTC*. No historical value was recalculated or rewritten, and none will be without an explicit decision.
 - **The business zone is changed by the owner, with one statement.** Nothing in the database stops a privileged role (the owner, a superuser) from disabling a trigger, truncating `SystemConfiguration` or changing the zone: that is a deliberate act of the privileged role, like dropping the audit trigger, and visible in the database log. The application role cannot do any of it. Sessions written before a change keep their zone and are final.
 - **READ COMMITTED is required** by the Organization triggers (see "Concurrency, isolation and deadlocks"). REPEATABLE READ is refused by the database; SERIALIZABLE is unsupported. There is no automatic retry of a deadlock victim: it is answered as a retryable 409.
-- The forgotten-session rules are the audit's example numbers (16 h / 8 h), not a company policy: confirm them (and whether night shifts or per-unit hours are needed). Only the check-out can be corrected; correcting a check-in, reopening a session or an audit of the automatic closures are not implemented.
+- The forgotten-session rules are the audit's example numbers (16 h / 8 h), not a company policy: confirm them (and whether night shifts or per-unit hours are needed). Only the check-out can be corrected; correcting a check-in or reopening a session is not implemented (the automatic closures are audited since Phase 5).
 - **"An active user belongs to an active unit" is kept by the services, not by a database constraint.** Before the deactivation correction the foreign key (`ON DELETE RESTRICT`) made "delete the unit" and "put a user into it" mutually exclusive; a deactivation has no such guard in PostgreSQL. The two services take paired row locks (see "What happens to the people of a deactivated unit"), measured: 119 of 120 concurrent rounds broke the rule before the locks, 0 of 120 after. A privileged operator's direct `UPDATE "OrgUnit" SET "isActive" = false` (or a future code path that does not take the lock) is **not** covered. A deferred constraint trigger on `"User"` and `"OrgUnit"`, in the style of the Organization checks, would make it a database guarantee: not done, because it is a schema change and the services already close every path of this API.
 - **Former employees and the Organization page.** `GET /api/org-units/:id` still reports `_count.users` as ALL users, former employees included, and the frontend's Organization page disables its Delete button when that count is above zero. The API deactivates a unit that has only former employees; the page will not offer it until `_count.users` counts active users only (a one-line change that alters a returned number, so it is not made without a decision) or the page changes. A manager's users list can show a former employee whose unit is deactivated: its id no longer resolves (`GET /api/org-units/:id` is 404); listing deactivated units is a later phase.
 - **Re-activating a unit is not an API operation yet.** When it is added it must check, in addition to what PostgreSQL already enforces (a free name among active units, a unit in an active Organization), that the parent unit is active: nothing in the database stops an active unit below a deactivated parent.

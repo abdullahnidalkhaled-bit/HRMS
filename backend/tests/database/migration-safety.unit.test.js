@@ -85,6 +85,21 @@ const PHASE_4_EXECUTABLE = {
   "20261212100100_employee_unit_recording": "ecc514af979d2b20a23f7eefa9f2aacd603d944332f62dd440d17a688adbaee1",
   "20261212100200_orgunit_organization_immutable": "894bcd0b6710aeaebcaea8e7640afdfd90506840fa7e644b5b7513c9732590af",
 };
+// Phase 5 (attendance): the mandatory Organization snapshot and the cutover from which a unit snapshot is mandatory, the guards of a NEW session and the immutability of the snapshot,
+// the column-level privilege of the application role, and the audit address. Their executable SQL is sealed from here on, like every migration before them: a later change
+// is a NEW migration, never an edit of these.
+const PHASE_5 = [
+  "20261213100000_attendance_snapshot_cutover",
+  "20261213100100_attendance_snapshot_guards",
+  "20261213100200_attendance_runtime_privileges",
+  "20261213100300_audit_log_ip_address",
+];
+const PHASE_5_EXECUTABLE = {
+  "20261213100000_attendance_snapshot_cutover": "e46630198e0e71e8516f753c3782f37643b4d8f79ba333fb44a5b1763ad489ea",
+  "20261213100100_attendance_snapshot_guards": "9600bc2c245c206778be99b68da412a6a7bd573c13736ea6281b9256ff81d717",
+  "20261213100200_attendance_runtime_privileges": "e5e7d1ebc9bbc4cd02691f6ed240dcf464df117a2113b7ee997626b3851ff480",
+  "20261213100300_audit_log_ip_address": "d37423f9aba0311ccd054961eae511ae2395e44b623bf8d1db539ba50b99d782",
+};
 const PHASE_2_EXECUTABLE = {
   "20261210100000_organization_management_privilege": "16e2025819360531f69aceef09bf557e92e0655a1929cd3443cc89614600040a",
   "20261210100100_last_privileged_account_protection": "28c51180f8b2384091c0675e94c07fa2ead4f00809af448f56b8a970a581dbcf",
@@ -98,14 +113,20 @@ const statements = (sql) => code(sql).replace(/'(?:[^']|'')*'/g, "''");
 const executable = (sql) => code(sql).replace(/\s+/g, " ").trim();
 
 describe("migration files", () => {
-  test("the migrations of the project are exactly the sealed originals, the six Phase 1 migrations, the five remediation migrations, the one of the final correction, the two of Phase 2, the three of Phase 3 and the three of Phase 4", () => {
+  test("the migrations of the project are exactly the sealed originals, the six Phase 1 migrations, the five remediation migrations, the one of the final correction, the two of Phase 2, the three of Phase 3, the three of Phase 4 and the four of Phase 5", () => {
     const names = fs
       .readdirSync(MIGRATIONS, { withFileTypes: true })
       .filter((entry) => entry.isDirectory())
       .map((entry) => entry.name)
       .sort();
-    assert.deepEqual(names, [...Object.keys(SEALED), ...PHASE_1, ...REMEDIATION, ...CORRECTION, ...PHASE_2, ...PHASE_3, ...PHASE_4]);
+    assert.deepEqual(names, [...Object.keys(SEALED), ...PHASE_1, ...REMEDIATION, ...CORRECTION, ...PHASE_2, ...PHASE_3, ...PHASE_4, ...PHASE_5]);
   });
+
+  for (const [name, expected] of Object.entries(PHASE_5_EXECUTABLE)) {
+    test(`the executable SQL of Phase 5 migration ${name} is unchanged (later changes are NEW migrations)`, () => {
+      assert.equal(crypto.createHash("sha256").update(executable(read(name))).digest("hex"), expected, "add a new forward-only migration instead of editing this one");
+    });
+  }
 
   for (const [name, expected] of Object.entries(PHASE_4_EXECUTABLE)) {
     test(`the executable SQL of Phase 4 migration ${name} is unchanged (later changes are NEW migrations)`, () => {
@@ -552,6 +573,92 @@ describe("migration files", () => {
       for (const name of PHASE_4) {
         const sql = read(name);
         assert.match(sql, /^-- Phase 4, migration \d:/, `${name} starts with its purpose`);
+        assert.match(sql, /Recovery:/, `${name} documents how to recover`);
+      }
+    });
+  });
+
+  describe("the Phase 5 migrations: no session, no audit row and no configuration value is read for a change, changed, deleted or invented", () => {
+    const [cutover, guards, privileges, address] = PHASE_5;
+
+    test("none of them drops, truncates, deletes, renames, switches a trigger off, replaces a function or runs as its owner - and NONE writes or updates a row of any table", () => {
+      for (const name of PHASE_5) {
+        const sql = statements(read(name));
+        for (const [pattern, label] of [
+          [/\bDROP\b(?!\s+(DEFAULT|NOT\s+NULL))/i, "DROP (of anything but a default)"],
+          [/\bTRUNCATE\b/i, "TRUNCATE"],
+          [/\bDISABLE\s+TRIGGER\b/i, "DISABLE TRIGGER"],
+          [/\bDELETE\s+FROM\b/i, "DELETE FROM"],
+          [/\bUPDATE\s+"/i, "UPDATE of a table"],
+          [/\bINSERT\s+INTO\b/i, "INSERT INTO"],
+          [/\bRENAME\b/i, "RENAME"],
+          [/\bCREATE\s+OR\s+REPLACE\b/i, "CREATE OR REPLACE (nothing existing is replaced)"],
+          [/\bSECURITY\s+DEFINER\b/i, "SECURITY DEFINER (every trigger of this project runs as the invoker)"],
+        ]) {
+          assert.ok(!pattern.test(sql), `${name} contains ${label}`);
+        }
+        for (const m of sql.matchAll(/\bALTER\s+TABLE\s+("?\w+"?)/gi)) assert.ok(['"Attendance"', '"SystemConfiguration"', '"AuditLog"'].includes(m[1]), `${name} alters ${m[1]}`);
+      }
+    });
+
+    test("the cutover migration refuses (a count only, nothing guessed) before it makes the Organization snapshot NOT NULL, adds the cutover with no lasting default, and adds two indexes", () => {
+      const raw = read(cutover);
+      const sql = code(raw);
+      assert.ok(sql.indexOf("RAISE EXCEPTION") < sql.indexOf('ALTER COLUMN "organizationId" SET NOT NULL'), "the check comes first");
+      assert.match(sql, /Cannot make the Organization snapshot of attendance mandatory: % session\(s\) have none/);
+      assert.match(sql, /ADD COLUMN "attendanceSnapshotsSince" TIMESTAMP\(3\) NOT NULL DEFAULT \(clock_timestamp\(\) AT TIME ZONE 'UTC'\)/);
+      assert.match(sql, /ALTER COLUMN "attendanceSnapshotsSince" DROP DEFAULT/, "the default only filled the one existing row");
+      assert.deepEqual([...sql.matchAll(/CREATE INDEX "(\w+)"/g)].map((m) => m[1]), ["Attendance_organizationId_checkInAt_idx", "Attendance_orgUnitId_checkInAt_idx"]);
+      assert.ok(!/"orgUnitId"\s+SET\s+NOT\s+NULL/.test(sql), "the unit stays nullable: the history has none, for ever");
+    });
+
+    test("the guards migration adds exactly two triggers on Attendance: a BEFORE INSERT guard and a BEFORE UPDATE immutability trigger with the maintenance declaration", () => {
+      const sql = code(read(guards));
+      assert.deepEqual([...sql.matchAll(/CREATE TRIGGER "(\w+)"/g)].map((m) => m[1]), ["Attendance_snapshot_guard", "Attendance_snapshot_is_immutable"]);
+      assert.match(sql, /CREATE TRIGGER "Attendance_snapshot_guard"\s+BEFORE INSERT ON "Attendance"\s+FOR EACH ROW/);
+      assert.match(sql, /CREATE TRIGGER "Attendance_snapshot_is_immutable"\s+BEFORE UPDATE OF "userId", "organizationId", "orgUnitId" ON "Attendance"/);
+      assert.match(sql, /current_setting\('hr\.allow_attendance_snapshot_change', true\) = 'on'/);
+      for (const rule of [
+        "Attendance_snapshot_organization",
+        "Attendance_new_session_member_role",
+        "Attendance_new_session_active_employee",
+        "Attendance_new_session_unit",
+        "Attendance_snapshot_is_current_assignment",
+        "Attendance_new_session_active_unit",
+        "Attendance_new_session_active_organization",
+        "Attendance_snapshot_is_immutable",
+      ]) assert.ok(sql.includes(rule), rule);
+      assert.match(sql, /NEW\."checkInAt" < since THEN\s+RETURN NEW/, "the history (and a restore of it) is exempt: a unit of the past is never required");
+    });
+
+    test("the privilege migration gives the application role UPDATE on exactly three columns of Attendance, conditionally", () => {
+      const sql = code(read(privileges)).replace(/\s+/g, " ");
+      assert.match(sql, /IF EXISTS \(SELECT 1 FROM pg_roles WHERE rolname = 'hr_app'\) THEN REVOKE UPDATE ON "Attendance" FROM hr_app; GRANT UPDATE \("checkOutAt", "autoClosed", "correctedAt"\) ON "Attendance" TO hr_app; END IF;/);
+      assert.ok(!/GRANT[^;]*("userId"|"organizationId"|"orgUnitId"|"workDate"|"checkInAt"|"timeZoneSnapshot")/.test(sql), "no snapshot, identity or date column is ever granted");
+    });
+
+    test("the address migration only adds a nullable column and its length CHECK: no default, no trigger, no row touched", () => {
+      const sql = code(read(address)).replace(/\s+/g, " ");
+      assert.match(sql, /ALTER TABLE "AuditLog" ADD COLUMN "ipAddress" TEXT;/);
+      assert.match(sql, /ADD CONSTRAINT "AuditLog_ipAddress_check" CHECK \("ipAddress" IS NULL OR char_length\("ipAddress"\) BETWEEN 2 AND 45\)/);
+      assert.ok(!/DEFAULT/i.test(sql) && !/TRIGGER/i.test(sql));
+    });
+
+    test("no code of the application declares the snapshot maintenance operation, and none updates a snapshot column", () => {
+      const walk = (dir) => fs.readdirSync(dir, { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? walk(path.join(dir, e.name)) : [path.join(dir, e.name)]));
+      for (const file of walk(path.resolve(__dirname, "..", "..", "src")).filter((f) => f.endsWith(".js"))) {
+        assert.ok(!fs.readFileSync(file, "utf8").includes("allow_attendance_snapshot_change"), `${file} declares a maintenance operation`);
+      }
+      const service = fs.readFileSync(path.resolve(__dirname, "..", "..", "src", "modules", "attendance", "attendance.service.js"), "utf8");
+      // every UPDATE of the service writes the end of a session only
+      for (const m of service.matchAll(/SET\s+"checkOutAt"[^`]*?(?=WHERE|FROM)/gs)) assert.ok(!/"(userId|organizationId|orgUnitId|workDate|checkInAt|timeZoneSnapshot)"\s*=/.test(m[0]), m[0]);
+      assert.ok(!/data:\s*\{[^}]*(orgUnitId|organizationId|workDate|checkInAt|timeZoneSnapshot)/.test(service.slice(service.indexOf("updateMany"))), "the correction updates checkOutAt, autoClosed and correctedAt only");
+    });
+
+    test("each documents its purpose and its recovery", () => {
+      for (const name of PHASE_5) {
+        const sql = read(name);
+        assert.match(sql, /^-- Phase 5, migration \d:/, `${name} starts with its purpose`);
         assert.match(sql, /Recovery:/, `${name} documents how to recover`);
       }
     });

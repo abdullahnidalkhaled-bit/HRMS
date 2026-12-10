@@ -15,6 +15,7 @@ const { describeError } = require("./safeError");
 // not inside one - an action of or on a SUPER_ADMIN, the bootstrap, a system job. It is what lets an ADMIN's audit trail be told from
 // another Organization's.
 //
+// recordMany(tx, [{ ...same fields as record() }, ...]) writes several rows with ONE statement, in the same transaction (the cleanup job audits up to 500 sessions per batch).
 // A REFUSED privileged operation has no transaction to share (it was refused before it wrote anything): recordDenied() writes its row on
 // its own, best effort - the refusal is the answer, and a failure to log it must never turn it into an error.
 //
@@ -28,7 +29,7 @@ const ALLOWED_FIELDS = {
   Organization: ["name", "isActive", "sessionsRevoked"],
   ManagerAssignment: ["unitId"], // the unit a MANAGER was put into (after) and taken out of (before): ManagerAssignmentHistory has the full row
   OrgUnit: ["name", "parentId", "isActive"], // isActive: a unit is deactivated, never deleted (ORG_UNIT_DEACTIVATED)
-  Attendance: ["checkInAt", "checkOutAt", "autoClosed", "correctedAt"],
+  Attendance: ["workDate", "checkInAt", "checkOutAt", "autoClosed", "correctedAt", "orgUnitId", "timeZoneSnapshot"], // orgUnitId: the unit the session was recorded in (the snapshot)
 };
 const SECRET_NAME = /pass|token|secret|hash|authorization|cookie|credential/i;
 // Two fields have "password" in their name but are only yes/no flags ("a password was changed", "the user must choose a
@@ -71,8 +72,29 @@ async function record(tx, { action, entity, entityId, organizationId, actorId, s
       after: snapshot(entity, after),
       reason: reason ?? null,
       requestId: requestContext.requestId(),
+      ipAddress: requestContext.ip(), // where the request came from; null for what no request caused (the cleanup job, the bootstrap)
       createdAt: at ?? new Date(),
     },
+  });
+}
+
+async function recordMany(tx, entries) {
+  if (entries.length === 0) return { count: 0 };
+  return tx.auditLog.createMany({
+    data: entries.map(({ action, entity, entityId, organizationId, actorId, subjectUserId, before, after, reason, at }) => ({
+      organizationId: organizationId ?? null,
+      actorId: actorId === undefined ? requestContext.actorId() : actorId,
+      subjectUserId: subjectUserId ?? null,
+      action,
+      entity,
+      entityId,
+      before: snapshot(entity, before),
+      after: snapshot(entity, after),
+      reason: reason ?? null,
+      requestId: requestContext.requestId(),
+      ipAddress: requestContext.ip(),
+      createdAt: at ?? new Date(),
+    })),
   });
 }
 
@@ -105,4 +127,4 @@ async function guarded(actor, { action, entity, entityId, subjectUserId }, check
   }
 }
 
-module.exports = { record, recordDenied, guarded, snapshot, ALLOWED_FIELDS };
+module.exports = { record, recordMany, recordDenied, guarded, snapshot, ALLOWED_FIELDS };

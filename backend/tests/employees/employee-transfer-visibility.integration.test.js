@@ -89,13 +89,12 @@ describe("employee transfer: visibility", () => {
   });
 
   describe("historical attendance: the unit recorded on the session, intersected with the manager's CURRENT subtree", () => {
-    // A session of `user`, recorded in `unit` (the snapshot columns, which the application writes from Phase 5 on: here the owner sets them), or with NO snapshot (unit = null).
+    // A session of `user`, recorded in `unit` (the snapshot the service writes at check-in: here the fixture writes it at INSERT - the snapshot is immutable afterwards), or with NO
+    // unit snapshot (unit = null: the shape of a session of the history, whose unit was never recorded).
     let day = 0;
     async function session(user, unit) {
       day += 1;
-      const created = await h.seedSession(user, { checkedInHoursAgo: 24 * (day + 1), workedHours: 4 });
-      if (unit) await h.exec(`UPDATE "Attendance" SET "organizationId" = $2, "orgUnitId" = $3 WHERE "id" = $1`, created.id, unit.organizationId, unit.id);
-      return created.id;
+      return (await h.seedSession(user, { checkedInHoursAgo: 24 * (day + 1), workedHours: 4, unit: unit ?? null })).id;
     }
     const unitOf = (unit) => ({ id: unit.id, organizationId: w.organization.id });
 
@@ -136,15 +135,14 @@ describe("employee transfer: visibility", () => {
       assert.equal(JSON.stringify(await h.ctx.prisma.attendance.findMany({ orderBy: { id: "asc" } })), before);
     });
 
-    test("INTERIM, NOT A SNAPSHOT: a session with NO unit recorded (every row written before Phase 5) is judged by where its employee is NOW - this pins today's rule so that Phase 5 changes it on purpose", async () => {
+    test("PHASE 5 REMOVED THE INTERIM RULE: a session with NO unit recorded (every row of the history) is visible to NO manager - before the transfer, after it, to the old unit's manager or the new one's - and no transfer gives it a snapshot", async () => {
       const unrecorded = await session(w.employee, null);
-      assert.ok((await sessionsOf(w.manager)).includes(unrecorded));
-      assert.ok(!(await sessionsOf(w.outsiderManager)).includes(unrecorded));
+      for (const manager of [w.manager, w.outsiderManager, hqManager]) assert.ok(!(await sessionsOf(manager)).includes(unrecorded), `before the transfer: ${manager.id}`);
       await transfer(w.employee, w.units.ops);
-      assert.ok(!(await sessionsOf(w.manager)).includes(unrecorded), "it moved with the employee: that is what 'no snapshot' means today, not history");
-      assert.ok((await sessionsOf(w.outsiderManager)).includes(unrecorded));
-      const [row] = await h.sql(`SELECT "organizationId", "orgUnitId" FROM "Attendance" WHERE "id" = $1`, unrecorded);
-      assert.deepEqual([row.organizationId, row.orgUnitId], [null, null], "and the row itself was not given a snapshot by the transfer");
+      for (const manager of [w.manager, w.outsiderManager, hqManager]) assert.ok(!(await sessionsOf(manager)).includes(unrecorded), `after the transfer: ${manager.id} (it no longer follows the employee)`);
+      for (const actor of [w.admin, w.superAdmin]) assert.ok((await sessionsOf(actor)).includes(unrecorded), "an ADMIN and a SUPER_ADMIN still read it");
+      const [row] = await h.sql(`SELECT "orgUnitId" FROM "Attendance" WHERE "id" = $1`, unrecorded);
+      assert.equal(row.orgUnitId, null, "and the row itself was not given a unit by the transfer: an unknown unit stays unknown");
     });
   });
 });

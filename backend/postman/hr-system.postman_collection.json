@@ -3427,17 +3427,16 @@
           "response": []
         },
         {
-          "name": "Check-in for a second session",
+          "name": "Check-in for a second session on the same work date -> 409 ALREADY_RECORDED_FOR_DATE",
           "event": [
             {
               "listen": "test",
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "// writes to the selected environment, or to the collection variables when no environment is selected",
-                  "const setVar = (key, value) => (pm.environment.name ? pm.environment.set(key, value) : pm.collectionVariables.set(key, value));",
-                  "pm.test(\"status is 201\", () => pm.response.to.have.status(201));",
-                  "setVar(\"openAttendanceId\", pm.response.json().id);"
+                  "pm.test(\"status is 409\", () => pm.response.to.have.status(409));",
+                  "pm.test(\"error code is ALREADY_RECORDED_FOR_DATE\", () => pm.expect(pm.response.json().error.code).to.eql(\"ALREADY_RECORDED_FOR_DATE\"));",
+                  "pm.test(\"names the work date\", () => pm.expect(pm.response.json().error.details.workDate).to.match(/^\\d{4}-\\d{2}-\\d{2}$/));"
                 ]
               }
             }
@@ -3478,7 +3477,7 @@
                 "type": "text/javascript",
                 "exec": [
                   "pm.test(\"status is 200\", () => pm.response.to.have.status(200));",
-                  "const b = pm.response.json(); pm.test(\"both sessions, only mine\", () => { pm.expect(b.data).to.have.length(2); b.data.forEach((s) => pm.expect(s.userId).to.eql(pm.variables.get(\"employeeId\"))); });"
+                  "const b = pm.response.json(); pm.test(\"the one session of the day, only mine, with the unit it was recorded in\", () => { pm.expect(b.data).to.have.length(1); pm.expect(b.data[0].checkOutAt).to.be.a(\"string\"); pm.expect(b.data[0].orgUnitId).to.eql(pm.variables.get(\"orgUnitId\")); pm.expect(b.data[0].timeZoneSnapshot).to.be.a(\"string\"); b.data.forEach((s) => pm.expect(s.userId).to.eql(pm.variables.get(\"employeeId\"))); });"
                 ]
               }
             }
@@ -3739,6 +3738,48 @@
           "response": []
         },
         {
+          "name": "Check-in (MANAGER): an open session, for the correction below",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const setVar = (key, value) => (pm.environment.name ? pm.environment.set(key, value) : pm.collectionVariables.set(key, value));",
+                  "pm.test(\"status is 201\", () => pm.response.to.have.status(201));",
+                  "const b = pm.response.json(); pm.test(\"an open session of the manager, with its snapshot\", () => { pm.expect(b.checkOutAt).to.eql(null); pm.expect(b.userId).to.eql(pm.variables.get(\"managerId\")); pm.expect(b.orgUnitId).to.eql(pm.variables.get(\"orgUnitId\")); pm.expect(b.timeZoneSnapshot).to.be.a(\"string\"); }); setVar(\"openAttendanceId\", b.id);"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/attendance/check-in",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "attendance",
+                "check-in"
+              ]
+            },
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{managerToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "response": []
+        },
+        {
           "name": "Correct a session (ADMIN)",
           "event": [
             {
@@ -3747,7 +3788,7 @@
                 "type": "text/javascript",
                 "exec": [
                   "// one second ago, but never before the check-in (the server rejects a check-out before the check-in)",
-                  "pm.sendRequest({ url: pm.variables.get(\"baseUrl\") + \"/api/attendance/me?limit=5\", method: \"GET\", header: { Authorization: \"Bearer \" + pm.variables.get(\"employeeToken\") } }, (err, res) => { if (err) return; const open = res.json().data.find((s) => s.id === pm.variables.get(\"openAttendanceId\")); const checkIn = Date.parse(open.checkInAt); pm.collectionVariables.set(\"correctionTime\", new Date(Math.max(checkIn, Date.now() - 1000)).toISOString()); });"
+                  "pm.sendRequest({ url: pm.variables.get(\"baseUrl\") + \"/api/attendance/me?limit=5\", method: \"GET\", header: { Authorization: \"Bearer \" + pm.variables.get(\"managerToken\") } }, (err, res) => { if (err) return; const open = res.json().data.find((s) => s.id === pm.variables.get(\"openAttendanceId\")); const checkIn = Date.parse(open.checkInAt); pm.collectionVariables.set(\"correctionTime\", new Date(Math.max(checkIn, Date.now() - 1000)).toISOString()); });"
                 ]
               }
             },
@@ -5709,6 +5750,623 @@
                 {
                   "key": "token",
                   "value": "{{adminToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "response": []
+        }
+      ]
+    },
+    {
+      "name": "9. Attendance rules, snapshots and corrections (Phase 5)",
+      "description": "Only a MANAGER or an EMPLOYEE records attendance, for themselves; an ADMIN is refused (403). Every session records where it happened (the Organization, the unit of the employee at that moment and the time zone) and that snapshot never changes - not by a transfer and not by a correction. An administrator can correct the check-out of a session (a reason is required, the audit trail keeps both values); a correction changes nothing else. The folder runs after the attendance folder: the employee's session of the day is closed, and the manager's was closed by an administrator.",
+      "item": [
+        {
+          "name": "An ADMIN cannot check in -> 403",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const setVar = (key, value) => (pm.environment.name ? pm.environment.set(key, value) : pm.collectionVariables.set(key, value));",
+                  "pm.test(\"status is 403\", () => pm.response.to.have.status(403));",
+                  "pm.test(\"error code is FORBIDDEN\", () => pm.expect(pm.response.json().error.code).to.eql(\"FORBIDDEN\"));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/attendance/check-in",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "attendance",
+                "check-in"
+              ]
+            },
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{adminToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "An ADMIN cannot check out -> 403",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const setVar = (key, value) => (pm.environment.name ? pm.environment.set(key, value) : pm.collectionVariables.set(key, value));",
+                  "pm.test(\"status is 403\", () => pm.response.to.have.status(403));",
+                  "pm.test(\"error code is FORBIDDEN\", () => pm.expect(pm.response.json().error.code).to.eql(\"FORBIDDEN\"));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/attendance/check-out",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "attendance",
+                "check-out"
+              ]
+            },
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{adminToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "The manager's session was closed by the administrator: check-out -> 409 NOT_CHECKED_IN",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const setVar = (key, value) => (pm.environment.name ? pm.environment.set(key, value) : pm.collectionVariables.set(key, value));",
+                  "pm.test(\"status is 409\", () => pm.response.to.have.status(409));",
+                  "pm.test(\"error code is NOT_CHECKED_IN\", () => pm.expect(pm.response.json().error.code).to.eql(\"NOT_CHECKED_IN\"));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/attendance/check-out",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "attendance",
+                "check-out"
+              ]
+            },
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{managerToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "The team list (ADMIN) shows the corrected session with its snapshot",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const setVar = (key, value) => (pm.environment.name ? pm.environment.set(key, value) : pm.collectionVariables.set(key, value));",
+                  "pm.test(\"status is 200\", () => pm.response.to.have.status(200));",
+                  "const b = pm.response.json(); const s = b.data.find((x) => x.id === pm.variables.get(\"openAttendanceId\")); pm.test(\"corrected, and still recorded in the unit of the check-in\", () => { pm.expect(s.correctedAt).to.be.a(\"string\"); pm.expect(s.autoClosed).to.eql(false); pm.expect(s.orgUnitId).to.eql(pm.variables.get(\"orgUnitId\")); pm.expect(s.timeZoneSnapshot).to.be.a(\"string\"); });"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/attendance?userId={{managerId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "attendance"
+              ]
+            },
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{adminToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Correct the manager's session AGAIN (ADMIN): repeatable, and the snapshot stays",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// the check-out of this correction: one millisecond after the session's own check-in (so it differs from the first correction, and is never before the check-in); looked up first, because a request cannot compute it",
+                  "pm.sendRequest({ url: pm.variables.get(\"baseUrl\") + \"/api/attendance?userId={{managerId}}&limit=5\", method: \"GET\", header: { Authorization: \"Bearer \" + pm.variables.get(\"adminToken\") } }, (err, res) => { if (err) return; const s = res.json().data.find((x) => x.id === pm.variables.get(\"openAttendanceId\")); pm.collectionVariables.set(\"correctionTime2\", new Date(Date.parse(s.checkInAt) + 1).toISOString()); });"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const setVar = (key, value) => (pm.environment.name ? pm.environment.set(key, value) : pm.collectionVariables.set(key, value));",
+                  "pm.test(\"status is 200\", () => pm.response.to.have.status(200));",
+                  "const b = pm.response.json(); pm.test(\"only the check-out and the correction changed\", () => { pm.expect(Date.parse(b.checkOutAt) - Date.parse(b.checkInAt)).to.eql(1); pm.expect(b.autoClosed).to.eql(false); pm.expect(b.correctedAt).to.be.a(\"string\"); pm.expect(b.orgUnitId).to.eql(pm.variables.get(\"orgUnitId\")); pm.expect(b.userId).to.eql(pm.variables.get(\"managerId\")); });"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PATCH",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/attendance/{{openAttendanceId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "attendance",
+                "{{openAttendanceId}}"
+              ]
+            },
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{adminToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"checkOutAt\": \"{{correctionTime2}}\",\n  \"reason\": \"Postman: the session is corrected a second time\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "A correction cannot carry the snapshot: an unknown field orgUnitId -> 400",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const setVar = (key, value) => (pm.environment.name ? pm.environment.set(key, value) : pm.collectionVariables.set(key, value));",
+                  "pm.test(\"status is 400\", () => pm.response.to.have.status(400));",
+                  "pm.test(\"error code is VALIDATION_ERROR\", () => pm.expect(pm.response.json().error.code).to.eql(\"VALIDATION_ERROR\"));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PATCH",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/attendance/{{openAttendanceId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "attendance",
+                "{{openAttendanceId}}"
+              ]
+            },
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{adminToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"checkOutAt\": \"{{correctionTime2}}\",\n  \"reason\": \"Postman: trying to move the session\",\n  \"orgUnitId\": \"3f8d9c1e-5b7a-4e2f-9a6b-1c2d3e4f5a6b\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "A correction cannot change whose session it is: an unknown field userId -> 400",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const setVar = (key, value) => (pm.environment.name ? pm.environment.set(key, value) : pm.collectionVariables.set(key, value));",
+                  "pm.test(\"status is 400\", () => pm.response.to.have.status(400));",
+                  "pm.test(\"error code is VALIDATION_ERROR\", () => pm.expect(pm.response.json().error.code).to.eql(\"VALIDATION_ERROR\"));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PATCH",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/attendance/{{openAttendanceId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "attendance",
+                "{{openAttendanceId}}"
+              ]
+            },
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{adminToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"checkOutAt\": \"{{correctionTime2}}\",\n  \"reason\": \"Postman: trying to give the session away\",\n  \"userId\": \"{{employeeId}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "A correction needs a real reason: two characters -> 400",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const setVar = (key, value) => (pm.environment.name ? pm.environment.set(key, value) : pm.collectionVariables.set(key, value));",
+                  "pm.test(\"status is 400\", () => pm.response.to.have.status(400));",
+                  "pm.test(\"error code is VALIDATION_ERROR\", () => pm.expect(pm.response.json().error.code).to.eql(\"VALIDATION_ERROR\"));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PATCH",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/attendance/{{openAttendanceId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "attendance",
+                "{{openAttendanceId}}"
+              ]
+            },
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{adminToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"checkOutAt\": \"{{correctionTime2}}\",\n  \"reason\": \"ok\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "A check-out before the check-in -> 400 INVALID_ATTENDANCE_INTERVAL",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const setVar = (key, value) => (pm.environment.name ? pm.environment.set(key, value) : pm.collectionVariables.set(key, value));",
+                  "pm.test(\"status is 400\", () => pm.response.to.have.status(400));",
+                  "pm.test(\"error code is INVALID_ATTENDANCE_INTERVAL\", () => pm.expect(pm.response.json().error.code).to.eql(\"INVALID_ATTENDANCE_INTERVAL\"));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PATCH",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/attendance/{{openAttendanceId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "attendance",
+                "{{openAttendanceId}}"
+              ]
+            },
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{adminToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"checkOutAt\": \"2000-01-01T00:00:00Z\",\n  \"reason\": \"Postman: before the check-in\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "A malformed id -> 400",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const setVar = (key, value) => (pm.environment.name ? pm.environment.set(key, value) : pm.collectionVariables.set(key, value));",
+                  "pm.test(\"status is 400\", () => pm.response.to.have.status(400));",
+                  "pm.test(\"error code is VALIDATION_ERROR\", () => pm.expect(pm.response.json().error.code).to.eql(\"VALIDATION_ERROR\"));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PATCH",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/attendance/not-an-id",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "attendance",
+                "not-an-id"
+              ]
+            },
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{adminToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"checkOutAt\": \"2026-01-01T00:00:00Z\",\n  \"reason\": \"Postman: a malformed id\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "A MANAGER cannot correct their own session -> 403",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const setVar = (key, value) => (pm.environment.name ? pm.environment.set(key, value) : pm.collectionVariables.set(key, value));",
+                  "pm.test(\"status is 403\", () => pm.response.to.have.status(403));",
+                  "pm.test(\"error code is FORBIDDEN\", () => pm.expect(pm.response.json().error.code).to.eql(\"FORBIDDEN\"));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PATCH",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/attendance/{{openAttendanceId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "attendance",
+                "{{openAttendanceId}}"
+              ]
+            },
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{managerToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"checkOutAt\": \"{{correctionTime2}}\",\n  \"reason\": \"Postman: correcting my own session\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "The employee reads their own session: the unit and the zone it was recorded in",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const setVar = (key, value) => (pm.environment.name ? pm.environment.set(key, value) : pm.collectionVariables.set(key, value));",
+                  "pm.test(\"status is 200\", () => pm.response.to.have.status(200));",
+                  "const b = pm.response.json(); pm.test(\"the snapshot is part of the record\", () => { pm.expect(b.data[0].orgUnitId).to.eql(pm.variables.get(\"orgUnitId\")); pm.expect(b.data[0].timeZoneSnapshot).to.be.a(\"string\"); pm.expect(b.data[0].workDate).to.match(/^\\d{4}-\\d{2}-\\d{2}/); });"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/attendance/me",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "attendance",
+                "me"
+              ]
+            },
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{employeeToken}}",
                   "type": "string"
                 }
               ]

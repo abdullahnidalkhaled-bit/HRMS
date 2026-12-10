@@ -178,7 +178,8 @@ const MATRIX = [
     route: "POST /api/attendance/check-out (with an open session)",
     method: "post",
     path: () => "/api/attendance/check-out",
-    prepare: (w, actor) => (actor ? h.seedSession(actor, { checkedInHoursAgo: 1 }) : null),
+    // an ADMIN's open session is the shape the refusal must hold against; a SUPER_ADMIN has no Organization, so no session can exist for them at all (the database says so)
+    prepare: (w, actor) => (actor && actor.role !== "SUPER_ADMIN" ? h.seedSession(actor, { checkedInHoursAgo: 1 }) : null),
     expect: membersOnly(200),
     verify: async (w, res, actor) => assert.ok((await h.rows(actor.id))[0].checkOutAt),
   },

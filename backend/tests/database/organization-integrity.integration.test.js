@@ -195,30 +195,43 @@ describe("Organization integrity is enforced by the database", () => {
       assert.equal(error?.code, "23001", "restrict_violation (the code toAppError already maps to 409)");
     });
 
+    // Since Phase 5 the snapshot guard of "Attendance" refuses a row whose Organization is not its employee's BEFORE the foreign keys are asked (that is tested in
+    // tests/database/attendance-snapshot-integrity). These two tests are about the foreign keys, so the owner switches the guard off for the length of the statement.
+    const withoutSnapshotGuard = async (work) => {
+      await h.exec(`ALTER TABLE "Attendance" DISABLE TRIGGER "Attendance_snapshot_guard"`);
+      try {
+        return await work();
+      } finally {
+        await h.exec(`ALTER TABLE "Attendance" ENABLE TRIGGER "Attendance_snapshot_guard"`);
+      }
+    };
+
     test("an audit row, an attendance row or a snapshot cannot point at an Organization that does not exist", async () => {
       const audit = await h.failure(h.exec(`INSERT INTO "AuditLog" ("id", "organizationId", "action", "entity", "entityId") VALUES ($1, 'no-such-organization', 'X', 'User', 'y')`, newId()));
       assert.equal(audit?.constraint, "AuditLog_organizationId_fkey");
       const [user] = await h.sql(`SELECT "id" FROM "User" LIMIT 1`);
-      const attendance = await h.failure(
-        h.exec(`INSERT INTO "Attendance" ("id", "userId", "workDate", "checkInAt", "timeZoneSnapshot", "organizationId") VALUES ($1, $2, '2026-12-09', '2026-12-09 08:00', 'UTC', 'no-such-organization')`, newId(), user.id),
+      const attendance = await withoutSnapshotGuard(() =>
+        h.failure(h.exec(`INSERT INTO "Attendance" ("id", "userId", "workDate", "checkInAt", "timeZoneSnapshot", "organizationId") VALUES ($1, $2, '2026-12-09', '2026-12-09 08:00', 'UTC', 'no-such-organization')`, newId(), user.id)),
       );
       assert.equal(attendance?.constraint, "Attendance_organizationId_fkey");
     });
 
     test("an attendance snapshot unit must belong to the snapshot Organization", async () => {
       const [user] = await h.sql(`SELECT "id" FROM "User" LIMIT 1`);
-      const error = await h.failure(
-        h.exec(
-          `INSERT INTO "Attendance" ("id", "userId", "workDate", "checkInAt", "timeZoneSnapshot", "organizationId", "orgUnitId") VALUES ($1, $2, '2026-12-08', '2026-12-08 08:00', 'UTC', $3, $4)`,
-          newId(),
-          user.id,
-          a.organization.id,
-          b.unit.id,
+      const error = await withoutSnapshotGuard(() =>
+        h.failure(
+          h.exec(
+            `INSERT INTO "Attendance" ("id", "userId", "workDate", "checkInAt", "timeZoneSnapshot", "organizationId", "orgUnitId") VALUES ($1, $2, '2026-12-08', '2026-12-08 08:00', 'UTC', $3, $4)`,
+            newId(),
+            user.id,
+            a.organization.id,
+            b.unit.id,
+          ),
         ),
       );
       assert.equal(error?.constraint, "Attendance_unit_same_organization_fkey");
       assert.equal(
-        await h.failure(h.exec(`INSERT INTO "Attendance" ("id", "userId", "workDate", "checkInAt", "timeZoneSnapshot", "organizationId", "orgUnitId") VALUES ($1, $2, '2026-12-07', '2026-12-07 08:00', 'UTC', $3, $4)`, newId(), user.id, a.organization.id, a.unit.id)),
+        await withoutSnapshotGuard(() => h.failure(h.exec(`INSERT INTO "Attendance" ("id", "userId", "workDate", "checkInAt", "timeZoneSnapshot", "organizationId", "orgUnitId") VALUES ($1, $2, '2026-12-07', '2026-12-07 08:00', 'UTC', $3, $4)`, newId(), user.id, a.organization.id, a.unit.id))),
         null,
         "the matching unit is accepted",
       );

@@ -383,17 +383,23 @@ describe("units are deactivated, never deleted", () => {
       assert.equal((await h.req(w.outsiderManager, "get", `/api/users/${former.id}`)).status, 403, "a manager of ANOTHER branch still does not");
     });
 
-    test("an operator can leave users in a deactivated unit (the API never does): they are not locked out, they only lose the unit in the tree, and an admin can move them", async () => {
+    // PHASE 5 CHANGES ONE THING HERE, on purpose (the approved rule: no attendance is recorded in an inactive unit or Organization): a user left in a deactivated unit still logs
+    // in and can close a session, but cannot START a new one (403, audited) until an administrator moves them.
+    test("an operator can leave users in a deactivated unit (the API never does): they are not locked out, they cannot start a session there, they only lose the unit in the tree, and an admin can move them", async () => {
       const w = await seedWorld({ passwords: true });
       await h.exec(`UPDATE "OrgUnit" SET "isActive" = false WHERE "id" = $1`, w.units.sales.id); // privileged direct SQL, not an API operation
       const login = await h.req(null, "post", "/api/auth/login", { email: w.employee.email, password: PASSWORD });
       assert.equal(login.status, 200);
       assert.equal((await h.req(w.employee, "get", "/api/auth/me")).status, 200);
-      assert.equal((await h.req(w.employee, "post", "/api/attendance/check-in")).status, 201);
-      assert.equal((await h.req(w.employee, "post", "/api/attendance/check-out")).status, 200);
+      const refused = await h.req(w.employee, "post", "/api/attendance/check-in");
+      assert.equal(refused.status, 403, "no new session in a deactivated unit");
+      assert.equal((await h.ctx.prisma.attendance.count({ where: { userId: w.employee.id } })), 0, "and nothing was recorded");
+      assert.equal((await h.req(w.employee, "post", "/api/attendance/check-out")).status, 409, "(there is no open session to close)");
       assert.deepEqual(await tree(w.employee), [], "the deactivated unit is not in their tree");
       assert.equal((await h.req(w.admin, "patch", `/api/users/${w.employee.id}`, { orgUnitId: w.units.ops.id })).status, 200);
       assert.deepEqual(names(await tree(w.employee)), ["Ops"]);
+      assert.equal((await h.req(w.employee, "post", "/api/attendance/check-in")).status, 201, "moved to an active unit, they check in again");
+      assert.equal((await h.req(w.employee, "post", "/api/attendance/check-out")).status, 200);
     });
   });
 

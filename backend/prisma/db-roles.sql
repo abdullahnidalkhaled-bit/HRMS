@@ -39,7 +39,8 @@
 --   "SystemConfiguration" SELECT                           the business time zone, which the attendance service READS and which the
 --                                                          trigger of "Attendance" compares every new session with. Only the
 --                                                          migration role changes it: the application role can NEVER change it.
---   "Attendance"          SELECT, INSERT, UPDATE           attendance history is never deleted
+--   "Attendance"          SELECT, INSERT, UPDATE (columns)  attendance history is never deleted. UPDATE is COLUMN-level (Phase 5): "checkOutAt", "autoClosed" and "correctedAt" - the end
+--                                                          of a session. The application role can never change whose session it is, when it started, its day, its zone or its snapshot.
 --   "ManagerAssignmentHistory" SELECT, INSERT              APPEND-ONLY (Phase 3): the timeline of each manager's unit. PostgreSQL writes the rows (trigger
 --                                                          "User_record_manager_assignment", as the invoker, so INSERT is needed) and a guard refuses any
 --                                                          row that is not exactly that; no UPDATE, no DELETE, no TRUNCATE (a trigger refuses the first two
@@ -83,7 +84,8 @@ DECLARE
   }';
   -- Tables whose UPDATE is granted on COLUMNS only (the model above still says UPDATE: "on some column"). Everything else about them is the model's.
   column_updates jsonb := '{
-    "OrgUnit": ["name", "parentId", "isActive", "updatedAt"]
+    "OrgUnit": ["name", "parentId", "isActive", "updatedAt"],
+    "Attendance": ["checkOutAt", "autoClosed", "correctedAt"]
   }';
   app_oid    oid;
   model_row  record;

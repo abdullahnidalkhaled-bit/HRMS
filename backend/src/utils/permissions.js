@@ -142,6 +142,24 @@ function assertCanReadTransfers(actor, target) {
   throw new AppError(403, "FORBIDDEN", "You are not allowed to view this transfer history");
 }
 
+// Who may RECORD attendance (Phase 5): a MANAGER or an EMPLOYEE, for themselves, and nobody else - an ADMIN and a SUPER_ADMIN do not check in or out. (The route says the
+// same with its roles; this is the rule for a caller that gets past it, and the one the database repeats for a new session.) Nobody records attendance for somebody else:
+// the operations take the caller as the employee, there is no id to name. A refusal is a decision of the policy: the caller audits it.
+function assertCanRecordAttendance(actor) {
+  if (!MEMBER_ROLES.includes(actor?.role)) {
+    throw deny(403, "FORBIDDEN", "Only a manager or an employee records attendance", "NOT_A_MEMBER");
+  }
+}
+
+// Who may CORRECT an attendance session (Phase 5): a SUPER_ADMIN, in any Organization; an ADMIN, in their own - the session of another Organization does not exist for them
+// (404, the answer for an unknown id) - and nobody else: not a MANAGER, not an EMPLOYEE, not even for their own sessions. `session` needs the Organization it was recorded in.
+function assertCanCorrectAttendance(actor, session) {
+  if (!isAdministrator(actor)) {
+    throw deny(403, "FORBIDDEN", "You are not allowed to correct attendance", "NOT_AN_ADMINISTRATOR");
+  }
+  assertSameOrganization(actor, session.organizationId, "Attendance record not found");
+}
+
 module.exports = {
   SUPER_ADMIN,
   ADMIN,
@@ -161,5 +179,7 @@ module.exports = {
   assertCanChangeRole,
   assertCanAssignManager,
   assertCanTransferEmployee,
+  assertCanRecordAttendance,
+  assertCanCorrectAttendance,
   assertCanReadTransfers,
 };

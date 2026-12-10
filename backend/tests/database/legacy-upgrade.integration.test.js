@@ -36,13 +36,15 @@ const PHASE_2 = ["20261210100000_organization_management_privilege", "2026121010
 const PHASE_3 = ["20261211100000_manager_assignment_history", "20261211100100_manager_assignment_recording", "20261211100200_orgunit_hierarchy_acyclic"];
 // Phase 4 (employee transfers): the employee unit history (NO baseline: nothing is invented), the trigger that records it, and the immutable Organization of a unit
 const PHASE_4 = ["20261212100000_employee_unit_history", "20261212100100_employee_unit_recording", "20261212100200_orgunit_organization_immutable"];
+// Phase 5 (attendance): the mandatory Organization snapshot and the cutover, the guards of a new session and the immutability of the snapshot, the column-level privilege, the audit address
+const PHASE_5 = ["20261213100000_attendance_snapshot_cutover", "20261213100100_attendance_snapshot_guards", "20261213100200_attendance_runtime_privileges", "20261213100300_audit_log_ip_address"];
 
 // A NEW session, written the way the attendance service writes it (workDate = the date of the check-in in the zone it names; closed
 // here, so only the work-date rule can refuse it).
 const insertNewSession = (userId, checkIn, checkOut, { autoClosed = false } = {}) =>
   h.exec(
-    `INSERT INTO "Attendance" ("id", "userId", "workDate", "checkInAt", "checkOutAt", "autoClosed", "timeZoneSnapshot", "createdAt")
-     VALUES (gen_random_uuid()::text, $1, ($2::timestamp)::date, $2::timestamp, $3::timestamp, $4, 'UTC', $2::timestamp)`,
+    `INSERT INTO "Attendance" ("id", "userId", "organizationId", "orgUnitId", "workDate", "checkInAt", "checkOutAt", "autoClosed", "timeZoneSnapshot", "createdAt")
+     SELECT gen_random_uuid()::text, u."id", u."organizationId", u."orgUnitId", ($2::timestamp)::date, $2::timestamp, $3::timestamp, $4, 'UTC', $2::timestamp FROM "User" u WHERE u."id" = $1`,
     userId,
     checkIn,
     checkOut,
@@ -80,8 +82,8 @@ describe("upgrading a legacy installation to the Phase 1 foundation", () => {
       assert.equal(legacy.expected.users, 12);
     });
 
-    test("exactly the six Phase 1 migrations, the five remediation migrations, the final correction, the two of Phase 2, the three of Phase 3 and the three of Phase 4 were applied, in order, and the five originals were not touched", async () => {
-      assert.deepEqual(applied, [...PHASE_1, ...REMEDIATION, ...PHASE_2, ...PHASE_3, ...PHASE_4]);
+    test("exactly the six Phase 1 migrations, the five remediation migrations, the final correction, the two of Phase 2, the three of Phase 3, the three of Phase 4 and the four of Phase 5 were applied, in order, and the five originals were not touched", async () => {
+      assert.deepEqual(applied, [...PHASE_1, ...REMEDIATION, ...PHASE_2, ...PHASE_3, ...PHASE_4, ...PHASE_5]);
       const recorded = await h.sql("SELECT migration_name, finished_at IS NOT NULL AS done, rolled_back_at IS NOT NULL AS rolled_back FROM _prisma_migrations ORDER BY started_at");
       assert.deepEqual(recorded.map((r) => r.migration_name), h.migrationNames());
       assert.ok(recorded.every((r) => r.done && !r.rolled_back));
@@ -288,7 +290,8 @@ describe("upgrading a legacy installation to the Phase 1 foundation", () => {
     });
 
     test("CONCURRENT attempts to create the new session of one user and day: exactly one wins", async () => {
-      const user = legacy.users.inactiveWithUnit;
+      // an ACTIVE legacy employee: since Phase 5 the database refuses a NEW session for an inactive account before it ever reaches the unique index this test is about
+      const user = legacy.users.e3;
       const attempts = Array.from({ length: 8 }, (_, n) => insertNewSession(user, `2026-12-13 ${String(8 + n).padStart(2, "0")}:00:00`, `2026-12-13 ${String(8 + n).padStart(2, "0")}:30:00`));
       const results = await Promise.allSettled(attempts);
       assert.equal(results.filter((r) => r.status === "fulfilled").length, 1);
@@ -318,8 +321,8 @@ describe("upgrading a legacy installation to the Phase 1 foundation", () => {
       // e1 has nine sessions on D1. A new session CHECKED IN on D1 but dated D4 would not collide with them in the unique index.
       const error = await h.failure(
         h.exec(
-          `INSERT INTO "Attendance" ("id", "userId", "workDate", "checkInAt", "checkOutAt", "timeZoneSnapshot", "createdAt")
-           VALUES (gen_random_uuid()::text, $1, $2::date, $3::timestamp, $4::timestamp, 'UTC', $3::timestamp)`,
+          `INSERT INTO "Attendance" ("id", "userId", "organizationId", "orgUnitId", "workDate", "checkInAt", "checkOutAt", "timeZoneSnapshot", "createdAt")
+           SELECT gen_random_uuid()::text, u."id", u."organizationId", u."orgUnitId", $2::date, $3::timestamp, $4::timestamp, 'UTC', $3::timestamp FROM "User" u WHERE u."id" = $1`,
           legacy.users.e1,
           D4,
           `${D1} 21:00:00`,
@@ -355,7 +358,7 @@ describe("upgrading a legacy installation to the Phase 1 foundation", () => {
     test("the existing one-open-session rule still holds", async () => {
       // e1 already has an open session (2026-12-03): a second OPEN session on another day is refused by its own index.
       const error = await h.failure(
-        h.exec(`INSERT INTO "Attendance" ("id", "userId", "workDate", "checkInAt", "timeZoneSnapshot", "createdAt") VALUES (gen_random_uuid()::text, $1, '2026-12-20', '2026-12-20 09:00', 'UTC', '2026-12-20 09:00')`, legacy.users.e1),
+        h.exec(`INSERT INTO "Attendance" ("id", "userId", "organizationId", "orgUnitId", "workDate", "checkInAt", "timeZoneSnapshot", "createdAt") SELECT gen_random_uuid()::text, u."id", u."organizationId", u."orgUnitId", '2026-12-20', '2026-12-20 09:00', 'UTC', '2026-12-20 09:00' FROM "User" u WHERE u."id" = $1`, legacy.users.e1),
       );
       assert.equal(error?.code, "23505");
       assert.equal(error.key, OPEN_SESSION_KEY);
@@ -416,6 +419,24 @@ describe("upgrading a legacy installation to the Phase 1 foundation", () => {
       assert.deepEqual(rows.map((r) => ({ ...r })), [{ fromUnitId: employee.orgUnitId, toUnitId: other.id, actorId: null }]);
       assert.equal((await h.sql(`SELECT count(*)::int AS n FROM "EmployeeUnitHistory"`))[0].n, 1, "and nobody else has one");
       await h.exec(`UPDATE "User" SET "orgUnitId" = $2 WHERE "id" = $1`, employee.id, employee.orgUnitId); // as it was
+    });
+
+    test("Phase 5: EVERY historical session keeps its Organization (backfilled by Phase 1) and has NO unit - it is never invented - the legacy duplicates are still marked, and the cutover is after all of them", async () => {
+      // "historical" = checked in AND recorded before the moment of the cutover (the sessions this test file adds later are all dated after it)
+      const [facts] = await h.sql(
+        `SELECT count(*)::int AS historical, count(a."orgUnitId")::int AS "withUnit", count(a."organizationId")::int AS "withOrganization"
+           FROM "Attendance" a, "SystemConfiguration" c WHERE a."checkInAt" < c."attendanceSnapshotsSince" AND a."createdAt" < c."attendanceSnapshotsSince"`,
+      );
+      assert.ok(facts.historical >= 20, "the legacy installation has its history");
+      assert.equal(facts.withOrganization, facts.historical, "every session has its Organization");
+      assert.equal(facts.withUnit, 0, "no historical session was given a unit: an unknown unit stays NULL");
+      const [marker] = await h.sql(
+        `SELECT count(*) FILTER (WHERE a."legacyMultiSessionExempt")::int AS exempt,
+                count(*) FILTER (WHERE a."legacyMultiSessionExempt" AND a."checkInAt" >= c."attendanceSnapshotsSince")::int AS "afterCutover"
+           FROM "Attendance" a, "SystemConfiguration" c`,
+      );
+      assert.ok(marker.exempt >= 9, "the legacy duplicates are still marked: the exemption was not touched");
+      assert.equal(marker.afterCutover, 0, "the marker is only on historical sessions");
     });
 
     test("an inactive legacy EMPLOYEE or MANAGER without a unit stays valid and can still be edited", async () => {

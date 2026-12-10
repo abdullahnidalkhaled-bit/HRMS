@@ -204,7 +204,8 @@ describe("the application runs as a restricted database role", () => {
       assert.equal(
         await h.failure(
           rt.$executeRawUnsafe(
-            `INSERT INTO "Attendance" ("id", "userId", "workDate", "checkInAt", "timeZoneSnapshot") VALUES ($1, $2, '2026-12-10', '2026-12-10 08:00', 'UTC')`,
+            `INSERT INTO "Attendance" ("id", "userId", "organizationId", "orgUnitId", "workDate", "checkInAt", "timeZoneSnapshot")
+             SELECT $1, u."id", u."organizationId", u."orgUnitId", '2026-12-10', '2026-12-10 08:00', 'UTC' FROM "User" u WHERE u."id" = $2`,
             sessionId,
             employee.id,
           ),
