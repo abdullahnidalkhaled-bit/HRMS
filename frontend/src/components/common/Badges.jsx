@@ -1,5 +1,7 @@
 import { useTranslation } from 'react-i18next'
 import { cn } from '@/lib/utils'
+import { sessionZone } from '@/utils/dates'
+import { formatDateTime } from '@/utils/format'
 
 const tones = {
   neutral: 'bg-muted text-muted-foreground',
@@ -12,9 +14,10 @@ const tones = {
 }
 
 /** A compact status pill. The text is always present (colour is never the only signal). */
-export function Pill({ tone = 'neutral', dot = false, className, children }) {
+export function Pill({ tone = 'neutral', dot = false, className, children, ...props }) {
   return (
     <span
+      {...props}
       className={cn(
         'inline-flex items-center gap-1.5 whitespace-nowrap rounded-full px-2.5 py-0.5 text-xs font-medium',
         tones[tone],
@@ -36,7 +39,7 @@ export function ActiveBadge({ active }) {
   )
 }
 
-const roleTone = { ADMIN: 'navy', MANAGER: 'info', EMPLOYEE: 'neutral' }
+const roleTone = { SUPER_ADMIN: 'teal', ADMIN: 'navy', MANAGER: 'info', EMPLOYEE: 'neutral' }
 
 export function RoleBadge({ role }) {
   const { t } = useTranslation()
@@ -45,8 +48,12 @@ export function RoleBadge({ role }) {
 
 /** Badges describing how an attendance session ended. */
 export function SessionBadges({ session }) {
-  const { t } = useTranslation()
+  const { t, i18n } = useTranslation()
   const open = !session.checkOutAt
+  // what the backend tells us about a correction: WHEN (correctedAt). Who and why live in the audit log, which has no read API.
+  const correctedTitle = session.correctedAt
+    ? t('attendance.correctedAtTitle', { time: formatDateTime(session.correctedAt, i18n.language, sessionZone(session)) })
+    : undefined
   return (
     <div className="flex flex-wrap items-center gap-1.5">
       {open && (
@@ -56,7 +63,11 @@ export function SessionBadges({ session }) {
       )}
       {!open && !session.autoClosed && !session.correctedAt && <Pill tone="neutral">{t('attendance.status.closed')}</Pill>}
       {session.autoClosed && <Pill tone="warning">{t('attendance.status.autoClosed')}</Pill>}
-      {session.correctedAt && <Pill tone="info">{t('attendance.status.corrected')}</Pill>}
+      {session.correctedAt && (
+        <Pill tone="info" title={correctedTitle}>
+          {t('attendance.status.corrected')}
+        </Pill>
+      )}
     </div>
   )
 }

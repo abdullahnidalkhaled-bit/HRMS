@@ -20,5 +20,14 @@ export default defineConfig(({ mode }) => {
     build: {
       chunkSizeWarningLimit: 900,
     },
+    // `npm test`: unit and component tests (jsdom). The network is replaced in the tests, never the app's own code.
+    test: {
+      environment: 'jsdom',
+      setupFiles: ['./src/test/setup.js'],
+      include: ['src/**/*.test.{js,jsx}'],
+      css: false,
+      restoreMocks: true,
+      testTimeout: 20_000, // a test drives a lazily loaded page through real user events
+    },
   }
 })

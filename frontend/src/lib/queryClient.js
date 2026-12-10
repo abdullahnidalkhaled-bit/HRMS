@@ -28,10 +28,26 @@ export const qk = {
     detail: (id) => ['users', 'detail', id],
     count: (params) => ['users', 'count', params],
   },
+  // The tree is keyed by the Organization it was asked for (a SUPER_ADMIN reads several; everybody else always gets their own),
+  // so the data of one Organization can never be served for another.
   orgUnits: {
     all: ['org-units'],
-    tree: ['org-units', 'tree'],
+    tree: (organizationId) => ['org-units', 'tree', organizationId ?? 'own'],
     detail: (id) => ['org-units', 'detail', id],
+    managers: (id, params) => ['org-units', 'managers', id, params],
+  },
+  organizations: {
+    all: ['organizations'],
+    list: (params) => ['organizations', 'list', params],
+    detail: (id) => ['organizations', 'detail', id],
+  },
+  transfers: {
+    all: ['transfers'],
+    history: (userId, params) => ['transfers', 'history', userId, params],
+  },
+  managerAssignments: {
+    all: ['manager-assignments'],
+    history: (managerId, params) => ['manager-assignments', 'history', managerId, params],
   },
   attendance: {
     all: ['attendance'],

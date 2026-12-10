@@ -27,10 +27,11 @@ export function useMyAttendanceAll(range, options) {
  * The user's most recent session. The newest session is the open one when the user is checked in (the database allows a
  * single open session per user), so one 1-row request answers "am I checked in?".
  */
-export function useCurrentSession() {
+export function useCurrentSession(options) {
   return useQuery({
     queryKey: qk.attendance.current,
     queryFn: async () => (await attendanceService.listMine({ page: 1, limit: 1 })).data[0] ?? null,
+    ...options,
   })
 }
 

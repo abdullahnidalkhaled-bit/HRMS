@@ -1,17 +1,29 @@
 import { useMemo } from 'react'
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { qk } from '@/lib/queryClient'
 import * as orgUnitsService from '@/services/orgUnits.service'
 import { flattenTree, indexUnits } from '@/utils/tree'
 
-/** The org tree the backend lets this user see (ADMIN: all, MANAGER: own subtree, EMPLOYEE: own unit). */
-export function useOrgTree(options) {
-  return useQuery({ queryKey: qk.orgUnits.tree, queryFn: orgUnitsService.tree, staleTime: 60_000, ...options })
+/**
+ * The org tree the backend lets this user see (ADMIN: their Organization, MANAGER: own subtree, EMPLOYEE: own unit).
+ * A SUPER_ADMIN passes `organizationId` to read one Organization's tree; without it the backend mixes every Organization's roots,
+ * which is fine for looking a unit's NAME up but must never be used to choose where something goes.
+ */
+export function useOrgTree(organizationId, options) {
+  return useQuery({
+    queryKey: qk.orgUnits.tree(organizationId),
+    queryFn: () => orgUnitsService.tree({ organizationId }),
+    staleTime: 60_000,
+    ...options,
+  })
 }
 
-/** The tree, flattened, with a lookup by id: for names in tables and options in selects. */
-export function useUnitDirectory() {
-  const query = useOrgTree()
+/**
+ * The tree, flattened, with a lookup by id: for names in tables and options in selects. Only ACTIVE units are in it (the backend
+ * exposes no inactive unit), so `byId.get(id)` being undefined means "not an active unit you can see", never "no unit".
+ */
+export function useUnitDirectory(organizationId, options) {
+  const query = useOrgTree(organizationId, options)
   const flat = useMemo(() => (query.data ? flattenTree(query.data) : []), [query.data])
   const byId = useMemo(() => indexUnits(flat), [flat])
   return { ...query, tree: query.data ?? [], flat, byId }
@@ -19,6 +31,17 @@ export function useUnitDirectory() {
 
 export function useOrgUnit(id, options) {
   return useQuery({ queryKey: qk.orgUnits.detail(id), queryFn: () => orgUnitsService.get(id), enabled: Boolean(id), ...options })
+}
+
+/** The managers of a unit (GET /org-units/:id/managers): { id, name, email, isActive }, inactive ones included. */
+export function useUnitManagers(id, params, options) {
+  return useQuery({
+    queryKey: qk.orgUnits.managers(id, params),
+    queryFn: () => orgUnitsService.managers(id, params),
+    enabled: Boolean(id),
+    placeholderData: keepPreviousData,
+    ...options,
+  })
 }
 
 function useInvalidateOrg() {
@@ -43,7 +66,16 @@ export function useUpdateOrgUnit() {
   })
 }
 
-export function useDeleteOrgUnit() {
+/** Deactivates a unit (DELETE /org-units/:id). The row is kept; nobody is moved. */
+export function useDeactivateOrgUnit() {
   const invalidate = useInvalidateOrg()
-  return useMutation({ mutationFn: orgUnitsService.remove, onSuccess: invalidate })
+  const queryClient = useQueryClient()
+  return useMutation({
+    mutationFn: orgUnitsService.deactivate,
+    onSuccess: () => {
+      invalidate()
+      queryClient.invalidateQueries({ queryKey: qk.users.all })
+      queryClient.invalidateQueries({ queryKey: qk.attendance.all })
+    },
+  })
 }

@@ -10,7 +10,8 @@ const page = (loader) => ({ lazy: async () => ({ Component: (await loader()).def
 // `handle` feeds the topbar breadcrumb and the document title.
 const handle = (titleKey, groupKey) => ({ handle: { titleKey, groupKey } })
 
-export const router = createBrowserRouter([
+// The route table is exported on its own so the tests can mount the REAL routes in a memory router.
+export const routes = [
   {
     errorElement: <RouteError />,
     hydrateFallbackElement: <FullPageLoader />,
@@ -40,8 +41,21 @@ export const router = createBrowserRouter([
               },
               // any signed-in user may open it: the backend decides (self, a manager's own tree, an administrator)
               { path: 'users/:id', ...page(() => import('@/pages/UserDetailsPage')), ...handle('users.detailsTitle', 'nav.groups.people') },
+              // Organizations (the companies of the installation): SUPER_ADMIN only
+              {
+                element: <RequireAbility ability="organizations:manage" />,
+                children: [
+                  { path: 'organizations', ...page(() => import('@/pages/OrganizationsPage')), ...handle('nav.organizations', 'nav.groups.people') },
+                  { path: 'organizations/:id', ...page(() => import('@/pages/OrganizationDetailsPage')), ...handle('organizations.detailsTitle', 'nav.groups.people') },
+                ],
+              },
+              // the unit structure of the Organization the backend shows this user (a SUPER_ADMIN chooses one on the page)
               { path: 'organization', ...page(() => import('@/pages/OrganizationPage')), ...handle('nav.organization', 'nav.groups.people') },
-              { path: 'attendance', ...page(() => import('@/pages/MyAttendancePage')), ...handle('nav.myAttendance', 'nav.groups.attendance') },
+              // recording attendance is for people who work in a unit: MANAGER and EMPLOYEE
+              {
+                element: <RequireAbility ability="attendance:record" />,
+                children: [{ path: 'attendance', ...page(() => import('@/pages/MyAttendancePage')), ...handle('nav.myAttendance', 'nav.groups.attendance') }],
+              },
               {
                 element: <RequireAbility ability="attendance:team" />,
                 children: [{ path: 'attendance/team', ...page(() => import('@/pages/TeamAttendancePage')), ...handle('nav.teamAttendance', 'nav.groups.attendance') }],
@@ -55,4 +69,6 @@ export const router = createBrowserRouter([
       },
     ],
   },
-])
+]
+
+export const router = createBrowserRouter(routes)

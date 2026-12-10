@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { Link, useParams } from 'react-router-dom'
-import { ArrowLeft, KeyRound, Pencil, UserCheck, UserX } from 'lucide-react'
+import { ArrowLeft, ArrowRightLeft, KeyRound, Pencil, UserCheck, UserCog, UserX } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import { ActiveBadge, Pill, RoleBadge } from '@/components/common/Badges'
 import { PageHeader } from '@/components/common/PageHeader'
@@ -14,14 +14,20 @@ import { useLocale } from '@/contexts/LocaleContext'
 import { CorrectAttendanceDialog } from '@/features/attendance/components/CorrectAttendanceDialog'
 import { SessionsTable } from '@/features/attendance/components/SessionsTable'
 import { useTeamAttendance } from '@/features/attendance/hooks'
+import { UnitName } from '@/features/org-units/components/UnitName'
 import { useUnitDirectory } from '@/features/org-units/hooks'
+import { InactiveOrganizationNotice } from '@/features/organizations/components/InactiveOrganizationNotice'
+import { useOrganization } from '@/features/organizations/hooks'
+import { UnitChangeDialog } from '@/features/transfers/components/UnitChangeDialog'
+import { AssignmentHistory, TransferHistory } from '@/features/transfers/components/UnitHistory'
 import { ResetPasswordDialog } from '@/features/users/components/ResetPasswordDialog'
 import { UserFormDialog } from '@/features/users/components/UserFormDialog'
 import { UserStatusDialog } from '@/features/users/components/UserStatusDialog'
 import { useUser } from '@/features/users/hooks'
 import { usePermissions } from '@/hooks/usePermissions'
+import { showsQueryError } from '@/utils/errors'
 import { formatDateTime } from '@/utils/format'
-import { unitPath } from '@/utils/tree'
+import { canManageAccount, roleHasUnit } from '@/utils/permissions'
 
 function Detail({ label, children }) {
   return (
@@ -37,20 +43,28 @@ export default function UserDetailsPage() {
   const { t } = useTranslation()
   const { lang } = useLocale()
   const { user: me } = useAuth()
-  const { can } = usePermissions()
-  const units = useUnitDirectory()
+  const { can, role: myRole, isSuperAdmin } = usePermissions()
   const query = useUser(id)
+  const user = query.data
+
+  // A SUPER_ADMIN reads the tree (and the name) of the account's Organization; everybody else the one the backend gives them.
+  const units = useUnitDirectory(isSuperAdmin ? user?.organizationId : undefined, { enabled: query.isSuccess && (!isSuperAdmin || Boolean(user?.organizationId)) })
+  const organization = useOrganization(user?.organizationId, { enabled: isSuperAdmin && Boolean(user?.organizationId) })
 
   const [editing, setEditing] = useState(false)
   const [resetting, setResetting] = useState(false)
   const [changingStatus, setChangingStatus] = useState(false)
+  const [changingUnit, setChangingUnit] = useState(false)
   const [correcting, setCorrecting] = useState(null)
   const [attendancePage, setAttendancePage] = useState(1)
+  const [historyPage, setHistoryPage] = useState(1)
 
-  const canManage = can('users:manage')
-  const canSeeAttendance = can('attendance:team')
   const isSelf = id === me.id
-  const attendance = useTeamAttendance({ userId: id, page: attendancePage, limit: 10 }, { enabled: canSeeAttendance && query.isSuccess })
+  const hasAttendance = Boolean(user) && roleHasUnit(user.role)
+  const attendance = useTeamAttendance(
+    { userId: id, page: attendancePage, limit: 10 },
+    { enabled: can('attendance:team') && query.isSuccess && hasAttendance },
+  )
 
   const back = (
     <Link to={can('users:list') ? '/users' : '/'} className="mb-3 inline-flex items-center gap-1.5 rounded text-sm text-muted-foreground hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring">
@@ -68,7 +82,7 @@ export default function UserDetailsPage() {
     )
   }
 
-  if (query.isError) {
+  if (showsQueryError(query)) {
     return (
       <>
         <PageHeader title={t('users.detailsTitle')}>{back}</PageHeader>
@@ -79,8 +93,13 @@ export default function UserDetailsPage() {
     )
   }
 
-  const user = query.data
-  const unit = units.byId.get(user.orgUnitId)
+  // What the backend would not refuse. An ADMIN cannot touch another administrator; nobody changes their OWN role / status / unit.
+  const canManage = can('users:manage') && canManageAccount(myRole, user.role)
+  const canTransfer = can('employees:transfer') && user.role === 'EMPLOYEE' && user.isActive
+  const canAssign = can('managers:assign') && user.role === 'MANAGER' && user.isActive && !isSelf
+  const showTransfers = user.role === 'EMPLOYEE' && (can('employees:transfer') || isSelf)
+  const showAssignments = user.role === 'MANAGER' && can('managers:assign')
+  const inactiveEmployee = can('employees:transfer') && user.role === 'EMPLOYEE' && !user.isActive
 
   return (
     <>
@@ -89,30 +108,46 @@ export default function UserDetailsPage() {
         title={user.name}
         description={<span className="ltr-isolate">{user.email}</span>}
         actions={
-          canManage && (
-            <>
-              <Button variant="outline" onClick={() => setEditing(true)}>
-                <Pencil className="size-4" aria-hidden="true" />
-                {t('common.edit')}
+          <>
+            {canTransfer && (
+              <Button variant="outline" onClick={() => setChangingUnit(true)}>
+                <ArrowRightLeft className="size-4" aria-hidden="true" />
+                {t('transfers.action')}
               </Button>
-              {!isSelf && (
-                <Button variant="outline" onClick={() => setResetting(true)}>
-                  <KeyRound className="size-4" aria-hidden="true" />
-                  {t('users.resetPassword')}
+            )}
+            {canAssign && (
+              <Button variant="outline" onClick={() => setChangingUnit(true)}>
+                <UserCog className="size-4" aria-hidden="true" />
+                {t('assignments.action')}
+              </Button>
+            )}
+            {canManage && (
+              <>
+                <Button variant="outline" onClick={() => setEditing(true)}>
+                  <Pencil className="size-4" aria-hidden="true" />
+                  {t('common.edit')}
                 </Button>
-              )}
-              {!isSelf && (
-                <Button variant={user.isActive ? 'outline' : 'default'} className={user.isActive ? 'text-destructive hover:text-destructive' : undefined} onClick={() => setChangingStatus(true)}>
-                  {user.isActive ? <UserX className="size-4" aria-hidden="true" /> : <UserCheck className="size-4" aria-hidden="true" />}
-                  {user.isActive ? t('users.deactivate') : t('users.activate')}
-                </Button>
-              )}
-            </>
-          )
+                {!isSelf && (
+                  <Button variant="outline" onClick={() => setResetting(true)}>
+                    <KeyRound className="size-4" aria-hidden="true" />
+                    {t('users.resetPassword')}
+                  </Button>
+                )}
+                {!isSelf && (
+                  <Button variant={user.isActive ? 'outline' : 'default'} className={user.isActive ? 'text-destructive hover:text-destructive' : undefined} onClick={() => setChangingStatus(true)}>
+                    {user.isActive ? <UserX className="size-4" aria-hidden="true" /> : <UserCheck className="size-4" aria-hidden="true" />}
+                    {user.isActive ? t('users.deactivate') : t('users.activate')}
+                  </Button>
+                )}
+              </>
+            )}
+          </>
         }
       >
         {back}
       </PageHeader>
+
+      <InactiveOrganizationNotice organization={organization.data} />
 
       <section className="rounded-xl border bg-card p-5 shadow-card" aria-labelledby="account-title">
         <div className="mb-4 flex flex-wrap items-center gap-2">
@@ -130,12 +165,18 @@ export default function UserDetailsPage() {
             <span className="ltr-isolate">{user.email}</span>
           </Detail>
           <Detail label={t('common.role')}>{t(`roles.${user.role}`)}</Detail>
+          {isSuperAdmin && (
+            <Detail label={t('users.organization')}>
+              {user.organizationId ? (organization.data?.name ?? (organization.isLoading ? '…' : t('users.organizationUnavailable'))) : t('users.noOrganization')}
+            </Detail>
+          )}
           <Detail label={t('users.orgUnit')}>
-            {unit ? <Link to="/organization" className="hover:underline">{unitPath(unit)}</Link> : user.orgUnitId ? '…' : t('common.noUnit')}
+            <UnitName unitId={user.orgUnitId} role={user.role} unitsById={units.byId} loading={units.isLoading} />
           </Detail>
           <Detail label={t('common.created')}>{formatDateTime(user.createdAt, lang)}</Detail>
           <Detail label={t('common.updated')}>{formatDateTime(user.updatedAt, lang)}</Detail>
         </dl>
+        {inactiveEmployee && <p className="mt-5 text-sm text-muted-foreground">{t('transfers.inactiveEmployee')}</p>}
         {isSelf && (
           <p className="mt-5 text-sm text-muted-foreground">
             <Link to="/profile" className="font-medium text-brand hover:underline">
@@ -145,12 +186,30 @@ export default function UserDetailsPage() {
         )}
       </section>
 
-      {canSeeAttendance && (
+      {showAssignments && (
+        <section className="space-y-3" aria-labelledby="assignments-title">
+          <h2 id="assignments-title" className="text-base font-semibold">
+            {t('assignments.historyTitle')}
+          </h2>
+          <AssignmentHistory managerId={id} page={historyPage} onPage={setHistoryPage} />
+        </section>
+      )}
+
+      {showTransfers && (
+        <section className="space-y-3" aria-labelledby="transfers-title">
+          <h2 id="transfers-title" className="text-base font-semibold">
+            {t('transfers.historyTitle')}
+          </h2>
+          <TransferHistory userId={id} page={historyPage} onPage={setHistoryPage} />
+        </section>
+      )}
+
+      {can('attendance:team') && hasAttendance && (
         <section className="space-y-3" aria-labelledby="history-title">
           <h2 id="history-title" className="text-base font-semibold">
             {t('users.attendanceHistory')}
           </h2>
-          {attendance.isError && !attendance.data ? (
+          {showsQueryError(attendance) ? (
             <div className="rounded-xl border bg-card shadow-card">
               <ErrorState error={attendance.error} onRetry={attendance.refetch} retrying={attendance.isFetching} compact />
             </div>
@@ -178,6 +237,7 @@ export default function UserDetailsPage() {
           <UserStatusDialog user={user} open={changingStatus} onOpenChange={setChangingStatus} />
         </>
       )}
+      {(canTransfer || canAssign) && <UnitChangeDialog kind={user.role === 'MANAGER' ? 'assign' : 'transfer'} person={user} open={changingUnit} onOpenChange={setChangingUnit} />}
       <CorrectAttendanceDialog
         session={correcting ? { ...correcting, user: { id: user.id, name: user.name, orgUnitId: user.orgUnitId } } : null}
         open={Boolean(correcting)}

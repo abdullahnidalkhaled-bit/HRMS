@@ -37,6 +37,15 @@ export const isNotFound = (error) => error instanceof ApiError && error.status =
 export const isNetworkError = (error) =>
   error instanceof ApiError && ['NETWORK_ERROR', 'TIMEOUT', 'SERVICE_UNAVAILABLE'].includes(error.code)
 
+/** 403 / 404: "you may not (or can no longer) see this". */
+export const isAccessError = (error) => isForbidden(error) || isNotFound(error)
+
+/**
+ * Should a failed query replace what is on screen? Normally data that is already loaded stays visible beside a failed refresh. But an
+ * access error (403 / 404) means the backend now refuses it: whatever was loaded before must not stay on screen.
+ */
+export const showsQueryError = (query) => query.isError && (!query.data || isAccessError(query.error))
+
 /**
  * Puts the backend's field-level validation errors (400 VALIDATION_ERROR, details: [{ field, message }]) on the matching
  * form fields. Returns true when at least one field was marked. Frontend validation mirrors the backend rules, so this is

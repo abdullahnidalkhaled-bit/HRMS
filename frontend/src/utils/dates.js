@@ -1,8 +1,12 @@
-// Date helpers that work in the COMPANY time zone.
+// Date helpers that work in the BUSINESS time zone, never the browser's.
 //
-// The backend assigns every attendance session to a calendar day (`workDate`) in COMPANY_TIMEZONE, never in the time zone
-// of the server or of the browser. To agree with it, "today", the time of day shown for an instant, and the check-out typed
-// in the correction dialog are all interpreted in the same zone (VITE_COMPANY_TIMEZONE, default UTC like the backend).
+// The backend assigns every attendance session to a calendar day (`workDate`) in the installation's business time zone
+// (SystemConfiguration.businessTimeZone) and stores that zone WITH the session (`timeZoneSnapshot`). So:
+//   - the time of day shown for a session, and the check-out typed in the correction dialog, use THE SESSION'S OWN zone
+//     (`sessionZone(session)`): a session recorded before the zone was changed keeps the zone it was dated in;
+//   - "today" for a filter, a dashboard or a hint has no session to ask: the backend does not expose the current zone, so it comes
+//     from VITE_COMPANY_TIMEZONE (default UTC, like the backend's default), which must be set to the installation's zone.
+// The backend stays the authority on every date: a mismatch only shifts a default range or a hint, never a record.
 const configured = import.meta.env.VITE_COMPANY_TIMEZONE?.trim()
 
 function validZone(zone) {
@@ -15,6 +19,9 @@ function validZone(zone) {
 }
 
 export const COMPANY_TIMEZONE = configured && validZone(configured) ? configured : 'UTC'
+
+/** The zone a session was dated in (its `timeZoneSnapshot`); the configured business zone when a record carries none. */
+export const sessionZone = (session) => (session?.timeZoneSnapshot && validZone(session.timeZoneSnapshot) ? session.timeZoneSnapshot : COMPANY_TIMEZONE)
 
 const pad = (n) => String(n).padStart(2, '0')
 
@@ -63,8 +70,11 @@ export function eachDay(from, to) {
   return days
 }
 
-/** The workDate of a session as YYYY-MM-DD (the API serializes the date column as an ISO midnight). */
+/** The workDate of a session as YYYY-MM-DD (the API serializes the date column as an ISO midnight). Never reinterpreted in a zone. */
 export const workDateOf = (session) => String(session.workDate).slice(0, 10)
+
+/** Is this session's work date today, in the zone the session was dated in? (A hint only: the backend decides.) */
+export const isWorkDateToday = (session, now = new Date()) => workDateOf(session) === ymdInZone(now, sessionZone(session))
 
 // Offset (ms) of a zone from UTC at a given instant.
 function zoneOffset(date, timeZone) {

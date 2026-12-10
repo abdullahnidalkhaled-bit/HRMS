@@ -1,9 +1,9 @@
 import { useMemo, useState } from 'react'
 import { Link, useSearchParams } from 'react-router-dom'
-import { ChevronsDownUp, ChevronsUpDown, FolderPlus, Network, Pencil, Plus, Trash2 } from 'lucide-react'
+import { ChevronsDownUp, ChevronsUpDown, FolderPlus, Pencil, Plus, Power, UserCog } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
-import { RoleBadge } from '@/components/common/Badges'
+import { ActiveBadge, RoleBadge } from '@/components/common/Badges'
 import { ConfirmDialog } from '@/components/common/ConfirmDialog'
 import { PageHeader } from '@/components/common/PageHeader'
 import { Pagination } from '@/components/common/Pagination'
@@ -15,10 +15,14 @@ import { Skeleton } from '@/components/ui/skeleton'
 import { useLocale } from '@/contexts/LocaleContext'
 import { OrgTree } from '@/features/org-units/components/OrgTree'
 import { OrgUnitFormDialog } from '@/features/org-units/components/OrgUnitFormDialog'
-import { useDeleteOrgUnit, useOrgUnit, useUnitDirectory } from '@/features/org-units/hooks'
-import { useUsers } from '@/features/users/hooks'
+import { useDeactivateOrgUnit, useOrgUnit, useUnitDirectory, useUnitManagers } from '@/features/org-units/hooks'
+import { InactiveOrganizationNotice } from '@/features/organizations/components/InactiveOrganizationNotice'
+import { OrganizationSelect } from '@/features/organizations/components/OrganizationSelect'
+import { useOrganizationScope } from '@/features/organizations/useOrganizationScope'
+import { AssignManagerToUnitDialog } from '@/features/transfers/components/AssignManagerToUnitDialog'
+import { useUserCount, useUsers } from '@/features/users/hooks'
 import { usePermissions } from '@/hooks/usePermissions'
-import { getErrorMessage } from '@/utils/errors'
+import { getErrorMessage, showsQueryError } from '@/utils/errors'
 import { formatDateTime, formatNumber } from '@/utils/format'
 import { findNode } from '@/utils/tree'
 
@@ -33,10 +37,10 @@ function Stat({ label, value }) {
   )
 }
 
-function UnitMembers({ unitId }) {
+function UnitMembers({ unitId, organizationId }) {
   const { t } = useTranslation()
   const [page, setPage] = useState(1) // UnitDetails is keyed by unit, so this starts at page 1 for every unit
-  const members = useUsers({ orgUnitId: unitId, page, limit: 8 })
+  const members = useUsers({ orgUnitId: unitId, organizationId: organizationId || undefined, page, limit: 8 })
 
   return (
     <section aria-labelledby="members-title" className="space-y-3">
@@ -49,7 +53,7 @@ function UnitMembers({ unitId }) {
             <Skeleton key={i} className="h-11 w-full" />
           ))}
         </div>
-      ) : members.isError ? (
+      ) : showsQueryError(members) ? (
         <ErrorState error={members.error} onRetry={members.refetch} retrying={members.isFetching} compact />
       ) : members.data.data.length === 0 ? (
         <p className="rounded-lg border border-dashed p-4 text-center text-sm text-muted-foreground">{t('organization.noMembers')}</p>
@@ -65,6 +69,7 @@ function UnitMembers({ unitId }) {
                   </Link>
                   <p className="ltr-isolate max-w-full truncate text-xs text-muted-foreground">{member.email}</p>
                 </div>
+                {!member.isActive && <ActiveBadge active={false} />}
                 <RoleBadge role={member.role} />
               </li>
             ))}
@@ -76,18 +81,71 @@ function UnitMembers({ unitId }) {
   )
 }
 
-function UnitDetails({ unitId, node, canManage, canMembers, onSelect, onEdit, onAddChild, onDelete }) {
+/** The managers of a unit (GET /org-units/:id/managers; inactive ones included and marked). */
+function UnitManagers({ unitId, canAssign, onAssign }) {
+  const { t } = useTranslation()
+  const managers = useUnitManagers(unitId, { page: 1, limit: 20 })
+
+  return (
+    <section aria-labelledby="managers-title" className="space-y-3">
+      <div className="flex items-center justify-between gap-3">
+        <h3 id="managers-title" className="text-sm font-semibold">
+          {t('organization.managers')}
+        </h3>
+        {canAssign && (
+          <Button variant="outline" size="sm" onClick={onAssign}>
+            <UserCog className="size-4" aria-hidden="true" />
+            {t('assignments.assignManager')}
+          </Button>
+        )}
+      </div>
+      {managers.isLoading ? (
+        <Skeleton className="h-11 w-full" />
+      ) : showsQueryError(managers) ? (
+        <ErrorState error={managers.error} onRetry={managers.refetch} retrying={managers.isFetching} compact />
+      ) : managers.data.data.length === 0 ? (
+        <p className="rounded-lg border border-dashed p-4 text-center text-sm text-muted-foreground">{t('organization.noManagers')}</p>
+      ) : (
+        <ul className="divide-y rounded-lg border">
+          {managers.data.data.map((manager) => (
+            <li key={manager.id} className="flex items-center gap-3 p-3">
+              <UserAvatar name={manager.name} seed={manager.id} />
+              <div className="min-w-0 flex-1">
+                <Link to={`/users/${manager.id}`} className="block truncate text-sm font-medium hover:underline">
+                  {manager.name}
+                </Link>
+                <p className="ltr-isolate max-w-full truncate text-xs text-muted-foreground">{manager.email}</p>
+              </div>
+              {!manager.isActive && <ActiveBadge active={false} />}
+            </li>
+          ))}
+        </ul>
+      )}
+    </section>
+  )
+}
+
+function UnitDetails({ unitId, node, organizationId, canManage, canMembers, canManagers, canAssign, onSelect, onEdit, onAddChild, onDeactivate, onAssign }) {
   const { t } = useTranslation()
   const { lang } = useLocale()
   const unit = useOrgUnit(unitId)
+  // What the backend refuses a deactivation for: ACTIVE children and ACTIVE accounts. (`_count.users` also counts inactive former
+  // employees, who do NOT block it, so it is not used for this.) The active accounts come from the users list the viewer is allowed to read.
+  const active = useUserCount({ orgUnitId: unitId, isActive: true, organizationId: organizationId || undefined }, { enabled: canMembers })
   const n = (v) => formatNumber(v, lang)
 
   if (unit.isLoading) return <Skeleton className="h-64 w-full rounded-xl" />
-  if (unit.isError) return <ErrorState error={unit.error} onRetry={unit.refetch} retrying={unit.isFetching} />
+  if (showsQueryError(unit)) return <ErrorState error={unit.error} onRetry={unit.refetch} retrying={unit.isFetching} />
 
   const { data } = unit
   const children = node?.children ?? []
-  const occupied = data._count.children > 0 || data._count.users > 0
+  const activeChildren = data._count.children
+  const activeMembers = active.data
+  const blockers = []
+  if (activeChildren > 0) blockers.push(t('organization.blockerChildren', { count: n(activeChildren) }))
+  if (activeMembers > 0) blockers.push(t('organization.blockerMembers', { count: n(activeMembers) }))
+  const blocked = blockers.length > 0
+  const checking = canMembers && active.isLoading
 
   return (
     <div className="space-y-6">
@@ -121,22 +179,22 @@ function UnitDetails({ unitId, node, canManage, canMembers, onSelect, onEdit, on
               variant="outline"
               size="sm"
               className="text-destructive hover:text-destructive"
-              onClick={() => onDelete(data)}
-              disabled={occupied}
-              title={occupied ? t('organization.deleteBlocked') : undefined}
+              onClick={() => onDeactivate(data)}
+              disabled={blocked || checking}
+              title={blocked ? t('organization.deactivateBlocked', { reasons: blockers.join(' · ') }) : undefined}
             >
-              <Trash2 className="size-4" aria-hidden="true" />
-              {t('common.delete')}
+              <Power className="size-4" aria-hidden="true" />
+              {t('organization.deactivate')}
             </Button>
           </div>
         )}
       </div>
 
-      {canManage && occupied && <p className="-mt-3 text-xs text-muted-foreground">{t('organization.deleteBlocked')}</p>}
+      {canManage && blocked && <p className="-mt-3 text-xs text-muted-foreground">{t('organization.deactivateBlocked', { reasons: blockers.join(' · ') })}</p>}
 
       <dl className="grid grid-cols-2 gap-3 sm:grid-cols-3">
-        <Stat label={t('organization.subUnits')} value={n(data._count.children)} />
-        <Stat label={t('organization.directMembers')} value={n(data._count.users)} />
+        <Stat label={t('organization.subUnits')} value={n(activeChildren)} />
+        {canMembers ? <Stat label={t('organization.activeMembers')} value={active.isLoading ? '…' : n(activeMembers)} /> : <Stat label={t('organization.accounts')} value={n(data._count.users)} />}
         <div className="col-span-2 rounded-lg bg-muted/60 p-3 sm:col-span-1">
           <dt className="text-xs text-muted-foreground">{t('common.updated')}</dt>
           <dd className="mt-1 text-sm font-medium">{formatDateTime(data.updatedAt, lang)}</dd>
@@ -164,24 +222,28 @@ function UnitDetails({ unitId, node, canManage, canMembers, onSelect, onEdit, on
         </section>
       )}
 
-      {canMembers ? <UnitMembers unitId={unitId} /> : <p className="text-sm text-muted-foreground">{t('organization.membersHidden')}</p>}
+      {canManagers && <UnitManagers unitId={unitId} canAssign={canAssign} onAssign={() => onAssign(data)} />}
+      {canMembers ? <UnitMembers unitId={unitId} organizationId={organizationId} /> : <p className="text-sm text-muted-foreground">{t('organization.membersHidden')}</p>}
     </div>
   )
 }
 
 export default function OrganizationPage() {
   const { t } = useTranslation()
-  const { can } = usePermissions()
+  const { can, isSuperAdmin } = usePermissions()
   const canManage = can('orgUnits:manage')
-  const canMembers = can('orgUnits:members')
-  const directory = useUnitDirectory()
-  const remove = useDeleteOrgUnit()
+  const deactivate = useDeactivateOrgUnit()
 
   const [params, setParams] = useSearchParams()
+  // A SUPER_ADMIN belongs to no Organization and the backend mixes every Organization's units when none is named: they choose one here.
+  const scope = useOrganizationScope(params.get('org'), { required: true })
+  const treeReady = !isSuperAdmin || Boolean(scope.organizationId)
+  const directory = useUnitDirectory(scope.organizationId || undefined, { enabled: treeReady })
   const [search, setSearch] = useState('')
   const [expandedOverride, setExpandedOverride] = useState(null) // null = the default expansion below
   const [form, setForm] = useState({ open: false, unit: null, parentId: '' })
-  const [deleting, setDeleting] = useState(null)
+  const [deactivating, setDeactivating] = useState(null)
+  const [assigning, setAssigning] = useState(null)
 
   const { tree, flat } = directory
   const selectedId = flat.some((u) => u.id === params.get('unit')) ? params.get('unit') : (tree[0]?.id ?? null)
@@ -206,6 +268,11 @@ export default function OrganizationPage() {
     if (unit?.parentId) updateExpanded((open) => open.add(unit.parentId))
   }
 
+  const chooseOrganization = (org) => {
+    setExpandedOverride(null)
+    setParams(org ? { org } : {}, { replace: true })
+  }
+
   const toggle = (id) =>
     updateExpanded((open) => {
       if (open.has(id)) open.delete(id)
@@ -216,19 +283,22 @@ export default function OrganizationPage() {
   const expandAll = () => setExpandedOverride(new Set(flat.filter((u) => u.childCount > 0).map((u) => u.id)))
   const collapseAll = () => setExpandedOverride(new Set())
 
-  const confirmDelete = () =>
-    remove.mutate(deleting.id, {
+  const confirmDeactivate = () =>
+    deactivate.mutate(deactivating.id, {
       onSuccess: () => {
-        toast.success(t('organization.deletedToast', { name: deleting.name }))
-        if (deleting.parentId) select(deleting.parentId)
-        else setParams({}, { replace: true })
-        setDeleting(null)
+        toast.success(t('organization.deactivatedToast', { name: deactivating.name }))
+        if (deactivating.parentId) select(deactivating.parentId)
+        else setParams(scope.organizationId ? { org: scope.organizationId } : {}, { replace: true })
+        setDeactivating(null)
       },
       onError: (error) => {
-        toast.error(getErrorMessage(error)) // 409 UNIT_NOT_EMPTY (someone added a member meanwhile)
-        setDeleting(null)
+        toast.error(getErrorMessage(error)) // 409 UNIT_NOT_EMPTY (someone joined meanwhile) / LAST_ORG_UNIT; the real counts are in the message
+        setDeactivating(null)
       },
     })
+
+  const loading = scope.pending || directory.isLoading
+  const noOrganizations = isSuperAdmin && !scope.pending && scope.directory.items.length === 0
 
   return (
     <>
@@ -236,16 +306,34 @@ export default function OrganizationPage() {
         title={t('organization.title')}
         description={canManage ? t('organization.subtitleAdmin') : t('organization.subtitleScoped')}
         actions={
-          canManage && (
-            <Button onClick={() => setForm({ open: true, unit: null, parentId: '' })}>
-              <Plus className="size-4" aria-hidden="true" />
-              {t('organization.newUnit')}
-            </Button>
-          )
+          <>
+            {isSuperAdmin && scope.directory.items.length > 0 && (
+              <div className="w-64">
+                <OrganizationSelect
+                  organizations={scope.directory.items}
+                  value={scope.organizationId}
+                  onChange={chooseOrganization}
+                  aria-label={t('users.organization')}
+                />
+              </div>
+            )}
+            {canManage && treeReady && (
+              <Button onClick={() => setForm({ open: true, unit: null, parentId: '' })}>
+                <Plus className="size-4" aria-hidden="true" />
+                {t('organization.newUnit')}
+              </Button>
+            )}
+          </>
         }
       />
 
-      {directory.isLoading ? (
+      <InactiveOrganizationNotice organization={scope.organization} />
+
+      {noOrganizations ? (
+        <div className="rounded-xl border bg-card shadow-card">
+          <EmptyState title={t('organization.noOrganizationsTitle')} description={t('organization.noOrganizationsText')} />
+        </div>
+      ) : loading ? (
         <div className="grid gap-4 lg:grid-cols-[minmax(0,2fr)_minmax(0,3fr)]">
           <Skeleton className="h-96 rounded-xl" />
           <Skeleton className="h-96 rounded-xl" />
@@ -284,6 +372,7 @@ export default function OrganizationPage() {
             <div className="scrollbar-thin max-h-[60svh] overflow-y-auto pe-1">
               <OrgTree tree={tree} selectedId={selectedId} expanded={expanded} onToggle={toggle} onSelect={select} search={search} />
             </div>
+            <p className="mt-3 text-xs text-muted-foreground">{t('organization.activeOnlyNote')}</p>
           </section>
 
           <section className="rounded-xl border bg-card p-5 shadow-card" aria-label={t('organization.details')}>
@@ -292,12 +381,16 @@ export default function OrganizationPage() {
                 key={selectedId}
                 unitId={selectedId}
                 node={selectedNode}
+                organizationId={scope.organizationId}
                 canManage={canManage}
-                canMembers={canMembers}
+                canMembers={can('orgUnits:members')}
+                canManagers={can('orgUnits:managers')}
+                canAssign={can('managers:assign')}
                 onSelect={select}
                 onEdit={(unit) => setForm({ open: true, unit, parentId: '' })}
                 onAddChild={(unit) => setForm({ open: true, unit: null, parentId: unit.id })}
-                onDelete={setDeleting}
+                onDeactivate={setDeactivating}
+                onAssign={setAssigning}
               />
             ) : (
               <EmptyState compact title={t('organization.selectUnit')} description={t('organization.selectUnitText')} />
@@ -313,6 +406,7 @@ export default function OrganizationPage() {
             onOpenChange={(open) => setForm((s) => ({ ...s, open }))}
             unit={form.unit}
             defaultParentId={form.parentId}
+            organizationId={scope.organizationId}
             tree={tree}
             flat={flat}
             onSaved={(saved) => {
@@ -322,15 +416,18 @@ export default function OrganizationPage() {
             }}
           />
           <ConfirmDialog
-            open={Boolean(deleting)}
-            onOpenChange={(open) => !open && setDeleting(null)}
+            open={Boolean(deactivating)}
+            onOpenChange={(open) => !open && setDeactivating(null)}
             destructive
-            loading={remove.isPending}
-            title={t('organization.deleteTitle', { name: deleting?.name })}
-            description={t('organization.deleteText')}
-            confirmLabel={t('common.delete')}
-            onConfirm={confirmDelete}
+            loading={deactivate.isPending}
+            title={t('organization.deactivateTitle', { name: deactivating?.name })}
+            description={t('organization.deactivateText')}
+            confirmLabel={t('organization.deactivate')}
+            onConfirm={confirmDeactivate}
           />
+          {can('managers:assign') && (
+            <AssignManagerToUnitDialog unit={assigning} organizationId={scope.organizationId || undefined} open={Boolean(assigning)} onOpenChange={(open) => !open && setAssigning(null)} />
+          )}
         </>
       )}
     </>

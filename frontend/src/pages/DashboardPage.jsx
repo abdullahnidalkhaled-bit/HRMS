@@ -19,15 +19,15 @@ export default function DashboardPage() {
   const { t } = useTranslation()
   const { lang } = useLocale()
   const { user } = useAuth()
-  const { isAdmin, can } = usePermissions()
-  const overview = can('users:list') // ADMIN and MANAGER get the company / team overview
+  const { isSuperAdmin, isAdmin, can } = usePermissions()
+  const overview = can('users:list') // SUPER_ADMIN, ADMIN and MANAGER get the system / company / team overview
 
   return (
     <>
       <PageHeader
         title={t(greetingKey(), { name: user.name.split(/\s+/)[0] })}
         description={`${formatYmd(todayYmd(), lang, { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' })} · ${
-          overview ? (isAdmin ? t('dashboard.scopeCompany') : t('dashboard.scopeTeam')) : t('dashboard.scopePersonal')
+          overview ? (isSuperAdmin ? t('dashboard.scopeSystem') : isAdmin ? t('dashboard.scopeCompany') : t('dashboard.scopeTeam')) : t('dashboard.scopePersonal')
         }`}
       />
       {overview ? <AdminDashboard /> : <EmployeeDashboard />}

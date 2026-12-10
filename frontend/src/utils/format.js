@@ -13,11 +13,12 @@ export function formatNumber(value, lang, options) {
 
 const asDate = (value) => (value instanceof Date ? value : new Date(value))
 
-/** An instant, shown in the company time zone. */
-export function formatDateTime(value, lang) {
+// `timeZone` is the zone of the record being shown (sessionZone(session)); without one, the configured business zone.
+/** An instant, shown in a time zone. */
+export function formatDateTime(value, lang, timeZone = COMPANY_TIMEZONE) {
   if (!value) return '—'
   return new Intl.DateTimeFormat(intlLocale(lang), {
-    timeZone: COMPANY_TIMEZONE,
+    timeZone,
     year: 'numeric',
     month: 'short',
     day: 'numeric',
@@ -26,18 +27,18 @@ export function formatDateTime(value, lang) {
   }).format(asDate(value))
 }
 
-export function formatTime(value, lang) {
+export function formatTime(value, lang, timeZone = COMPANY_TIMEZONE) {
   if (!value) return '—'
   return new Intl.DateTimeFormat(intlLocale(lang), {
-    timeZone: COMPANY_TIMEZONE,
+    timeZone,
     hour: '2-digit',
     minute: '2-digit',
   }).format(asDate(value))
 }
 
-export function formatDate(value, lang, options = { year: 'numeric', month: 'short', day: 'numeric' }) {
+export function formatDate(value, lang, options = { year: 'numeric', month: 'short', day: 'numeric' }, timeZone = COMPANY_TIMEZONE) {
   if (!value) return '—'
-  return new Intl.DateTimeFormat(intlLocale(lang), { timeZone: COMPANY_TIMEZONE, ...options }).format(asDate(value))
+  return new Intl.DateTimeFormat(intlLocale(lang), { timeZone, ...options }).format(asDate(value))
 }
 
 /** A calendar day (YYYY-MM-DD) with no time zone shift. */

@@ -1,85 +1,85 @@
 # Implementation report
 
-Scope: the HRMS frontend in `frontend/`, integrated with the existing, unmodified backend in `backend/`.
+Scope: the HRMS frontend in `frontend/`, integrated with the completed backend (multi-Organization, four roles, attendance snapshots, Phases 1-5).
+The first version of this frontend was built against the original single-company, three-role backend; **Phase 6** aligned it with the real API.
+The backend was **not changed** in Phase 6 (`git diff -- backend` is empty). Every contract mismatch found is in
+[`API-INTEGRATION.md`](API-INTEGRATION.md#contract-mismatches-found-in-phase-6-the-frontend-was-written-for-the-old-backend-the-backend-was-not-changed).
 
 ## 1. Implemented modules
 
 | Module | What is there |
 |---|---|
-| **Authentication** | Sign-in (show/hide password, validation, loading, rate-limit countdown from `Retry-After`), sign-out (revokes all sessions server-side), session restore on reload, expiry handling, cross-tab sign-out, protected routes, **forced password change** (`mustChangePassword`), **forgot / reset password** (link or typed reset code). |
-| **Dashboard** | Role-aware. ADMIN/MANAGER: users, active/inactive, units, present today, checked in now, check-ins for the last 7 days, active users by role, who is working now, own check-in card. EMPLOYEE: own check-in card, hours/days/average/sessions for 7 days, hours-per-day chart, own unit, recent sessions. Every chart has a table view. |
-| **Users** | List with debounced search, role / status / unit filters, pagination (state in the URL); details page with attendance history; create, edit (name, e-mail, role, unit, status), reset password, deactivate / reactivate with confirmation. Self-edit restrictions from the backend are reflected (own role/status locked, no self-deactivation). |
-| **Organization** | Searchable, collapsible hierarchy; unit details (parent, sub-units, direct members, counts); create, add sub-unit, rename / move (cycle-proof parent choices), delete with confirmation and the "not empty" rule explained. |
-| **Attendance** | My attendance: live check-in/out card, date-range filter with presets, totals, history. Team attendance (ADMIN/MANAGER): date range, employee search picker, totals, history, and the ADMIN **check-out correction** with mandatory reason. Auto-closed and corrected sessions are flagged. |
-| **Profile & Settings** | Edit own name, change password (signs out, as the backend revokes the session), language, theme (light / dark / system), session expiry, company time zone. |
-| **Shell & system** | Collapsible sidebar, mobile drawer, topbar with breadcrumb, language, theme and user menu; role-aware navigation; 403 / 404 / crash / offline states; toasts; skeletons; confirmation dialogs (no `alert` / `confirm`). |
-| **i18n** | English and Arabic (about 400 strings each), full RTL, bundled fonts, translated validation and error messages (mapped from the backend's error `code`). |
+| **Authentication** | Sign-in, sign-out (revokes all sessions server-side), session restore, expiry, cross-tab sign-out, protected routes, **forced password change**, forgot / reset password, rate-limit countdown. An ended session (401) drops every cached query. |
+| **Roles and navigation** | SUPER_ADMIN, ADMIN, MANAGER, EMPLOYEE. Navigation and route guards follow `utils/permissions.js`; the backend remains the authority and every 401/403/404 has a state. |
+| **Organizations** (SUPER_ADMIN) | List (search, status), create with its **first unit and first administrator in one request**, rename, deactivate / re-activate (the backend's refusals are shown as they are), details page with its administrators and links scoped to it. Inactive Organizations are marked wherever a SUPER_ADMIN looks at them. |
+| **Org structure** | Hierarchy tree, unit details, create / rename / move, **deactivate** (never delete). A SUPER_ADMIN chooses the Organization first. Deactivation is blocked only by *active* sub-units and *active* accounts, with the exact counts; inactive former employees do not block it. Managers of a unit; assign a manager. |
+| **Users** | List (search, role / status / unit / Organization filters, URL state), details, create (roles offered by actor, unit required for MANAGER / EMPLOYEE, none for ADMIN, Organization for a SUPER_ADMIN's ADMIN), edit (name, e-mail, MANAGER <-> EMPLOYEE), reset password, deactivate / re-activate (asks for an active unit when the old one was deactivated). An ADMIN is offered nothing to do to another administrator. |
+| **Transfers and manager assignments** | Dedicated flows (`POST /users/:id/transfer`, `PUT /managers/:id/assignment`), `changed: false` reported as "nothing changed", empty reason left out, histories with when / from -> to / by / why, first placement and unknown actors shown honestly. The edit form never sends a unit. |
+| **Attendance** | Check-in / out for MANAGER and EMPLOYEE only; one session per work date (the card says the day is recorded); history with the unit **recorded at check-in** (or "Not recorded"), the session's own time zone, auto-closed and corrected markers; team view with Organization filter; correction dialog for SUPER_ADMIN / ADMIN (reason required, time read in the session's zone, every backend refusal explained). |
+| **Dashboard** | Role-aware: system-wide for a SUPER_ADMIN (with an Organizations figure), company-wide for an ADMIN, team for a MANAGER, personal for an EMPLOYEE. No check-in card for an ADMIN or SUPER_ADMIN. |
+| **Profile, Settings, shell, i18n** | As before; Arabic and English (548 / 556 strings; Arabic has the extra plural forms), full RTL. |
 
 ## 2. Backend APIs integrated
 
-All 20 documented endpoints are used, with the exact contracts (details in [`API-INTEGRATION.md`](API-INTEGRATION.md)):
-`POST /auth/login`, `GET /auth/me`, `POST /auth/logout`, `POST /auth/forgot-password`, `POST /auth/reset-password`;
-`GET|POST /users`, `GET|PATCH|DELETE /users/:id`; `GET /org-units/tree`, `POST /org-units`, `GET|PATCH|DELETE /org-units/:id`;
-`POST /attendance/check-in`, `POST /attendance/check-out`, `GET /attendance/me`, `GET /attendance`, `PATCH /attendance/:id`.
+29 requests across 7 service files, all matching a route the backend mounts (a script diffed every `api.<method>(path)` of the services against the routers
+mounted in `backend/src/app.js`: **0 without a match**). The one backend route the UI does not call is `DELETE /organizations/:id` (it uses
+`PATCH { isActive }` both ways). Details: [`API-INTEGRATION.md`](API-INTEGRATION.md).
 
 ## 3. Not implemented because the backend does not support it
 
-Nothing below is simulated or mocked; the UI simply does not offer it.
-
 | Requested / expected | Why it is absent |
 |---|---|
-| **Audit log page** | The `AuditLog` table is written on every sensitive change, but **no route exposes it** (`app.js` mounts only auth, users, org-units, attendance). Needs a read-only `GET /api/audit-logs` (ADMIN) with filters. |
-| Notifications, global search | No endpoint exists. |
-| Dashboard statistics endpoint | None exists, so figures are derived from list endpoints (see below). A single `GET /api/dashboard` would replace the ~15 requests a load makes today. |
-| Token refresh | The backend issues one JWT with no refresh token: the session ends at `TOKEN_TTL_SECONDS` (1 h by default). |
-| Password reset e-mails | The endpoints work, but `MAIL_TRANSPORT=none` and no provider is connected, so no link is delivered until an operator connects one (the UI is ready). |
-| Hard-deleting users, editing a check-in, reopening a session | Backend only deactivates users and only corrects the check-out. |
-| Filter attendance by unit or "open now"; sort users | Not supported by the list endpoints. |
-| Self-service e-mail change | Backend allows `email` for ADMIN only. |
+| **Audit log page** | No route reads the `AuditLog` (it is only written). So the UI cannot show *who corrected what and why*; it shows `correctedAt` on a session and the `actorId` / `reason` / `effectiveAt` of the transfer and assignment histories. Needs a read-only audit endpoint, which this phase does not add. |
+| Name of one's own Organization (ADMIN, MANAGER, EMPLOYEE) | `/auth/me` and the login answer omit it and `/organizations` is SUPER_ADMIN only. |
+| Listing or reading deactivated units | Every route hides them; history rows still name them. The UI says "Inactive or unavailable unit" and invents nothing. |
+| The business time zone | The API does not publish it (`SystemConfiguration.businessTimeZone`). Sessions carry their own zone; `VITE_COMPANY_TIMEZONE` only drives the default "today". |
+| Granting / removing the ADMIN role by editing an account | The backend allows it with a coupled unit change; not offered (an administrator is created, or deactivated). |
+| Notifications, global search, statistics endpoint, token refresh, password-reset e-mails, hard deletes | As before: no endpoint / no mail provider. |
 
-Backend observations (reported, not fixed): `/auth/me` returns no name or e-mail; user and attendance rows carry unit ids but no unit
-names; `409 CONFLICT` is used both for "e-mail already taken" and for concurrent-edit conflicts, so the user form assumes the
-former; the CORS configuration does not expose `Retry-After` / `x-request-id` (see README, Deploying).
+Backend observations (reported, not fixed): the reasons of a check-in `403` differ only by message (mapped from the exact English strings in
+`features/attendance/errors.js`); login cannot tell a deactivated Organization from a wrong password; history rows carry only `actorId`;
+`ipAddress` and the proxy-trust setting of the audit log were left alone, as instructed.
 
 ## 4. Known frontend limitations
 
-- **Derived figures are bounded.** Summaries read at most 500 attendance rows per range (5 pages of 100); beyond that the UI shows
-  `≥` / a "partial data" note instead of a wrong exact number. "Checked in now" looks at sessions of yesterday and today.
-- **Time zone** must be set in `VITE_COMPANY_TIMEZONE` to match the backend (the API does not publish it). Default `UTC`.
+- Derived figures are bounded (at most 500 attendance rows per range; `≥` / "partial data" beyond that); the dashboard still issues many small
+  requests because there is no statistics endpoint.
+- "Today" in a date filter and the "already recorded today" hint use `VITE_COMPANY_TIMEZONE`; if it differs from the installation's zone a default
+  range or the hint can be off by a day. The record itself is never affected: each session is shown in its own zone and the backend decides.
+- Names of the actor of a history row cost one `GET /users/:id` each (cached); an actor the viewer cannot read is shown as "Not available".
 - The token is in `localStorage` (no refresh token exists to pair with a cookie); see README for the trade-off.
-- Native date inputs follow the operating system's date format.
-- The dashboard issues ~15 small requests per load (cached 30 s) because of the missing statistics endpoint.
-- **No automated test suite is committed.** Verification was a scripted browser run against the real API (below); those scripts are
-  not part of the repository.
-- Main JS chunk is 716 kB (228 kB gzip); the charts library loads only with the dashboard (433 kB, 123 kB gzip).
+- Main JS chunk 721 kB (the charts library loads only with the dashboard).
 
-## 5. Build and verification results
+## 5. Verification results (Phase 6, all observed)
 
-- `npm run build`: succeeds. `npm run lint` (React hooks rules): **0 errors, 0 warnings**.
-- Translation check: 355 keys used in code, **0 missing** in `en.json` and `ar.json` (Arabic has 8 extra keys: the additional plural forms Arabic needs).
-- Browser verification against the running backend (Chrome, real API, seeded admin plus created manager and employee accounts):
-  - Sign-in, wrong credentials, validation, sign-out, token revoked after password change, invalid/expired token → "session ended",
-    cross-tab sign-out, forced password change (redirect lock, wrong temporary password, success), forgot/reset password pages.
-  - Users: create (+ weak password, duplicate e-mail → 409), search + filters in the URL, edit, reset password, deactivate, reactivate,
-    self-row restrictions, details page. Organization: create, duplicate name (409), sub-unit, rename, parent choices exclude own
-    subtree, delete via confirmation, delete blocked while occupied. Attendance: check-in, live timer, check-out, team list, correction
-    (success, overlap error, client-side validation), date range ordering.
-  - Roles: EMPLOYEE (no Users / Team attendance, route guards, backend 403 shown as "access denied", own-unit view) and MANAGER
-    (scoped lists, no write actions anywhere).
-  - Failure simulation: 429 with `Retry-After`, connection refused, gateway 503, mid-session 401 / 403 / `PASSWORD_CHANGE_REQUIRED`.
-  - Layout: 7 routes × (desktop, tablet, phone) × (English, Arabic) × (light, dark): `dir` switches, the sidebar moves to the right
-    in Arabic, **no horizontal overflow anywhere**, tables become cards on phones, the drawer closes on navigation.
-- Test data created through the UI/API carried a `QA` prefix. Org units were deleted afterwards; users cannot be deleted by this API,
-  so **6 `QA …` users remain, deactivated**, plus a few short admin attendance sessions (one corrected, visible in the audit table).
+- `npm run lint`: **0 errors, 0 warnings**. `npm run build`: succeeds (3275 modules).
+- `npm test` (Vitest + Testing Library): **12 files, 212 tests, all pass.** The suite did not exist before; it adds the harness itself (a fake HTTP backend under the
+  app's real axios client, so the real interceptors, routes, hooks and pages run) and a regression baseline on the pre-Phase-6 behavior. No existing test
+  was removed or weakened (there were none).
+- **Mutation check of the tests: 21 deliberate breakages of the UI's rules, 21 caught** (an ADMIN allowed to check in, Organizations open to an ADMIN, a generic unit
+  update instead of a transfer, an empty reason sent, deactivation blocked by inactive accounts, the current unit shown for an unrecorded session, a second
+  check-in offered, times in the wrong zone, the work date re-read in the browser's zone, the correction reason optional, a MANAGER offered corrections, an
+  unguarded `/organizations` route, stale data kept after a 403, an ADMIN naming an Organization, a root unit without its Organization, an unscoped tree cache,
+  and others). Every mutated file was restored and hash-verified.
+- Translation coverage: **508 keys** used in the code (including keys built at run time), 0 missing in either language; Arabic keeps every placeholder.
+- **Real browser, real backend** (installed Chrome driven by playwright-core, through Vite, against the real Express app with all migrations and the restricted
+  application role on a disposable schema of the disposable test database): **54 steps, 0 failures** across the four roles. Highlights: check-in then the day
+  is recorded and a second session is refused by the backend (`ALREADY_RECORDED_FOR_DATE`); the history shows "Not recorded" for a session with no unit and
+  never the current unit; a MANAGER does not receive the no-unit session while an ADMIN does; correction saved with the snapshot intact; transfer, role change
+  and manager assignment through the dedicated endpoints, each with its history row and actor; a unit with active members blocked and one with only a former
+  employee deactivated; another Organization's account, unit and session unreachable (404 / 403); a SUPER_ADMIN creating an Organization whose first
+  administrator is forced to change the password; per-Organization trees; deactivating an Organization ends its administrator's session on their next request
+  and blocks sign-in while history stays reviewable; re-activation restores it; Arabic switches to RTL; no horizontal overflow at 390 px on four pages.
+  The only API responses of 400 or more were the deliberate refusals (no 5xx); the only console errors were the browser's own lines for those responses
+  (no page errors, no React warnings).
+- Not exercised in a browser: the forgot / reset password pages (unchanged; mail is not configured), the 429 countdown (covered by a test), and every
+  combination of language x theme x viewport (RTL and a phone width were checked).
 
-## 6. Backend protection
+## 6. What was and was not touched
 
-- Every file I wrote is under `frontend/` (and a scratch folder outside the repository for test scripts). I did not edit, create,
-  delete, install, migrate or seed anything in `backend/`; the only interaction was starting `node src/server.js` and calling its HTTP
-  API as the frontend does. I stopped that process afterwards.
-- While I worked, the repository was reorganised by its owner: commit `0ff4ed9 "create folder Backend"` (04:02) moved the backend into
-  `backend/` and includes four small hardening edits (`server.js` startup errors, `errorHandler.js`, `toAppError.js`, `logger.js`).
-  Those are not mine; they do not change the HTTP contract this frontend relies on (the new mapping returns `503 SERVICE_UNAVAILABLE`,
-  a code already handled).
-- Final check: outside `frontend/`, the working tree is identical to commit `0ff4ed9`; the only untracked path is `frontend/`.
-  Nothing in `frontend/` has been committed.
+- Only `frontend/` changed (`git diff -- backend` is empty; nothing under `backend/` was edited, installed, migrated or seeded). Dev dependencies were
+  added for the tests (`vitest`, `jsdom`, `@testing-library/react`, `@testing-library/user-event`, `@testing-library/jest-dom`); nothing else.
+- The real `hr_system` database was never connected to by the application, the tests or the browser runs. The runs used the backend's own test harness on a
+  disposable schema of `hr_test`; it and its temporary roles were removed afterwards (a first run that was killed hard left one schema and one role,
+  which were dropped explicitly), and `hr_system` was re-read at the end: still 5 migrations, identical fingerprints.
+- Nothing was committed, stashed or reset.

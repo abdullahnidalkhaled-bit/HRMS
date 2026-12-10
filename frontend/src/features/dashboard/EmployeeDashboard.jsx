@@ -14,7 +14,7 @@ import { AttendanceStatusCard } from '@/features/attendance/components/Attendanc
 import { SessionsTable } from '@/features/attendance/components/SessionsTable'
 import { useMyAttendance, useMyAttendanceAll } from '@/features/attendance/hooks'
 import { hoursPerDay, summarizeSessions } from '@/features/attendance/utils'
-import { useOrgUnit } from '@/features/org-units/hooks'
+import { useOrgUnit, useUnitDirectory } from '@/features/org-units/hooks'
 import { addDays, eachDay, todayYmd } from '@/utils/dates'
 import { getErrorMessage } from '@/utils/errors'
 import { formatDuration, formatNumber, formatYmd } from '@/utils/format'
@@ -33,6 +33,7 @@ export default function EmployeeDashboard() {
   const week = useMyAttendanceAll(range)
   const recent = useMyAttendance({ page: 1, limit: 5 })
   const unit = useOrgUnit(user.orgUnitId, { enabled: Boolean(user.orgUnitId) })
+  const units = useUnitDirectory() // names of the units the recent sessions were recorded in (only the ones this user can see)
 
   const sessions = week.data?.items ?? []
   const summary = summarizeSessions(sessions)
@@ -156,6 +157,7 @@ export default function EmployeeDashboard() {
             sessions={recent.data?.data}
             loading={recent.isLoading}
             skeletonRows={3}
+            unitsById={units.byId}
             empty={<EmptyState compact title={t('attendance.emptyTitle')} description={t('attendance.emptyMine')} />}
           />
         )}

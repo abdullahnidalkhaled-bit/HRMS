@@ -23,6 +23,7 @@ export function ConfirmDialog({
   confirmLabel,
   destructive = false,
   loading = false,
+  confirmDisabled = false,
   onConfirm,
   children,
 }) {
@@ -37,7 +38,7 @@ export function ConfirmDialog({
         {children}
         <AlertDialogFooter>
           <AlertDialogCancel disabled={loading}>{t('common.cancel')}</AlertDialogCancel>
-          <Button variant={destructive ? 'destructive' : 'default'} onClick={onConfirm} disabled={loading}>
+          <Button variant={destructive ? 'destructive' : 'default'} onClick={onConfirm} disabled={loading || confirmDisabled}>
             {loading && <Loader2 className="size-4 animate-spin" aria-hidden="true" />}
             {confirmLabel ?? t('common.confirm')}
           </Button>

@@ -1,6 +1,6 @@
 import { useMemo } from 'react'
 import { Link } from 'react-router-dom'
-import { ArrowRight, Building2, CalendarCheck, UserCheck, Users } from 'lucide-react'
+import { ArrowRight, Building, Building2, CalendarCheck, UserCheck, Users } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import { ChartCard, ChartTable } from '@/components/charts/ChartParts'
 import { ColumnChart } from '@/components/charts/ColumnChart'
@@ -13,24 +13,26 @@ import { Skeleton } from '@/components/ui/skeleton'
 import { useLocale } from '@/contexts/LocaleContext'
 import { AttendanceStatusCard } from '@/features/attendance/components/AttendanceStatusCard'
 import { useTeamAttendanceAll, useWeekCheckins } from '@/features/attendance/hooks'
+import { recordedUnit } from '@/features/attendance/utils'
 import { useUnitDirectory } from '@/features/org-units/hooks'
+import { useOrganizations } from '@/features/organizations/hooks'
 import { useUserCount } from '@/features/users/hooks'
 import { usePermissions } from '@/hooks/usePermissions'
-import { addDays, eachDay, todayYmd, workDateOf } from '@/utils/dates'
+import { addDays, eachDay, sessionZone, todayYmd, workDateOf } from '@/utils/dates'
 import { getErrorMessage } from '@/utils/errors'
 import { formatNumber, formatTime, formatYmd } from '@/utils/format'
 
-const ROLES = ['ADMIN', 'MANAGER', 'EMPLOYEE']
-
 /**
- * ADMIN and MANAGER overview. Every figure is computed from real list endpoints (`meta.total` of 1-row pages, the org tree,
- * today's attendance records): the backend has no statistics API. A MANAGER only receives their own tree, so the same
- * numbers describe their team.
+ * SUPER_ADMIN, ADMIN and MANAGER overview. Every figure is computed from real list endpoints (`meta.total` of 1-row pages, the org tree,
+ * today's attendance records): the backend has no statistics API. The scope is the backend's: a SUPER_ADMIN's numbers are the whole
+ * installation's, an ADMIN's their Organization's, a MANAGER's their own tree (their team). Check-in belongs to people who work in a
+ * unit (MANAGER, EMPLOYEE): an ADMIN or SUPER_ADMIN is not shown the card.
  */
 export default function AdminDashboard() {
   const { t } = useTranslation()
   const { lang } = useLocale()
-  const { isAdmin } = usePermissions()
+  const { isAdmin, isSuperAdmin, can } = usePermissions()
+  const roles = isSuperAdmin ? ['SUPER_ADMIN', 'ADMIN', 'MANAGER', 'EMPLOYEE'] : ['ADMIN', 'MANAGER', 'EMPLOYEE']
   const n = (value) => formatNumber(value, lang)
 
   const today = todayYmd()
@@ -39,7 +41,11 @@ export default function AdminDashboard() {
 
   const total = useUserCount({})
   const active = useUserCount({ isActive: true })
-  const roleCounts = [useUserCount({ isActive: true, role: 'ADMIN' }), useUserCount({ isActive: true, role: 'MANAGER' }), useUserCount({ isActive: true, role: 'EMPLOYEE' })]
+  // one hook per possible role (hooks cannot be conditional); the SUPER_ADMIN count is only asked for by a SUPER_ADMIN
+  const superAdmins = useUserCount({ isActive: true, role: 'SUPER_ADMIN' }, { enabled: isSuperAdmin })
+  const roleQueries = { SUPER_ADMIN: superAdmins, ADMIN: useUserCount({ isActive: true, role: 'ADMIN' }), MANAGER: useUserCount({ isActive: true, role: 'MANAGER' }), EMPLOYEE: useUserCount({ isActive: true, role: 'EMPLOYEE' }) }
+  const roleCounts = roles.map((role) => roleQueries[role])
+  const organizations = useOrganizations({ page: 1, limit: 1 }, { enabled: isSuperAdmin })
   const units = useUnitDirectory()
   const recent = useTeamAttendanceAll({ from: yesterday, to: today })
   const week = useWeekCheckins(weekDays)
@@ -55,7 +61,7 @@ export default function AdminDashboard() {
   const trend = weekDays.map((day, i) => ({ day, count: week[i]?.data ?? 0 }))
   const trendLoading = week.some((q) => q.isLoading)
   const trendError = week.find((q) => q.isError)?.error
-  const roleData = ROLES.map((role, i) => ({ role: t(`roles.${role}`), count: roleCounts[i].data ?? 0 }))
+  const roleData = roles.map((role, i) => ({ role: t(`roles.${role}`), count: roleCounts[i].data ?? 0 }))
   const rolesLoading = roleCounts.some((q) => q.isLoading)
   const rolesError = roleCounts.find((q) => q.isError)?.error
 
@@ -66,10 +72,21 @@ export default function AdminDashboard() {
   return (
     <div className="space-y-6">
       {/* ---- key figures ---- */}
-      <section aria-label={t('dashboard.keyFigures')} className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
+      <section aria-label={t('dashboard.keyFigures')} className={`grid gap-4 sm:grid-cols-2 ${isSuperAdmin ? 'xl:grid-cols-5' : 'xl:grid-cols-4'}`}>
+        {isSuperAdmin && (
+          <StatCard
+            icon={Building}
+            tone="navy"
+            label={t('dashboard.organizations')}
+            value={n(organizations.data?.meta.total)}
+            loading={organizations.isLoading}
+            error={organizations.isError ? getErrorMessage(organizations.error) : undefined}
+            to="/organizations"
+          />
+        )}
         <StatCard
           icon={Users}
-          label={isAdmin ? t('dashboard.totalUsers') : t('dashboard.teamMembers')}
+          label={isAdmin || isSuperAdmin ? t('dashboard.totalUsers') : t('dashboard.teamMembers')}
           value={n(total.data)}
           hint={inactive === undefined ? undefined : t('dashboard.activeInactive', { active: n(active.data), inactive: n(inactive) })}
           loading={total.isLoading}
@@ -165,9 +182,9 @@ export default function AdminDashboard() {
 
       {/* ---- me + who is working now ---- */}
       <div className="grid gap-4 lg:grid-cols-3">
-        <AttendanceStatusCard stacked />
+        {can('attendance:record') && <AttendanceStatusCard stacked />}
 
-        <section className="rounded-xl border bg-card p-5 shadow-card lg:col-span-2" aria-labelledby="working-now-title">
+        <section className={`rounded-xl border bg-card p-5 shadow-card ${can('attendance:record') ? 'lg:col-span-2' : 'lg:col-span-3'}`} aria-labelledby="working-now-title">
           <div className="mb-4 flex items-center justify-between gap-3">
             <div>
               <h2 id="working-now-title" className="text-base font-semibold">
@@ -203,11 +220,15 @@ export default function AdminDashboard() {
                       {s.user?.name}
                     </Link>
                     <p className="truncate text-xs text-muted-foreground">
-                      {units.byId.get(s.user?.orgUnitId)?.name ?? t('common.noUnit')}
+                      {/* the unit the session was RECORDED in, never the employee's current one */}
+                      {(() => {
+                        const unit = recordedUnit(s, units.byId)
+                        return unit.kind === 'unit' ? unit.name : t(unit.kind === 'unrecorded' ? 'attendance.unitNotRecorded' : 'common.unitUnavailable')
+                      })()}
                     </p>
                   </div>
                   <p className="text-sm text-muted-foreground">
-                    {t('dashboard.since', { time: formatTime(s.checkInAt, lang) })}
+                    {t('dashboard.since', { time: formatTime(s.checkInAt, lang, sessionZone(s)) })}
                   </p>
                 </li>
               ))}

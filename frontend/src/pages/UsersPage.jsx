@@ -14,8 +14,12 @@ import { Button } from '@/components/ui/button'
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from '@/components/ui/dropdown-menu'
 import { useAuth } from '@/contexts/AuthContext'
 import { useLocale } from '@/contexts/LocaleContext'
+import { UnitName } from '@/features/org-units/components/UnitName'
 import { UnitSelect } from '@/features/org-units/components/UnitSelect'
 import { useUnitDirectory } from '@/features/org-units/hooks'
+import { InactiveOrganizationNotice } from '@/features/organizations/components/InactiveOrganizationNotice'
+import { OrganizationSelect } from '@/features/organizations/components/OrganizationSelect'
+import { useOrganizationScope } from '@/features/organizations/useOrganizationScope'
 import { ResetPasswordDialog } from '@/features/users/components/ResetPasswordDialog'
 import { UserFormDialog } from '@/features/users/components/UserFormDialog'
 import { UserStatusDialog } from '@/features/users/components/UserStatusDialog'
@@ -23,20 +27,25 @@ import { useUsers } from '@/features/users/hooks'
 import { useDebounce } from '@/hooks/useDebounce'
 import { useListParams } from '@/hooks/useListParams'
 import { usePermissions } from '@/hooks/usePermissions'
+import { showsQueryError } from '@/utils/errors'
 import { formatDate, formatNumber } from '@/utils/format'
-import { ROLES } from '@/utils/permissions'
+import { ROLES, canManageAccount } from '@/utils/permissions'
 
-const FILTERS = ['q', 'role', 'status', 'unit']
+const FILTERS = ['q', 'role', 'status', 'unit', 'org']
 
 export default function UsersPage() {
   const { t } = useTranslation()
   const { lang } = useLocale()
   const { user: me } = useAuth()
-  const { can } = usePermissions()
-  const canManage = can('users:manage')
-  const units = useUnitDirectory()
+  const { can, role: myRole, isSuperAdmin } = usePermissions()
+  const canCreate = can('users:create')
 
   const { page, limit, filters, set, clear, hasFilters } = useListParams(FILTERS)
+  // A SUPER_ADMIN belongs to no Organization: they may narrow the list to one. Everybody else gets their own, decided by the backend.
+  const scope = useOrganizationScope(filters.org)
+  const units = useUnitDirectory(scope.organizationId || undefined)
+  const unitFilterEnabled = !isSuperAdmin || Boolean(scope.organizationId) // the mixed tree of every Organization is no list to choose from
+
   const [search, setSearch] = useState(filters.q)
   const debouncedSearch = useDebounce(search)
   useEffect(() => {
@@ -50,7 +59,8 @@ export default function UsersPage() {
     search: filters.q,
     role: filters.role,
     isActive: filters.status === 'active' ? true : filters.status === 'inactive' ? false : undefined,
-    orgUnitId: filters.unit,
+    orgUnitId: unitFilterEnabled ? filters.unit : undefined,
+    organizationId: scope.organizationId || undefined,
   })
 
   const [formState, setFormState] = useState({ open: false, user: null })
@@ -59,6 +69,8 @@ export default function UsersPage() {
 
   const rows = query.data?.data
   const total = query.data?.meta.total
+  // the roles the list can contain: nobody but a SUPER_ADMIN ever sees a SUPER_ADMIN account
+  const filterRoles = ROLES.filter((role) => isSuperAdmin || role !== 'SUPER_ADMIN')
 
   const columns = [
     {
@@ -79,10 +91,20 @@ export default function UsersPage() {
       ),
     },
     { id: 'role', header: t('common.role'), cell: (u) => <RoleBadge role={u.role} /> },
+    isSuperAdmin && {
+      id: 'organization',
+      header: t('users.organization'),
+      cell: (u) =>
+        u.organizationId ? (
+          (scope.directory.byId.get(u.organizationId)?.name ?? <span className="text-muted-foreground">{scope.directory.isLoading ? '…' : t('users.organizationUnavailable')}</span>)
+        ) : (
+          <span className="text-muted-foreground">{t('users.noOrganization')}</span>
+        ),
+    },
     {
       id: 'unit',
       header: t('users.orgUnit'),
-      cell: (u) => units.byId.get(u.orgUnitId)?.name ?? <span className="text-muted-foreground">{u.orgUnitId ? '…' : t('common.noUnit')}</span>,
+      cell: (u) => <UnitName unitId={u.orgUnitId} role={u.role} unitsById={units.byId} loading={units.isLoading} />,
     },
     {
       id: 'status',
@@ -100,48 +122,52 @@ export default function UsersPage() {
       header: <span className="sr-only">{t('common.actions')}</span>,
       mobile: 'actions',
       headerClassName: 'w-12',
-      cell: (u) => (
-        <DropdownMenu>
-          <DropdownMenuTrigger asChild>
-            <Button variant="ghost" size="icon" aria-label={t('users.actionsFor', { name: u.name })}>
-              <MoreHorizontal className="size-4" aria-hidden="true" />
-            </Button>
-          </DropdownMenuTrigger>
-          <DropdownMenuContent align="end" className="min-w-48">
-            <DropdownMenuItem asChild>
-              <Link to={`/users/${u.id}`}>
-                <Eye className="size-4" aria-hidden="true" />
-                {t('common.viewDetails')}
-              </Link>
-            </DropdownMenuItem>
-            {canManage && (
-              <>
-                <DropdownMenuItem onSelect={() => setFormState({ open: true, user: u })}>
-                  <Pencil className="size-4" aria-hidden="true" />
-                  {t('common.edit')}
-                </DropdownMenuItem>
-                {u.id !== me.id && (
-                  <DropdownMenuItem onSelect={() => setResetUser(u)}>
-                    <KeyRound className="size-4" aria-hidden="true" />
-                    {t('users.resetPassword')}
+      cell: (u) => {
+        // The backend decides; these are the actions it would not refuse. An ADMIN cannot touch other administrators (403).
+        const manageable = can('users:manage') && canManageAccount(myRole, u.role)
+        return (
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <Button variant="ghost" size="icon" aria-label={t('users.actionsFor', { name: u.name })}>
+                <MoreHorizontal className="size-4" aria-hidden="true" />
+              </Button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="end" className="min-w-48">
+              <DropdownMenuItem asChild>
+                <Link to={`/users/${u.id}`}>
+                  <Eye className="size-4" aria-hidden="true" />
+                  {t('common.viewDetails')}
+                </Link>
+              </DropdownMenuItem>
+              {manageable && (
+                <>
+                  <DropdownMenuItem onSelect={() => setFormState({ open: true, user: u })}>
+                    <Pencil className="size-4" aria-hidden="true" />
+                    {t('common.edit')}
                   </DropdownMenuItem>
-                )}
-                {u.id !== me.id && (
-                  <>
-                    <DropdownMenuSeparator />
-                    <DropdownMenuItem variant={u.isActive ? 'destructive' : 'default'} onSelect={() => setStatusUser(u)}>
-                      {u.isActive ? <UserX className="size-4" aria-hidden="true" /> : <UserCheck className="size-4" aria-hidden="true" />}
-                      {u.isActive ? t('users.deactivate') : t('users.activate')}
+                  {u.id !== me.id && (
+                    <DropdownMenuItem onSelect={() => setResetUser(u)}>
+                      <KeyRound className="size-4" aria-hidden="true" />
+                      {t('users.resetPassword')}
                     </DropdownMenuItem>
-                  </>
-                )}
-              </>
-            )}
-          </DropdownMenuContent>
-        </DropdownMenu>
-      ),
+                  )}
+                  {u.id !== me.id && (
+                    <>
+                      <DropdownMenuSeparator />
+                      <DropdownMenuItem variant={u.isActive ? 'destructive' : 'default'} onSelect={() => setStatusUser(u)}>
+                        {u.isActive ? <UserX className="size-4" aria-hidden="true" /> : <UserCheck className="size-4" aria-hidden="true" />}
+                        {u.isActive ? t('users.deactivate') : t('users.activate')}
+                      </DropdownMenuItem>
+                    </>
+                  )}
+                </>
+              )}
+            </DropdownMenuContent>
+          </DropdownMenu>
+        )
+      },
     },
-  ]
+  ].filter(Boolean)
 
   const empty = hasFilters ? (
     <EmptyState
@@ -166,7 +192,7 @@ export default function UsersPage() {
       title={t('users.emptyTitle')}
       description={t('users.emptyText')}
       action={
-        canManage && (
+        canCreate && (
           <Button size="sm" onClick={() => setFormState({ open: true, user: null })}>
             <Plus className="size-4" aria-hidden="true" />
             {t('users.add')}
@@ -176,17 +202,15 @@ export default function UsersPage() {
     />
   )
 
+  const subtitle = isSuperAdmin ? 'users.subtitleSuperAdmin' : can('users:manage') ? 'users.subtitleAdmin' : 'users.subtitleManager'
+
   return (
     <>
       <PageHeader
         title={t('users.title')}
-        description={
-          total !== undefined
-            ? `${t(canManage ? 'users.subtitleAdmin' : 'users.subtitleManager')} · ${t('users.count', { count: formatNumber(total, lang) })}`
-            : t(canManage ? 'users.subtitleAdmin' : 'users.subtitleManager')
-        }
+        description={total !== undefined ? `${t(subtitle)} · ${t('users.count', { count: formatNumber(total, lang) })}` : t(subtitle)}
         actions={
-          canManage && (
+          canCreate && (
             <Button onClick={() => setFormState({ open: true, user: null })}>
               <Plus className="size-4" aria-hidden="true" />
               {t('users.add')}
@@ -195,13 +219,28 @@ export default function UsersPage() {
         }
       />
 
+      <InactiveOrganizationNotice organization={scope.organization} />
+
       {/* filters */}
-      <div className="grid gap-3 rounded-xl border bg-card p-4 shadow-card sm:grid-cols-2 lg:grid-cols-[minmax(0,2fr)_repeat(3,minmax(0,1fr))_auto]">
+      <div
+        className={`grid gap-3 rounded-xl border bg-card p-4 shadow-card sm:grid-cols-2 ${
+          isSuperAdmin ? 'lg:grid-cols-[minmax(0,2fr)_repeat(4,minmax(0,1fr))_auto]' : 'lg:grid-cols-[minmax(0,2fr)_repeat(3,minmax(0,1fr))_auto]'
+        }`}
+      >
         <SearchInput value={search} onChange={setSearch} placeholder={t('users.searchPlaceholder')} className="sm:col-span-2 lg:col-span-1" />
+        {isSuperAdmin && (
+          <OrganizationSelect
+            organizations={scope.directory.items}
+            value={scope.organizationId}
+            onChange={(org) => set({ org, unit: '' })}
+            emptyLabel={t('users.allOrganizations')}
+            aria-label={t('users.organization')}
+          />
+        )}
         <SimpleSelect
           value={filters.role}
           onChange={(role) => set({ role })}
-          options={ROLES.map((role) => ({ value: role, label: t(`roles.${role}`) }))}
+          options={filterRoles.map((role) => ({ value: role, label: t(`roles.${role}`) }))}
           emptyLabel={t('users.allRoles')}
           aria-label={t('common.role')}
         />
@@ -216,10 +255,11 @@ export default function UsersPage() {
           aria-label={t('common.status')}
         />
         <UnitSelect
-          units={units.flat}
-          value={filters.unit}
+          units={unitFilterEnabled ? units.flat : []}
+          value={unitFilterEnabled ? filters.unit : ''}
           onChange={(unit) => set({ unit })}
-          emptyLabel={t('users.allUnits')}
+          emptyLabel={isSuperAdmin && !unitFilterEnabled ? t('users.unitNeedsOrganization') : t('users.allUnits')}
+          disabled={!unitFilterEnabled}
           aria-label={t('users.orgUnit')}
         />
         {hasFilters && (
@@ -237,7 +277,7 @@ export default function UsersPage() {
         )}
       </div>
 
-      {query.isError && !query.data ? (
+      {showsQueryError(query) ? (
         <div className="rounded-xl border bg-card shadow-card">
           <ErrorState error={query.error} onRetry={query.refetch} retrying={query.isFetching} />
         </div>
@@ -249,9 +289,9 @@ export default function UsersPage() {
 
       <Pagination meta={query.data?.meta} loading={query.isFetching} onPageChange={(p) => set({ page: p })} onLimitChange={(l) => set({ limit: l })} />
 
-      {canManage && (
+      {can('users:manage') && (
         <>
-          <UserFormDialog key={formState.user?.id ?? 'new'} open={formState.open} user={formState.user} onOpenChange={(open) => setFormState((s) => ({ ...s, open }))} />
+          <UserFormDialog key={formState.user?.id ?? 'new'} open={formState.open} user={formState.user} defaultOrganizationId={scope.organizationId} onOpenChange={(open) => setFormState((s) => ({ ...s, open }))} />
           <ResetPasswordDialog user={resetUser} open={Boolean(resetUser)} onOpenChange={(open) => !open && setResetUser(null)} />
           <UserStatusDialog user={statusUser} open={Boolean(statusUser)} onOpenChange={(open) => !open && setStatusUser(null)} />
         </>

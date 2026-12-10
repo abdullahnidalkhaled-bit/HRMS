@@ -11,16 +11,17 @@ import { cn } from '@/lib/utils'
 
 /**
  * Picks one user by searching the backend (GET /users?search=, max 20 results at a time), so it works for any company size.
- * `value` is a user id (or ''); `onChange` receives the id ('' = cleared). ADMIN and MANAGER only (the endpoint's rule).
+ * `value` is a user id (or ''); `onChange` receives the id ('' = cleared). SUPER_ADMIN, ADMIN and MANAGER only (the endpoint's rule).
+ * `filters` narrows the search with the endpoint's own filters (`role`, `isActive`, `organizationId`, `orgUnitId`).
  */
-export function UserPicker({ value, onChange, placeholder, className }) {
+export function UserPicker({ value, onChange, placeholder, className, filters }) {
   const { t } = useTranslation()
   const [open, setOpen] = useState(false)
   const [term, setTerm] = useState('')
   const debounced = useDebounce(term.trim(), 300)
 
   const selected = useUser(value, { enabled: Boolean(value) })
-  const results = useUsers({ search: debounced, page: 1, limit: 20 }, { enabled: open })
+  const results = useUsers({ ...filters, search: debounced, page: 1, limit: 20 }, { enabled: open })
 
   const choose = (id) => {
     onChange(id)

@@ -8,8 +8,10 @@ import { SessionsTable } from '@/features/attendance/components/SessionsTable'
 import { SummaryTiles } from '@/features/attendance/components/SummaryTiles'
 import { useMyAttendance, useMyAttendanceAll } from '@/features/attendance/hooks'
 import { summarizeSessions } from '@/features/attendance/utils'
+import { useUnitDirectory } from '@/features/org-units/hooks'
 import { useListParams } from '@/hooks/useListParams'
-import { COMPANY_TIMEZONE, addDays, todayYmd } from '@/utils/dates'
+import { addDays, todayYmd } from '@/utils/dates'
+import { showsQueryError } from '@/utils/errors'
 
 export default function MyAttendancePage() {
   const { t } = useTranslation()
@@ -19,6 +21,7 @@ export default function MyAttendancePage() {
   const from = filters.from || addDays(today, -29)
   const to = filters.to || today
 
+  const units = useUnitDirectory() // names of the units the sessions were recorded in (only the ones this user can see)
   const list = useMyAttendance({ from, to, page, limit })
   const all = useMyAttendanceAll({ from, to })
   const summary = summarizeSessions(all.data?.items ?? [])
@@ -31,12 +34,12 @@ export default function MyAttendancePage() {
 
       <div className="space-y-4 rounded-xl border bg-card p-4 shadow-card">
         <DateRangeFilter from={from} to={to} onChange={(range) => set(range)} />
-        <p className="text-xs text-muted-foreground">{t('attendance.timesInZone', { zone: COMPANY_TIMEZONE })}</p>
+        <p className="text-xs text-muted-foreground">{t('attendance.perSessionZoneNote')}</p>
       </div>
 
       <SummaryTiles summary={summary} query={all} />
 
-      {list.isError && !list.data ? (
+      {showsQueryError(list) ? (
         <div className="rounded-xl border bg-card shadow-card">
           <ErrorState error={list.error} onRetry={list.refetch} retrying={list.isFetching} />
         </div>
@@ -45,6 +48,7 @@ export default function MyAttendancePage() {
           <SessionsTable
             sessions={list.data?.data}
             loading={list.isLoading}
+            unitsById={units.byId}
             empty={<EmptyState filtered title={t('attendance.emptyTitle')} description={t('attendance.emptyMineRange')} />}
           />
         </div>

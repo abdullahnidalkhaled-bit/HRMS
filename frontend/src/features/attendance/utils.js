@@ -1,5 +1,20 @@
 import { sessionDuration } from '@/utils/format'
-import { workDateOf } from '@/utils/dates'
+import { isWorkDateToday, workDateOf } from '@/utils/dates'
+
+/**
+ * What the check-in card should offer, from the user's most recent session.
+ *   'open'          a session without a check-out: offer check-out (a forgotten one is closed by the system at the check-out)
+ *   'recordedToday' the last session is closed AND its work date is today: the backend allows ONE session per work date, even after a
+ *                   check-out, so a second check-in would be refused (ALREADY_RECORDED_FOR_DATE). Do not offer it.
+ *   'ready'         no session, or the last one belongs to an earlier day: offer check-in
+ * This only decides what to OFFER. The backend decides: if the hint is wrong (the work date rolled over, the zone changed) the request
+ * is answered 409 and the card says why.
+ */
+export function attendanceState(lastSession, now = new Date()) {
+  if (!lastSession) return 'ready'
+  if (!lastSession.checkOutAt) return 'open'
+  return isWorkDateToday(lastSession, now) ? 'recordedToday' : 'ready'
+}
 
 /**
  * Statistics computed from attendance records (the backend has no statistics endpoint).
@@ -41,4 +56,18 @@ export function hoursPerDay(sessions, days) {
     if (duration !== null && byDay.has(day)) byDay.set(day, byDay.get(day) + duration)
   }
   return days.map((day) => ({ day, hours: Math.round((byDay.get(day) / 3_600_000) * 100) / 100 }))
+}
+
+/**
+ * How to show the unit a session was RECORDED in (`session.orgUnitId`, the snapshot), given the units this user can see.
+ *   { kind: 'unit', name }       a unit that is active and visible
+ *   { kind: 'unavailable' }      a snapshot exists, but the unit is not an active unit this user can see (deactivated, or out of scope):
+ *                                the backend exposes no name for it here, and none is invented
+ *   { kind: 'unrecorded' }       the session has no snapshot (history): the unit was never recorded, and is NEVER replaced by the employee's
+ *                                current unit
+ */
+export function recordedUnit(session, unitsById) {
+  if (!session.orgUnitId) return { kind: 'unrecorded' }
+  const unit = unitsById?.get(session.orgUnitId)
+  return unit ? { kind: 'unit', name: unit.name, path: unit.path } : { kind: 'unavailable' }
 }
