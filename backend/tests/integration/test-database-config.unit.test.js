@@ -6,7 +6,7 @@ const { resolveBaseUrl, resolveRuntimeUrl, sameTarget } = require("../support/db
 
 const url = (text) => new URL(text);
 // resolveBaseUrl(env, applicationTargets): the second argument is what the application itself uses.
-const APPLICATION = [url("postgresql://hr_app:app-secret@127.0.0.1:5433/hr_system"), url("postgresql://postgres:owner-secret@127.0.0.1:5433/hr_system")];
+const APPLICATION = [url("postgresql://hr_app:app-secret@127.0.0.1:5433/hrms-system-db"), url("postgresql://postgres:owner-secret@127.0.0.1:5433/hrms-system-db")];
 
 const resolve = (value, env = {}, applications = APPLICATION) => resolveBaseUrl({ ...(value === undefined ? {} : { TEST_DATABASE_URL: value }), ...env }, applications);
 
@@ -21,7 +21,7 @@ describe("test harness safety rules", () => {
   });
 
   test("the database name must end with _test", () => {
-    assert.throws(() => resolve("postgresql://u:p@127.0.0.1:5433/hr_system"), /must end with "_test" \(got "hr_system"\)/);
+    assert.throws(() => resolve("postgresql://u:p@127.0.0.1:5433/hrms-system-db"), /must end with "_test" \(got "hrms-system-db"\)/);
     assert.throws(() => resolve("postgresql://u:p@127.0.0.1:5433/hr_test_data"), /must end with "_test"/);
     assert.doesNotThrow(() => resolve("postgresql://u:p@127.0.0.1:5433/hr_test"));
   });
@@ -51,7 +51,7 @@ describe("test harness safety rules", () => {
   test("a refusal never prints the URL, and so never the password", () => {
     const secret = "very-secret-password";
     const attempts = [
-      () => resolve(`postgresql://u:${secret}@127.0.0.1:5433/hr_system`),
+      () => resolve(`postgresql://u:${secret}@127.0.0.1:5433/hrms-system-db`),
       () => resolve(`postgresql://u:${secret}@db.example.com:5432/hr_test`),
       () => resolve(`postgresql://u:${secret}@127.0.0.1:5433/hr_test`, {}, [url(`postgresql://u:${secret}@127.0.0.1:5433/hr_test`)]),
       () => resolve(`mysql://u:${secret}@127.0.0.1/x`),
@@ -86,7 +86,7 @@ describe("the application role of the tests (TEST_APP_DATABASE_URL)", () => {
 
   test("another database, port or host than the validated test database is refused (so every rule of TEST_DATABASE_URL holds for it)", () => {
     for (const other of [
-      "postgresql://a:b@127.0.0.1:5433/hr_system",
+      "postgresql://a:b@127.0.0.1:5433/hrms-system-db",
       "postgresql://a:b@127.0.0.1:5433/other_test",
       "postgresql://a:b@127.0.0.1:5434/hr_test",
       "postgresql://a:b@db.example.com:5433/hr_test",
@@ -105,7 +105,7 @@ describe("the application role of the tests (TEST_APP_DATABASE_URL)", () => {
     const secret = "very-secret-app-password";
     for (const attempt of [
       () => runtime(`postgresql://owner:${secret}@127.0.0.1:5433/hr_test`),
-      () => runtime(`postgresql://a:${secret}@127.0.0.1:5433/hr_system`),
+      () => runtime(`postgresql://a:${secret}@127.0.0.1:5433/hrms-system-db`),
       () => runtime(`mysql://a:${secret}@127.0.0.1:5433/hr_test`),
     ]) {
       assert.throws(attempt, (err) => !String(err.message).includes(secret));

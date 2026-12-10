@@ -8,7 +8,7 @@
 -- WHEN: after every `prisma migrate deploy` (a new table is invisible to the application role until this has run: that is
 -- intentional, nothing depends on default privileges), as the migration role (it needs to be able to GRANT and to ALTER ROLE):
 --
---   npx prisma db execute --file prisma/db-roles.sql          # role hr_app, in the database of MIGRATE_DATABASE_URL
+--   npx prisma db execute --schema prisma/schema.prisma --file prisma/db-roles.sql   # role hr_app, in the database of MIGRATE_DATABASE_URL
 --   PGOPTIONS="-c hr.app_role=my_role" psql "$MIGRATE_DATABASE_URL" -v ON_ERROR_STOP=1 -f prisma/db-roles.sql    # another name
 --
 -- The role itself is created ONCE by an administrator, with a password that is never written in a file (README, "Database roles"):

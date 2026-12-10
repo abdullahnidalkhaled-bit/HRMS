@@ -35,10 +35,10 @@ A missing or invalid required value stops the server at startup with a message t
 **Create the database.**
 
 ```bash
-createdb -U postgres hr_system                                  # once, as the PostgreSQL superuser
+createdb -U postgres hrms-system-db                             # once, as the PostgreSQL superuser (in SQL the hyphens need quotes: CREATE DATABASE "hrms-system-db")
 # once: the application role (see "Database roles" below), then, after EVERY migrate deploy:
 npx prisma migrate deploy                                       # the tables, indexes and constraints (as MIGRATE_DATABASE_URL)
-npx prisma db execute --file prisma/db-roles.sql                # the privileges of the application role (as MIGRATE_DATABASE_URL)
+npx prisma db execute --schema prisma/schema.prisma --file prisma/db-roles.sql   # the privileges of the application role (as MIGRATE_DATABASE_URL)
 node prisma/seed.js                                             # LEGACY single-Organization installs only: the first ADMIN, from SEED_ADMIN_EMAIL / SEED_ADMIN_PASSWORD
 npm run bootstrap:super-admin                                   # a NEW installation: the first SUPER_ADMIN, once (see "SUPER_ADMIN bootstrap")
 ```
@@ -984,8 +984,8 @@ superuser: that is a deliberate act of a privileged role, as for the audit trigg
 
 **Before migrating a real database:** take a backup, rehearse on a restored copy
 (`pg_dump -Fc` → create a `*_test` database → `pg_restore` → `prisma migrate deploy` there, then `db-roles.sql`), and only then run
-`npx prisma migrate deploy` and `npx prisma db execute --file prisma/db-roles.sql` on the real one. Migrating `hr_system` is a
-separate, deliberate step: the tests never touch it.
+`npx prisma migrate deploy` and `npx prisma db execute --schema prisma/schema.prisma --file prisma/db-roles.sql` on the real one. Migrating the real
+database (`hrms-system-db`) is a separate, deliberate step: the tests never touch it.
 
 ## Testing
 
