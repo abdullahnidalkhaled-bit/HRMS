@@ -67,7 +67,8 @@ model says otherwise. For another role name: `PGOPTIONS="-c hr.app_role=my_role"
 | Table | Privileges of the application role | Why |
 |---|---|---|
 | `User` | SELECT, INSERT, UPDATE | users are deactivated, never deleted |
-| `OrgUnit` | SELECT, INSERT, UPDATE | units are **deactivated, never deleted**: `DELETE /api/org-units/:id` is an UPDATE of `isActive`. **No DELETE** (withdrawn by the final correction): no runtime operation deletes a unit |
+| `OrgUnit` | SELECT, INSERT, UPDATE **on four columns** | units are **deactivated, never deleted**: `DELETE /api/org-units/:id` is an UPDATE of `isActive`. **No DELETE** (withdrawn by the final correction): no runtime operation deletes a unit. **UPDATE is column-level since Phase 4**: `name`, `parentId`, `isActive`, `updatedAt` (rename, move, deactivate) - the application role can never change a unit's `organizationId`, `id` or `createdAt` (42501), see "A unit never changes Organization" |
+| `EmployeeUnitHistory` | **SELECT, INSERT only** | Phase 4, the employee unit history: append-only exactly like `AuditLog` and `ManagerAssignmentHistory` (privilege rule **and** trigger `EmployeeUnitHistory_append_only`, both SQLSTATE `42501`). The rows are written by a trigger of `"User"` that runs **as the invoker**, which is why the application role needs INSERT |
 | `Organization` | SELECT, INSERT, UPDATE | INSERT: `POST /api/organizations` and the first-run seed. UPDATE (Phase 2): a SUPER_ADMIN renames, deactivates and re-activates Organizations. The unit and administrator triggers need none of it (they take one advisory lock and only read). **Never DELETE**: an Organization is deactivated |
 | `SystemConfiguration` | SELECT | the business time zone: read by the attendance service, compared with every new session by the database; **changed only by the migration role** |
 | `Attendance` | SELECT, INSERT, UPDATE | attendance history is never deleted |
@@ -237,7 +238,8 @@ The table is append-only: a database trigger refuses `UPDATE` and `DELETE` on it
 | change / deactivate / re-activate an ADMIN | **yes** | **no** (403, or 404 for another Organization's) | no | no |
 | change / deactivate a MANAGER or EMPLOYEE | yes, anywhere | yes, in their Organization | no | no |
 | change roles | yes (not to or from SUPER_ADMIN) | MANAGER <-> EMPLOYEE only | no | no |
-| transfer a user to another unit of the same Organization | yes | yes (a user update) | no | no |
+| transfer an EMPLOYEE to another unit of the same Organization (`POST /api/users/:id/transfer`, or a user update) | yes, in any Organization | yes, in their own | no | no |
+| read an employee's transfer history (`GET /api/users/:id/transfers`) | yes, any | their Organization's | **no** | their **own** only |
 | units: create, rename, move, deactivate | any Organization (a root unit names it) | their Organization | no | no |
 | read users | all (or one Organization) | their Organization | their unit subtree | themselves |
 | read the unit tree | all (or one Organization) | their Organization | their subtree | their unit |
@@ -447,12 +449,120 @@ is a clean 400, and no writer, API or not, can leave a cycle behind.
 
 ### Decisions and limits of Phase 3
 
-* "A unit never changes Organization" is enforced by the API (there is no field for it). PostgreSQL refuses a unit whose **parent**, **users** or
-  **history** would end up in another Organization, but it does not forbid the owner to change `OrgUnit.organizationId` itself: the Phase 1
-  acceptance tests do exactly that to prove the integrity checks.
+* "A unit never changes Organization" was enforced by the API only (there is no field for it). **Resolved in Phase 4**: the application role has no UPDATE on
+  that column, and every other role must declare a maintenance operation (see "A unit never changes Organization" below).
 * The baseline row of an existing manager is dated at the migration, not at their real assignment (the real date is unknown).
 * A manager's attendance history for a **former** unit is not available to them, by design; an ADMIN reads it.
-* Employee transfers (history and workflow) are Phase 4; the snapshot of the unit on attendance records is written from Phase 5.
+* Employee transfers (history and workflow) are Phase 4 (below); the snapshot of the unit on attendance records is written from Phase 5.
+
+## Employee transfers and the employee unit history (Phase 4)
+
+### The rules
+
+* An **EMPLOYEE belongs to exactly one Organization and exactly one unit** (`organizationId` and `orgUnitId` of the account). A transfer sets the unit - only
+  to an **active unit of the employee's own Organization**: a request cannot change the Organization (there is no field for it), and a unit of another
+  Organization is refused (a SUPER_ADMIN is told why; for an ADMIN it does not exist).
+* A **SUPER_ADMIN** transfers employees in any Organization (each one within their own); an **ADMIN** within their own; a **MANAGER** and an **EMPLOYEE** never
+  initiate or perform a transfer (403, whoever the employee is). The rules live in `src/utils/permissions.js` (`assertCanTransferEmployee`), nowhere else.
+* Only an **active EMPLOYEE** is transferred (a manager's unit is changed by the manager assignment; an inactive employee is brought back by the ordinary
+  re-activation). Nobody is ever moved implicitly: deactivating a unit never transfers or detaches anyone (it is refused while active users remain).
+* A transfer to the unit the employee is already in is a **no-op**: nothing is written. Nothing is ever physically deleted.
+* The caller cannot supply or override the actor, the moment (the database clock), the Organization or the source unit: the body has `orgUnitId` and an optional
+  `reason`, and any other field is a 400.
+
+### Endpoints
+
+| Method | Path | Who | What |
+|---|---|---|---|
+| POST | `/api/users/:id/transfer` | SUPER_ADMIN, ADMIN | Transfer the employee: `{ "orgUnitId": "<uuid>", "reason": "3-500 characters, optional" }` |
+| GET | `/api/users/:id/transfers` | SUPER_ADMIN, ADMIN, and an EMPLOYEE for their **own** | The employee's transfer history, newest first (`page`, `limit`). A MANAGER has **no** access |
+
+`PATCH /api/users/:id { "orgUnitId": ... }` keeps working as before and is recorded the same way (history row and `EMPLOYEE_TRANSFERRED`, beside its
+`USER_ORG_UNIT_CHANGED`); the dedicated endpoint adds the reason and refuses what is not an employee transfer. `POST` answers `200` with
+`{ changed, userId, orgUnitId, transfer }`: `changed: true` and the new history row, or `changed: false` and `transfer: null` for a no-op. Refusals leave nothing behind:
+
+| Status / code | When |
+|---|---|
+| 400 `INVALID_ORG_UNIT` | the unit does not exist, is deactivated, or (SUPER_ADMIN) belongs to another Organization than the employee's. For an ADMIN another Organization's unit does not exist |
+| 400 `NOT_AN_EMPLOYEE` | the account is a MANAGER, an ADMIN or a SUPER_ADMIN |
+| 409 `EMPLOYEE_INACTIVE` | the employee is deactivated |
+| 403 | a MANAGER or an EMPLOYEE |
+| 404 | an unknown employee, or (ADMIN) an employee of another Organization; the attempt is audited as `EMPLOYEE_TRANSFER_DENIED` |
+
+### The history
+
+`"EmployeeUnitHistory"` records, for every employee: the **employee** (`userId`), the **Organization**, the **source unit** (`fromUnitId`, NULL for a first placement),
+the **destination unit** (`toUnitId`), the **effective moment**, **who made the change** (`actorId`: the `changedBy` of the approved model, named like the same column of
+`AuditLog` and `ManagerAssignmentHistory`), the **reason** (optional) and the creation time. It is a table of its own, **not** the manager assignment history and **not** the audit
+trail. Rules, enforced by PostgreSQL:
+
+* **One row for every real change** of an employee's unit, whichever path made it: `POST /api/users/:id/transfer`, creating an employee (the initial placement),
+  `PATCH /api/users/:id { orgUnitId }`, a script or a manual `UPDATE`. A trigger of `"User"` writes the row **in the same statement**, so a change cannot exist without
+  its row, nor a row without its change. **No row** for a no-op, a rename, a deactivation, a re-activation, a promotion to MANAGER, or a change of an ADMIN or a SUPER_ADMIN.
+* **Nothing is invented.** There is **no baseline**: an employee that existed before Phase 4 has **no row**, and their first row is their first **real** transfer, whose source
+  unit is the one they were provably in just before it (the `OLD` row of the very statement). No earlier transfer, date or unit is made up (Phase 3 wrote a labelled baseline
+  for managers; this history follows the stricter rule).
+* **Spells.** A MANAGER that is demoted to EMPLOYEE starts a new spell as an employee: the row has no source unit (`fromUnitId` NULL) - it is not a transfer the account made as an
+  employee - unless they come back to the unit of their last row, which writes nothing.
+* The application tells the trigger who and why through two **transaction-local** settings (`hr.actor_id`, `hr.transfer_reason`, `set_config(…, true)`): they die with the
+  transaction and never reach another request on a pooled connection. The manager history reads `hr.assignment_reason`: the two never read each other's.
+* **Never overwritten, never deleted**: UPDATE, DELETE and TRUNCATE are refused for everybody, the owner included (SQLSTATE 42501), and the application role has no such privilege.
+  The history stays when the employee is deactivated (the foreign keys are RESTRICT).
+* **Consistent**: a row must describe the employee's **current** unit and belong to an EMPLOYEE; a given source unit must be the destination of the employee's last row (no
+  forks); a row takes effect strictly after the one before (`effectiveAt` is the database clock in UTC, moved forward by a microsecond if the clock stepped back). The employee,
+  the source unit and the destination unit must be in the row's Organization (composite foreign keys). Indexed by employee and moment, by Organization and moment, and by each unit.
+* **Atomic**: the unit, the history row and the audit row are **one transaction**; when any of the three fails, none is kept.
+
+### Audit, Phase 4
+
+| action | when |
+|---|---|
+| `EMPLOYEE_TRANSFERRED` | a transfer (entity `User`, the employee's id; `before` / `after` = `{ orgUnitId }`, and `after.transferId`: the history row; the actor, the Organization, the reason) |
+| `EMPLOYEE_UNIT_ASSIGNED` | a first placement as an employee (creation, or a demoted manager): `before.orgUnitId` is null |
+| `EMPLOYEE_TRANSFER_DENIED` | the policy refused a transfer (another Organization's employee or unit, somebody who is not an administrator); `reason` = the rule. Nothing of the request is stored |
+
+No row holds a password, a token or a secret; the audit table is still append-only.
+
+### Concurrency
+
+The operation takes its locks in the order of every operation that puts an account into a unit: the **destination unit** first (`FOR SHARE`, paired with the lock a deactivation takes on a unit,
+so a transfer into a unit and its deactivation exclude each other), then the **employee's row** (`FOR NO KEY UPDATE`; the guard of the history takes the same lock before it reads the
+employee's last row, so one employee's history is written one change at a time). Two transfers of one employee at the same moment are applied one after the other, each from the unit
+the first left them in; the history has no fork and its last row is the employee's real unit. The source unit is not locked (leaving a unit needs nothing from it).
+
+### What a transfer does to what people see
+
+A manager's view is computed from the **current** hierarchy and the employee's **current** unit on every request (nothing is cached, nothing is in the token): at the moment of the transfer the
+old manager stops seeing the employee and the new one starts, with the same tokens. **Historical attendance is different**: a session is visible to a manager when the unit recorded on it
+(the snapshot, which a transfer never alters) is in their current subtree - so the sessions of an employee stay with the unit they were recorded in and do not follow them to the new manager.
+A session with no snapshot (every row written before the snapshots start, with Phase 5) is judged by where its employee is **now**: an interim rule, **not** a historical snapshot, which Phase 5 replaces.
+
+### A unit never changes Organization
+
+The API never could (a unit update has no `organizationId`). Since Phase 4 the database does not allow it either, in two layers (migration `orgunit_organization_immutable`):
+
+1. **Privilege**: the application role has UPDATE on four columns of `"OrgUnit"` (`name`, `parentId`, `isActive`, `updatedAt`) and no other - `organizationId` is refused with 42501 whatever the statement, and no declaration helps it.
+2. **Trigger** `OrgUnit_organization_is_immutable`: for **every other role, the owner included**, a change of `organizationId` is refused (23514) unless the transaction declares a **maintenance operation**.
+
+The maintenance operation is for a database administrator repairing data (a restore, a merge of two installations), never for the application (no code of `src/` makes the declaration; a test checks it):
+
+```sql
+BEGIN;
+SET LOCAL hr.allow_unit_organization_change = 'on';   -- only this transaction
+UPDATE "OrgUnit" SET "organizationId" = '<the other Organization>' WHERE "id" = '<the unit>';
+COMMIT;
+```
+
+The declaration lifts **only** that check. The composite foreign keys still refuse a unit that has children, users, sessions or any history row (the history of an employee or a manager keeps its units where they are),
+the "an Organization keeps a unit" triggers and the name indexes still apply, so only an unreferenced, unneeded unit can really be moved. (`ALTER TABLE ... DISABLE TRIGGER` stays possible for the owner, as for every trigger of this project: it is DDL, not an operation.)
+
+### Decisions and limits of Phase 4
+
+* `changedBy` of the approved model is stored as `actorId` (the name of the same column in `AuditLog` and `ManagerAssignmentHistory`); `from` / `to` are `fromUnitId` / `toUnitId`.
+* An **EMPLOYEE may read their own** transfer history (the rule says only "no access to other Employees'"); a **MANAGER has none**, as no policy grants it. Both are one line of `assertCanReadTransfers`.
+* If an owner changes an employee's unit while the recording trigger is switched off, the next transfer of that employee is **refused** by the guard (`EmployeeUnitHistory_continuous`) rather than recorded wrongly: restore the unit, then continue.
+* The first row of an employee that existed before the history has no earlier row to check its source unit against (it is the unit of the account just before the statement); every later row is checked.
+* The test command is `node --test --test-concurrency=6` (Phase 3); Phase 4 did not change it.
 
 ## Rate limiting
 
@@ -587,7 +697,9 @@ composite same-organization foreign keys (`OrgUnit_parent_same_organization_fkey
 output: it would remove those objects. (Checked on a scratch schema with all 11 migrations applied.) With the Phase 3 migrations the output is
 **eight** statements: the same five, and `DROP CONSTRAINT` for the three composite same-Organization foreign keys of `ManagerAssignmentHistory`
 (`…_manager_same_organization_fkey`, `…_previous_unit_same_organization_fkey`, `…_new_unit_same_organization_fkey`). Nothing else differs
-(checked on a scratch schema with all 22 migrations applied).
+(checked on a scratch schema with all 22 migrations applied). With the Phase 4 migrations it is **eleven**: the same eight, and `DROP CONSTRAINT` for the three composite
+same-Organization foreign keys of `EmployeeUnitHistory` (`…_employee_same_organization_fkey`, `…_from_unit_same_organization_fkey`, `…_to_unit_same_organization_fkey`); nothing else
+differs (checked with all 25 migrations applied).
 
 ### Phase 1: multi-organization foundation (migrations `20261209090000` to `20261209090500`)
 
@@ -649,6 +761,19 @@ They create one table, one trigger that fills it and one trigger that guards the
 | `…orgunit_hierarchy_acyclic` | the trigger `OrgUnit_parent_is_acyclic`: a unit cannot be moved under itself or a descendant, for **any** writer, serialized with the API by the same advisory lock (`71540210`). The migration first checks the data: if a cycle already exists it **stops with a count** and changes nothing |
 
 Recovery notes are in each file. A cycle that already exists is repaired by the operator (set one `parentId` of the cycle to NULL), then `migrate deploy` is run again.
+
+### Phase 4: employee transfers (migrations `20261212100000` to `20261212100200`)
+
+Three further forward-only migrations; none of the twenty-two before them was touched (the executable SQL of these three is sealed by a test too). They create one table, one trigger that fills it, and
+close the Organization-integrity gap of Phase 3. Nothing existing is dropped, replaced or rewritten, and **no row is written**.
+
+| Migration | What it does |
+|---|---|
+| `…employee_unit_history` | the table `"EmployeeUnitHistory"` (employee, Organization, source unit, destination unit, effective moment, actor, reason, creation time) with its indexes (employee + moment, Organization + moment, each unit), CHECKs (source ≠ destination, reason 1-500 characters), **composite same-Organization foreign keys**, the **append-only trigger** (UPDATE and DELETE refused for everybody, 42501) and the **guard trigger** (a row must describe the employee's *current* unit, not fork the chain, and take effect strictly later, 23514). Grants SELECT, INSERT to `hr_app` if it exists |
+| `…employee_unit_recording` | the trigger `User_record_employee_unit`, which writes the history row in the same statement as every real change of an employee's unit, for **every** writer. **No baseline row**: the employees that exist have none |
+| `…orgunit_organization_immutable` | the trigger `OrgUnit_organization_is_immutable` (a unit never changes Organization unless a maintenance operation declares it) and, for `hr_app` if it exists, UPDATE on `"OrgUnit"` **on four columns instead of the table** |
+
+`prisma/db-roles.sql` was updated in step (`EmployeeUnitHistory` and the column-level UPDATE): run it after `migrate deploy`, as always. Recovery notes are in each file.
 
 ### Organizational units are deactivated, never deleted
 
@@ -808,6 +933,10 @@ diagnostics. PostgreSQL 18 is not tested and not claimed.
 | Phase 3: the manager assignment history through the API (every path that records, no-ops, the timeline, deactivation, immutability) | `tests/managers/manager-assignment-history…` |
 | Phase 3: what a manager sees (subtree, reassignment and moves at once, historical attendance by snapshot) | `tests/managers/manager-visibility…` |
 | Phase 3: units (audit rows, Organization isolation, moves, retrieval, concurrent moves / creates / deactivations) | `tests/org-units/unit-hierarchy-rules…` |
+| Phase 4: employee transfers (rules, refusals that leave nothing behind, who may, one transaction with the history and the audit row, concurrent transfers, deactivations and a burst without deadlock) | `tests/employees/employee-transfer.integration.test.js` |
+| Phase 4: the employee unit history through the API (every path that records, no baseline, spells, the timeline and who reads it, retention, separation from the manager history) | `tests/employees/employee-transfer-history…` |
+| Phase 4: what a transfer does to what managers see (the old manager loses, the new one gains, historical attendance by snapshot) | `tests/employees/employee-transfer-visibility…` |
+| Phase 4: PostgreSQL's own guarantees for the employee history, and a unit that never changes Organization (privilege layer, trigger layer, the maintenance declaration) | `tests/database/employee-unit-history…`, `tests/database/orgunit-organization-immutable…` |
 | Phase 3: PostgreSQL's own guarantees (history append-only, consistent, same Organization, recorded for every writer, races; no cycle can be written by anybody) | `tests/database/manager-assignment-history…`, `tests/database/unit-hierarchy-integrity…` |
 
 ## Endpoints
@@ -835,6 +964,8 @@ All routes except the public ones below require `Authorization: Bearer <token>`.
 | GET | /api/org-units/:id/managers | SUPER_ADMIN, ADMIN, MANAGER (own subtree) | The managers of a unit (Phase 3, see [Units, managers and the manager assignment history](#units-managers-and-the-manager-assignment-history-phase-3)) |
 | PUT | /api/managers/:id/assignment | SUPER_ADMIN, ADMIN | Assign a manager to a unit, `{ orgUnitId, reason? }`; one history row and one audit row for a real change, none for a no-op |
 | GET | /api/managers/:id/assignments | SUPER_ADMIN, ADMIN | The manager's assignment history, newest first (`page`, `limit`) |
+| POST | /api/users/:id/transfer | SUPER_ADMIN, ADMIN | Transfer an EMPLOYEE to another active unit of their Organization, `{ orgUnitId, reason? }` (Phase 4, see [Employee transfers](#employee-transfers-and-the-employee-unit-history-phase-4)); one history row and one audit row for a real change, none for a no-op |
+| GET | /api/users/:id/transfers | SUPER_ADMIN, ADMIN, EMPLOYEE (own) | The employee's transfer history, newest first (`page`, `limit`) |
 | POST | /api/organizations | SUPER_ADMIN | Create an Organization **with its first unit and its first ADMIN** (`{ name, unitName, admin: { name, email, password } }`) |
 | GET | /api/organizations, /api/organizations/:id | SUPER_ADMIN | List (`isActive`, `search`, `page`, `limit`), read |
 | PATCH | /api/organizations/:id | SUPER_ADMIN | Rename, deactivate or re-activate (`{ name, isActive }`; re-activation needs an active unit) |

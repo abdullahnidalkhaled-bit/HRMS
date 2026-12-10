@@ -76,7 +76,8 @@ describe("Organization integrity is enforced by the database", () => {
     });
 
     test("the Organization of a unit that still has children or users cannot be changed", async () => {
-      const error = await h.failure(h.exec(`UPDATE "OrgUnit" SET "organizationId" = $1 WHERE "id" = $2`, b.organization.id, a.unit.id));
+      // declared as a maintenance operation (Phase 4), so that it is the foreign keys that decide here, as they always did
+      const error = await h.failure(h.exec(`UPDATE "OrgUnit" SET "organizationId" = $1 FROM ${h.MAINTENANCE} WHERE "id" = $2`, b.organization.id, a.unit.id));
       assert.equal(error?.code, "23001", "restrict_violation: the composite foreign keys have ON UPDATE RESTRICT");
     });
   });
@@ -89,7 +90,14 @@ describe("Organization integrity is enforced by the database", () => {
     });
 
     test("the same is refused when an existing user is moved to a unit of another Organization", async () => {
-      await insertUser({ role: "EMPLOYEE", organizationId: a.organization.id, orgUnitId: a.unit.id, email: "mover@hr.test" });
+      // Since Phase 4 an employee created WITH a unit also has a row in EmployeeUnitHistory, whose own same-Organization key would refuse the second change first (and
+      // refuse it just as well). This test is about the key between the user and the unit, so its fixture is created without that row: the trigger is off for the insert only.
+      await h.exec(`ALTER TABLE "User" DISABLE TRIGGER "User_record_employee_unit"`);
+      try {
+        await insertUser({ role: "EMPLOYEE", organizationId: a.organization.id, orgUnitId: a.unit.id, email: "mover@hr.test" });
+      } finally {
+        await h.exec(`ALTER TABLE "User" ENABLE TRIGGER "User_record_employee_unit"`);
+      }
       const error = await h.failure(h.exec(`UPDATE "User" SET "orgUnitId" = $1 WHERE "email" = 'mover@hr.test'`, b.unit.id));
       assert.equal(error?.constraint, "User_unit_same_organization_fkey");
       const error2 = await h.failure(h.exec(`UPDATE "User" SET "organizationId" = $1 WHERE "email" = 'mover@hr.test'`, b.organization.id));

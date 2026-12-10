@@ -37,11 +37,14 @@ function random(seed) {
 describe("lock ordering, N-way concurrency and isolation of the Organization / unit checks", () => {
   let clients; // the application role: one connection pool per concurrent transaction
   let admins; // the integrity role (not a superuser): for updating Organizations, which the application role may not
+  let movers; // Phase 4: six more connections of the integrity role. A unit never changes Organization for the application role (it has no UPDATE on that column: 42501), so the
+  //           transactions that MOVE units - the mechanism of these tests - are the privileged role's; the deactivations and activations stay with the application role
 
   before(async () => {
     await h.start({ app: false });
     clients = Array.from({ length: 6 }, (_, n) => h.runtimeClient(`rt${n}`));
     admins = [await h.integrityClient("integrity0"), await h.integrityClient("integrity1")];
+    movers = await Promise.all(Array.from({ length: 6 }, (_, n) => h.integrityClient(`mover${n}`)));
   });
   after(() => h.stop());
 
@@ -58,7 +61,8 @@ describe("lock ordering, N-way concurrency and isolation of the Organization / u
     return { orgId, unitIds };
   }
   const setUnit = (client, unitId, isActive) => client.$executeRawUnsafe(`UPDATE "OrgUnit" SET "isActive" = $2 WHERE "id" = $1`, unitId, isActive);
-  const move = (client, unitId, orgId) => client.$executeRawUnsafe(`UPDATE "OrgUnit" SET "organizationId" = $2 WHERE "id" = $1`, unitId, orgId);
+  // Phase 4: a unit never changes Organization unless a maintenance operation declares it (h.MAINTENANCE); these tests use the move as the MECHANISM of what they prove
+  const move = (client, unitId, orgId) => client.$executeRawUnsafe(`UPDATE "OrgUnit" SET "organizationId" = $2 FROM ${h.MAINTENANCE} WHERE "id" = $1`, unitId, orgId);
   const setOrganization = (client, orgId, isActive) => client.$executeRawUnsafe(`UPDATE "Organization" SET "isActive" = $2 WHERE "id" = $1`, orgId, isActive);
   const state = (orgIds) =>
     h.sql(
@@ -203,7 +207,7 @@ describe("lock ordering, N-way concurrency and isolation of the Organization / u
               await together.arrive(); // all three moves are made before any commit
             }
           });
-        const results = await Promise.all([run(clients[0], a.unitIds[0], b.orgId), run(clients[1], b.unitIds[0], c.orgId), run(clients[2], c.unitIds[0], a.orgId)]);
+        const results = await Promise.all([run(movers[0], a.unitIds[0], b.orgId), run(movers[1], b.unitIds[0], c.orgId), run(movers[2], c.unitIds[0], a.orgId)]);
         sqlstates.push(...results.filter((r) => !r.ok).map((r) => r.sqlstate));
         assert.deepEqual(results.map((r) => r.ok), [true, true, true], `round ${round}: ${summary(results)}`);
         await assertInvariant([a.orgId, b.orgId, c.orgId], `round ${round}`);
@@ -226,7 +230,7 @@ describe("lock ordering, N-way concurrency and isolation of the Organization / u
         if (round % 2 === 1) plans.forEach((plan) => plan.reverse()); // and the other order of each pair, every second round
         const results = await Promise.all(
           plans.map((plan, n) =>
-            attempt(clients[n], async (tx) => {
+            attempt(movers[n], async (tx) => {
               try {
                 for (const [unitId, orgId] of plan) await move(tx, unitId, orgId);
               } finally {
@@ -258,7 +262,7 @@ describe("lock ordering, N-way concurrency and isolation of the Organization / u
               await together.arrive();
             }
           });
-        const results = await Promise.all([run(clients[0], a.unitIds[0], b.orgId), run(clients[1], a.unitIds[1], c.orgId)]);
+        const results = await Promise.all([run(movers[0], a.unitIds[0], b.orgId), run(movers[1], a.unitIds[1], c.orgId)]);
         for (const r of results.filter((x) => !x.ok)) sqlstates.add(r.sqlstate);
         assert.equal(results.filter((r) => r.ok).length, 1, `round ${round}: ${summary(results)}`);
         await assertInvariant([a.orgId, b.orgId, c.orgId], `round ${round}`);
@@ -274,10 +278,10 @@ describe("lock ordering, N-way concurrency and isolation of the Organization / u
       const a = await organization({ units: [true, true] });
       const b = await organization({ units: [true, true] });
       const result = await holdAndRace(
-        { client: clients[0], work: (tx) => move(tx, a.unitIds[0], b.orgId) }, // A: a1 leaves
+        { client: movers[0], work: (tx) => move(tx, a.unitIds[0], b.orgId) }, // A: a1 leaves
         [
           { client: clients[1], work: (tx) => setUnit(tx, a.unitIds[1], false) }, // A: a2 deactivated -> would empty A of active units
-          { client: clients[2], work: (tx) => move(tx, b.unitIds[0], a.orgId) }, // A gains b1
+          { client: movers[2], work: (tx) => move(tx, b.unitIds[0], a.orgId) }, // A gains b1
         ],
         { expectBlocked: 2 },
       );
@@ -311,7 +315,7 @@ describe("lock ordering, N-way concurrency and isolation of the Organization / u
             reactivated ||= kind === "reactivate";
             const unitId = own[n];
             const orgId = pick(orgIds);
-            const client = kind === "reactivate" ? admins[0] : clients[n];
+            const client = kind === "reactivate" ? admins[0] : kind === "move" ? movers[n] : clients[n];
             return attempt(client, async (tx) => {
               try {
                 if (kind === "deactivate") await setUnit(tx, unitId, false);
@@ -372,7 +376,7 @@ describe("lock ordering, N-way concurrency and isolation of the Organization / u
           step(admins[0], (tx) => setOrganization(tx, orgId, true)),
           step(clients[1], (tx) => setUnit(tx, unitIds[0], false)),
           step(clients[2], (tx) => setUnit(tx, unitIds[1], true)),
-          step(clients[3], (tx) => move(tx, unitIds[2], target.orgId)), // a row of its own: an inactive unit of the same Organization
+          step(movers[3], (tx) => move(tx, unitIds[2], target.orgId)), // a row of its own: an inactive unit of the same Organization
         ]);
         for (const r of results.filter((x) => !x.ok)) aborts.set(r.sqlstate, (aborts.get(r.sqlstate) ?? 0) + 1);
         await assertInvariant([orgId, target.orgId], `round ${round} (${summary(results)})`);

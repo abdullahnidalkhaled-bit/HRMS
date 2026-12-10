@@ -23,7 +23,8 @@ const { describeError } = require("./safeError");
 //   2. a DENY pattern: even a listed field is dropped if its name looks like a secret.
 // Passwords, hashes, tokens and reset tokens therefore cannot be written, whatever a caller passes in.
 const ALLOWED_FIELDS = {
-  User: ["name", "email", "role", "isActive", "orgUnitId", "mustChangePassword", "passwordChanged", "sessionsRevoked"],
+  // transferId: the EmployeeUnitHistory row an EMPLOYEE_TRANSFERRED / EMPLOYEE_UNIT_ASSIGNED event points at (Phase 4)
+  User: ["name", "email", "role", "isActive", "orgUnitId", "mustChangePassword", "passwordChanged", "sessionsRevoked", "transferId"],
   Organization: ["name", "isActive", "sessionsRevoked"],
   ManagerAssignment: ["unitId"], // the unit a MANAGER was put into (after) and taken out of (before): ManagerAssignmentHistory has the full row
   OrgUnit: ["name", "parentId", "isActive"], // isActive: a unit is deactivated, never deleted (ORG_UNIT_DEACTIVATED)

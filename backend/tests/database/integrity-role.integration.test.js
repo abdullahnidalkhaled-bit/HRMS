@@ -48,7 +48,8 @@ describe("database integrity, proven with a privileged NON-superuser role", () =
   const setUnit = (unitId, isActive) => integrity.$executeRawUnsafe(`UPDATE "OrgUnit" SET "isActive" = $2 WHERE "id" = $1`, unitId, isActive);
   const deleteUnit = (unitId) => integrity.$executeRawUnsafe(`DELETE FROM "OrgUnit" WHERE "id" = $1`, unitId);
   const setOrganization = (orgId, isActive) => integrity.$executeRawUnsafe(`UPDATE "Organization" SET "isActive" = $2 WHERE "id" = $1`, orgId, isActive);
-  const moveUnit = (unitId, orgId) => integrity.$executeRawUnsafe(`UPDATE "OrgUnit" SET "organizationId" = $2 WHERE "id" = $1`, unitId, orgId);
+  // Phase 4: a unit never changes Organization unless a maintenance operation declares it (h.MAINTENANCE); these tests use the move as the MECHANISM of what they prove
+  const moveUnit = (unitId, orgId) => integrity.$executeRawUnsafe(`UPDATE "OrgUnit" SET "organizationId" = $2 FROM ${h.MAINTENANCE} WHERE "id" = $1`, unitId, orgId);
 
   describe("the role itself", () => {
     test("is NOT a superuser and has no role attribute; it may write and DELETE, and it may not do what only an owner may", async () => {

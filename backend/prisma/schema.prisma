@@ -27,6 +27,7 @@ model Organization {
   attendances Attendance[]
   auditLogs   AuditLog[]
   managerAssignments ManagerAssignmentHistory[]
+  employeeTransfers  EmployeeUnitHistory[]
   createdAt   DateTime     @default(now())
   updatedAt   DateTime     @updatedAt
 }
@@ -45,6 +46,8 @@ model OrgUnit {
   // the managers that were put into this unit / taken out of it (Phase 3); the unit and its history are never deleted
   assignmentsInto ManagerAssignmentHistory[] @relation("ManagerAssignmentNewUnit")
   assignmentsFrom ManagerAssignmentHistory[] @relation("ManagerAssignmentPreviousUnit")
+  transfersInto   EmployeeUnitHistory[]      @relation("EmployeeTransferToUnit")
+  transfersFrom   EmployeeUnitHistory[]      @relation("EmployeeTransferFromUnit")
   // Units are DEACTIVATED, never deleted: DELETE /api/org-units/:id sets this to false, and to every endpoint of the API a
   // deactivated unit is gone. The application role has no DELETE privilege on this table. The database refuses to deactivate, delete
   // or move the last ACTIVE unit of an active Organization. Employees are never moved automatically: a unit with ACTIVE users or
@@ -82,6 +85,8 @@ model User {
   // The timeline of the unit of a MANAGER (Phase 3), and the assignments this user made as an administrator.
   managerAssignments  ManagerAssignmentHistory[] @relation("ManagerAssignmentManager")
   assignmentsMade     ManagerAssignmentHistory[] @relation("ManagerAssignmentActor")
+  unitHistory         EmployeeUnitHistory[]      @relation("EmployeeTransferEmployee")
+  transfersMade       EmployeeUnitHistory[]      @relation("EmployeeTransferActor")
   // Raised by every security-sensitive change (password change or reset, role change, deactivation, logout).
   // A token carries the version it was issued with, so raising it revokes every older token at once.
   tokenVersion        Int                  @default(0)
@@ -205,6 +210,32 @@ model ManagerAssignmentHistory {
 // CHECK and the primary key keep it so; a trigger refuses to delete it). The application role can only READ it: the migration role
 // changes it, with an UPDATE (README, "Time zone and clock"). The trigger "Attendance_work_date_consistency" compares every new
 // attendance session with it. The attendance service reads the zone from here too; COMPANY_TIMEZONE is no longer used.
+// The timeline of an EMPLOYEE's unit (Phase 4): a first placement (fromUnitId NULL) and every real transfer. Separate from ManagerAssignmentHistory and from AuditLog.
+// PostgreSQL writes the rows (trigger "User_record_employee_unit", in the statement that changes the account); nothing here is ever updated or deleted. There is NO
+// row for an employee that existed before the history: their earlier placements were never recorded, and are not invented.
+model EmployeeUnitHistory {
+  id             String       @id @default(uuid())
+  userId         String
+  user           User         @relation("EmployeeTransferEmployee", fields: [userId], references: [id], onDelete: Restrict)
+  organizationId String
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  fromUnitId     String? // NULL for the first placement as an employee; otherwise the unit the employee was in
+  fromUnit       OrgUnit?     @relation("EmployeeTransferFromUnit", fields: [fromUnitId], references: [id], onDelete: Restrict)
+  toUnitId       String
+  toUnit         OrgUnit      @relation("EmployeeTransferToUnit", fields: [toUnitId], references: [id], onDelete: Restrict)
+  // The database clock (UTC), strictly increasing per employee.
+  effectiveAt    DateTime     @db.Timestamp(6)
+  actorId        String? // who made the change; NULL for a fixture or a writer that set none
+  actor          User?        @relation("EmployeeTransferActor", fields: [actorId], references: [id], onDelete: Restrict)
+  reason         String?
+  createdAt      DateTime     @default(now())
+
+  @@unique([userId, effectiveAt])
+  @@index([organizationId, effectiveAt(sort: Desc)])
+  @@index([toUnitId])
+  @@index([fromUnitId])
+}
+
 model SystemConfiguration {
   id               Int      @id @default(1)
   businessTimeZone String // an IANA zone name known to PostgreSQL; the trigger "SystemConfiguration_guard" checks it
@@ -254,6 +285,15 @@ model SystemConfiguration {
 //   manager_assignment_recording          "User_record_manager_assignment"          trigger: PostgreSQL writes the row when a MANAGER's unit really changes
 //                                         (+ one baseline row for each manager that existed)
 //   orgunit_hierarchy_acyclic             "OrgUnit_parent_is_acyclic"               trigger: no unit under itself or a descendant, serialized by the hierarchy lock
+//   Phase 4 (employee transfers):
+//   employee_unit_history                 "EmployeeUnitHistory_*_same_organization_fkey"  composite FKs: employee, source and destination unit in the row's Organization
+//                                         "EmployeeUnitHistory_unit_changed_check", "..._reason_check"   CHECKs
+//                                         "EmployeeUnitHistory_append_only", "..._guard"  triggers: never updated or deleted; a row is the employee's CURRENT unit,
+//                                                                                  continuous with the last row, strictly later
+//   employee_unit_recording               "User_record_employee_unit"               trigger: PostgreSQL writes the row when an EMPLOYEE's unit really changes
+//                                         (no baseline: earlier placements are not invented)
+//   orgunit_organization_immutable        "OrgUnit_organization_is_immutable"       trigger: a unit never changes Organization unless a maintenance operation declares it;
+//                                         + the application role's UPDATE on "OrgUnit" is column-level (name, parentId, isActive, updatedAt)
 //
 // `prisma migrate diff` against this schema therefore lists these objects as "to be dropped": that output is expected and must
 // never be turned into a migration (see README, "Database migrations").

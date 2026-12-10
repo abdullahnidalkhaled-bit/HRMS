@@ -31,6 +31,7 @@ const [ACTIVE_UNIT, WORK_DATE, PRIVILEGES, TIME_ZONE, GATE] = [
 const NAMES_AMONG_ACTIVE = "20261209140000_orgunit_names_among_active_units";
 const ORGANIZATION_PRIVILEGE = "20261210100000_organization_management_privilege";
 const LAST_PRIVILEGED = "20261210100100_last_privileged_account_protection";
+const [EMP_HISTORY, EMP_RECORDING, IMMUTABLE] = ["20261212100000_employee_unit_history", "20261212100100_employee_unit_recording", "20261212100200_orgunit_organization_immutable"]; // Phase 4
 const [HISTORY, RECORDING, ACYCLIC] = ["20261211100000_manager_assignment_history", "20261211100100_manager_assignment_recording", "20261211100200_orgunit_hierarchy_acyclic"];
 
 const PRISMA_CLI = path.join(h.ROOT, "node_modules", "prisma", "build", "index.js");
@@ -303,7 +304,55 @@ describe("the Phase 1 migrations fail closed on data that breaks a new rule", ()
     assert.equal((await h.failure(h.exec(`UPDATE "OrgUnit" SET "parentId" = $2 WHERE "id" = $1`, root, child)))?.code, "23514");
   });
 
-  test("16. the real deploy completes: every migration of the project is recorded as applied, in order", async () => {
+  test("16. Phase 4, the employee unit history: it is created empty, no row of any other table is read for a change or changed", async () => {
+    const fingerprint = async () => (await h.sql(`SELECT md5(string_agg(t::text, '|' ORDER BY t."id")) AS h FROM "User" t`))[0].h;
+    const before = await fingerprint();
+    assert.deepEqual(h.ctx.staged.through(EMP_HISTORY), [EMP_HISTORY]);
+    assert.equal(await tableExists("EmployeeUnitHistory"), true);
+    assert.equal((await h.sql(`SELECT count(*)::int AS n FROM "EmployeeUnitHistory"`))[0].n, 0);
+    assert.equal(await fingerprint(), before, "no user was touched");
+    for (const name of ["EmployeeUnitHistory_append_only", "EmployeeUnitHistory_guard"]) assert.equal(await triggerExists(name), true, name);
+    assert.equal(await constraintExists("EmployeeUnitHistory_to_unit_same_organization_fkey"), true);
+  });
+
+  test("17. Phase 4, the recording trigger: NO baseline - an existing employee gets no row, nothing is invented - and the first real transfer records the unit they were really in", async () => {
+    const [{ id: unitA, organizationId: orgId }] = await h.sql(`SELECT "id", "organizationId" FROM "OrgUnit" ORDER BY "createdAt" LIMIT 1`);
+    const unitB = crypto.randomUUID();
+    await h.exec(`INSERT INTO "OrgUnit" ("id", "name", "organizationId", "updatedAt") VALUES ($1, 'Second unit of the employee test', $2, now())`, unitB, orgId);
+    const employee = crypto.randomUUID();
+    await h.exec(
+      `INSERT INTO "User" ("id", "name", "email", "passwordHash", "role", "organizationId", "orgUnitId", "updatedAt") VALUES ($1, 'Existing employee', 'existing.employee@hr.test', 'x', 'EMPLOYEE', $2, $3, now())`,
+      employee,
+      orgId,
+      unitA,
+    );
+    const accounts = async () => (await h.sql(`SELECT md5(string_agg(t::text, '|' ORDER BY t."id")) AS h FROM "User" t`))[0].h;
+    const before = await accounts();
+    assert.deepEqual(h.ctx.staged.through(EMP_RECORDING), [EMP_RECORDING]);
+    assert.equal(await accounts(), before, "no account was changed");
+    assert.equal((await h.sql(`SELECT count(*)::int AS n FROM "EmployeeUnitHistory"`))[0].n, 0, "no baseline for the employees that exist");
+    assert.equal(await triggerExists("User_record_employee_unit"), true);
+
+    await h.exec(`UPDATE "User" SET "orgUnitId" = $2 WHERE "id" = $1`, employee, unitB);
+    const rows = await h.sql(`SELECT "fromUnitId", "toUnitId", "actorId", "reason" FROM "EmployeeUnitHistory" WHERE "userId" = $1`, employee);
+    assert.deepEqual(rows.map((r) => ({ ...r })), [{ fromUnitId: unitA, toUnitId: unitB, actorId: null, reason: null }]);
+  });
+
+  test("18. Phase 4, a unit can no longer change Organization without a declared maintenance operation: the trigger is added, no row is changed, the application-role grant is conditional", async () => {
+    const units = async () => (await h.sql(`SELECT md5(string_agg(t::text, '|' ORDER BY t."id")) AS h FROM "OrgUnit" t`))[0].h;
+    const before = await units();
+    assert.equal(await triggerExists("OrgUnit_organization_is_immutable"), false);
+    assert.deepEqual(h.ctx.staged.through(IMMUTABLE), [IMMUTABLE]);
+    assert.equal(await units(), before, "no unit was touched");
+    assert.equal(await triggerExists("OrgUnit_organization_is_immutable"), true);
+    const [unit] = await h.sql(`SELECT "id" FROM "OrgUnit" ORDER BY "createdAt" LIMIT 1`);
+    // the trigger answers before any foreign key is asked, so the target does not even have to exist
+    const refused = await h.failure(h.exec(`UPDATE "OrgUnit" SET "organizationId" = 'another-organization' WHERE "id" = $1`, unit.id));
+    assert.equal(refused?.code, "23514");
+    assert.match(refused.message, /Organization of an organizational unit cannot be changed/);
+  });
+
+  test("19. the real deploy completes: every migration of the project is recorded as applied, in order", async () => {
     assert.deepEqual(h.ctx.staged.through(h.migrationNames().at(-1)), [], "nothing is left to apply");
     const recorded = await h.sql("SELECT migration_name FROM _prisma_migrations WHERE finished_at IS NOT NULL ORDER BY started_at");
     assert.deepEqual(recorded.map((r) => r.migration_name), h.migrationNames());

@@ -184,7 +184,7 @@ describe("audit trail (Phase 2)", () => {
       assert.ok(!/"(password|passwordHash|currentPassword|token|tokenHash|secret)"/i.test(all), "not even a field with such a name");
       for (const row of await h.ctx.prisma.auditLog.findMany()) {
         for (const side of [row.before, row.after]) {
-          for (const key of Object.keys(side ?? {})) assert.ok(["name", "email", "role", "isActive", "orgUnitId", "mustChangePassword", "passwordChanged", "sessionsRevoked", "parentId", "checkInAt", "checkOutAt", "autoClosed", "correctedAt"].includes(key), `unexpected field "${key}" in ${row.action}`);
+          for (const key of Object.keys(side ?? {})) assert.ok(["name", "email", "role", "isActive", "orgUnitId", "mustChangePassword", "passwordChanged", "sessionsRevoked", "transferId", "parentId", "checkInAt", "checkOutAt", "autoClosed", "correctedAt"].includes(key), `unexpected field "${key}" in ${row.action}`);
         }
       }
     });

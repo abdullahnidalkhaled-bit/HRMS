@@ -370,6 +370,8 @@ async function provisionIntegrityRole() {
     await tx.$executeRawUnsafe(`GRANT SELECT, INSERT, UPDATE, DELETE ON "Organization", "OrgUnit", "User" TO "${role}"`);
     // Phase 3: a change of a MANAGER's unit makes PostgreSQL record the assignment, as the invoker: so this role may add to the history (never change or remove a row)
     await tx.$executeRawUnsafe(`GRANT SELECT, INSERT ON "ManagerAssignmentHistory" TO "${role}"`);
+    // Phase 4: the same for an EMPLOYEE's unit (the employee unit history)
+    await tx.$executeRawUnsafe(`GRANT SELECT, INSERT ON "EmployeeUnitHistory" TO "${role}"`);
   });
   ctx.integrityRole = role; // it exists only now that the transaction committed
   const url = new URL(ctx.baseDatabaseUrl);
@@ -659,6 +661,7 @@ async function snapshot({ ignoreDenials = false } = {}) {
     units: await prisma.orgUnit.findMany({ orderBy: { id: "asc" } }),
     attendance: await prisma.attendance.findMany({ orderBy: { id: "asc" } }),
     managerHistory: await prisma.managerAssignmentHistory.findMany({ orderBy: { id: "asc" } }), // Phase 3: a refused request leaves no history row either
+    employeeHistory: await prisma.employeeUnitHistory.findMany({ orderBy: { id: "asc" } }), // Phase 4: nor a transfer row
     audit: await prisma.auditLog.findMany({
       where: ignoreDenials ? { NOT: { action: { endsWith: "_DENIED" } } } : undefined,
       orderBy: { id: "asc" },
@@ -666,8 +669,15 @@ async function snapshot({ ignoreDenials = false } = {}) {
   });
 }
 
+// Phase 4: a unit never changes Organization unless a MAINTENANCE operation declares it (migration orgunit_organization_immutable). The tests that DO move a unit between
+// Organizations - as the mechanism with which they exercise the minimum-unit checks - declare it in the same statement, so that the declaration dies with it:
+//   UPDATE "OrgUnit" SET "organizationId" = $2 FROM ${h.MAINTENANCE} WHERE "id" = $1
+// (the sub-select is evaluated before the first row is updated; its only column is set_config's result, which clashes with no column of OrgUnit).
+const MAINTENANCE = "(SELECT set_config('hr.allow_unit_organization_change', 'on', true)) AS maintenance";
+
 module.exports = {
   ROOT,
+  MAINTENANCE,
   ctx,
   HOUR,
   JWT_SECRET,

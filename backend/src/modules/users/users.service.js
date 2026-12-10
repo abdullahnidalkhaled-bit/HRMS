@@ -6,6 +6,7 @@ const { getVisibleUnitIds } = require("../../utils/orgTree");
 const permissions = require("../../utils/permissions");
 const { loadOrgUnit, unitForAccount, assertUnitActive } = require("../../utils/orgUnitAccess");
 const managerAssignments = require("../../utils/managerAssignments");
+const employeeTransfers = require("../../utils/employeeTransfers");
 const { toPrisma, buildMeta } = require("../../utils/pagination");
 
 // passwordHash is never selected unless explicitly needed.
@@ -160,6 +161,8 @@ async function createUser(actor, data) {
     if (unit) await assertUnitActive(tx, unit.id); // the early check above read a snapshot; this one is made under the unit's lock
     // A new MANAGER is a manager assignment: PostgreSQL records it (initial assignment) in the statement below; the transaction says who did it.
     if (data.role === permissions.MANAGER) await managerAssignments.setAssignmentContext(tx, actor.id, null);
+    // A new EMPLOYEE is an initial placement in a unit (Phase 4): the same, for the employee unit history.
+    if (data.role === permissions.EMPLOYEE) await employeeTransfers.setTransferContext(tx, actor.id, null);
     const user = await tx.user.create({
       data: {
         ...rest,
@@ -179,6 +182,7 @@ async function createUser(actor, data) {
       after: user,
     });
     if (user.role === permissions.MANAGER) await managerAssignments.auditNewAssignment(tx, user.id, null);
+    if (user.role === permissions.EMPLOYEE) await employeeTransfers.auditNewTransfer(tx, user.id, null);
     return publicUser(actor, user);
   });
 }
@@ -357,9 +361,19 @@ async function applyUserChange(actor, id, update, isSelf, recheck) {
       previousAssignment = await managerAssignments.latestAssignment(tx, id);
     }
 
+    // An EMPLOYEE whose unit changes - a transfer through this endpoint, an account given the role of EMPLOYEE (a demoted manager) - is recorded the same way, in
+    // the employee unit history (Phase 4; the dedicated endpoint POST /api/users/:id/transfer does the same with a reason).
+    const tracksTransfer = state.role === permissions.EMPLOYEE && state.orgUnitId && (update.role !== undefined || update.orgUnitId !== undefined);
+    let previousTransfer = null;
+    if (tracksTransfer) {
+      await employeeTransfers.setTransferContext(tx, actor.id, null);
+      previousTransfer = await employeeTransfers.latestTransfer(tx, id);
+    }
+
     const updated = await tx.user.update({ where: { id }, data, select: INTERNAL_SELECT });
 
     if (tracksAssignment) await managerAssignments.auditNewAssignment(tx, id, previousAssignment?.id ?? null);
+    if (tracksTransfer) await employeeTransfers.auditNewTransfer(tx, id, previousTransfer?.id ?? null);
     for (const action of auditActions(target, update, isSelf)) {
       await audit.record(tx, {
         action,

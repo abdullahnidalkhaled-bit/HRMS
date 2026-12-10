@@ -119,6 +119,29 @@ function assertCanAssignManager(actor, target) {
   }
 }
 
+// Who may move an EMPLOYEE to another unit of their Organization (Phase 4): a SUPER_ADMIN in any Organization, an ADMIN in their own - the employee of another
+// Organization does not exist for them (404) - and nobody else: a MANAGER or an EMPLOYEE never initiates or performs a transfer (the route refuses them; this is
+// the same rule for a caller that gets past it). Which accounts CAN be transferred (only active EMPLOYEEs) and which units are valid are not authorization: the
+// service decides them. A refusal is a decision of the policy: the caller audits it.
+function assertCanTransferEmployee(actor, target) {
+  if (!isAdministrator(actor)) {
+    throw deny(403, "FORBIDDEN", "You are not allowed to transfer employees", "NOT_AN_ADMINISTRATOR");
+  }
+  assertSameOrganization(actor, target.organizationId, "User not found");
+}
+
+// Who may read an employee's TRANSFER HISTORY (Phase 4): a SUPER_ADMIN anyone's, an ADMIN their Organization's (another's does not exist for them), an EMPLOYEE their
+// OWN and nobody else's. A MANAGER none, not even of the people they manage: no policy grants it, so none is assumed. `target` needs its id (and, for an
+// administrator, its organizationId), so a caller who is not an administrator can be refused BEFORE anything about the target is looked up.
+function assertCanReadTransfers(actor, target) {
+  if (isAdministrator(actor)) {
+    assertSameOrganization(actor, target.organizationId, "User not found");
+    return;
+  }
+  if (actor?.role === EMPLOYEE && actor.id === target.id) return;
+  throw new AppError(403, "FORBIDDEN", "You are not allowed to view this transfer history");
+}
+
 module.exports = {
   SUPER_ADMIN,
   ADMIN,
@@ -137,4 +160,6 @@ module.exports = {
   assertCanManageAccount,
   assertCanChangeRole,
   assertCanAssignManager,
+  assertCanTransferEmployee,
+  assertCanReadTransfers,
 };

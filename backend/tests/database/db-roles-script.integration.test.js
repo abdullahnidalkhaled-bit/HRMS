@@ -48,8 +48,9 @@ describe("prisma/db-roles.sql and the privilege statements of the migrations", (
     );
   // role -> table -> [privileges it effectively has]
   async function privilegesOf(role) {
+    // "the role can UPDATE this table" means: on the table or on any column (what the script itself checks, and what a column-level grant of Phase 4 needs)
     const rows = await h.sql(
-      `SELECT c.relname AS "table", p.privilege, has_table_privilege($1, c.oid, p.privilege) AS granted
+      `SELECT c.relname AS "table", p.privilege, (CASE WHEN p.privilege IN ('SELECT', 'INSERT', 'UPDATE', 'REFERENCES') THEN has_any_column_privilege($1, c.oid, p.privilege) ELSE has_table_privilege($1, c.oid, p.privilege) END) AS granted
          FROM pg_class c CROSS JOIN (VALUES ${PRIVILEGES.map((p) => `('${p}')`).join(", ")}) AS p(privilege)
         WHERE c.relnamespace = current_schema()::regnamespace AND c.relkind = 'r'`,
       role,
@@ -62,8 +63,9 @@ describe("prisma/db-roles.sql and the privilege statements of the migrations", (
   const EXPECTED = {
     Attendance: ["INSERT", "SELECT", "UPDATE"],
     AuditLog: ["INSERT", "SELECT"],
+    EmployeeUnitHistory: ["INSERT", "SELECT"], // Phase 4: append-only; PostgreSQL writes the rows, as the invoker
     ManagerAssignmentHistory: ["INSERT", "SELECT"], // Phase 3: append-only; PostgreSQL writes the rows, as the invoker
-    OrgUnit: ["INSERT", "SELECT", "UPDATE"], // units are deactivated, never deleted
+    OrgUnit: ["INSERT", "SELECT", "UPDATE"], // units are deactivated, never deleted; UPDATE on COLUMNS only (Phase 4: see the tests below)
     Organization: ["INSERT", "SELECT", "UPDATE"], // Phase 2: a SUPER_ADMIN renames, deactivates and re-activates Organizations
     PasswordResetToken: ["DELETE", "INSERT", "SELECT", "UPDATE"],
     SystemConfiguration: ["SELECT"],
@@ -202,6 +204,21 @@ describe("prisma/db-roles.sql and the privilege statements of the migrations", (
     });
   });
 
+  describe("the column-level UPDATE of OrgUnit (Phase 4) is verified too", () => {
+    test("a column privilege that arrives through ANOTHER role - one the script's REVOKE cannot take away - is detected by the final check, and the whole run is rolled back", async () => {
+      await withRole(async (role) => {
+        await withRole(async (group) => {
+          await h.exec(`GRANT UPDATE ("organizationId") ON "OrgUnit" TO "${group}"`);
+          await h.exec(`GRANT "${group}" TO "${role}"`);
+          const error = await runScript(role);
+          assert.match(error?.message ?? "", /Privilege check failed: role .* has UPDATE on column "OrgUnit"\."organizationId" \(the model says it must not have it\)/);
+          assert.deepEqual((await privilegesOf(role)).User, [], "the model grants were rolled back with the rest");
+          assert.equal((await h.sql(`SELECT has_column_privilege($1, '"OrgUnit"', 'name', 'UPDATE') AS can`, role))[0].can, false, "and the failed run left the role without the columns it would have been given");
+        });
+      });
+    });
+  });
+
   describe("migration runtime_role_privileges", () => {
     // The migration names the role hr_app; the tests point it at a throw-away role (the same SQL, one word replaced).
     const forRole = (role) => PRIVILEGE_MIGRATION.replaceAll("hr_app", role);
@@ -276,9 +293,50 @@ describe("prisma/db-roles.sql and the privilege statements of the migrations", (
       });
     });
 
+    test("employee_unit_history: SELECT and INSERT on the new table (never UPDATE, DELETE or TRUNCATE), nothing else changes", async () => {
+      await withRole(async (role) => {
+        await h.exec(`GRANT ALL ON "EmployeeUnitHistory" TO "${role}"`); // what a default privilege could have handed over
+        await h.exec(`GRANT SELECT, INSERT, UPDATE, DELETE ON "PasswordResetToken" TO "${role}"`);
+        const block = grantsBlock("20261212100000_employee_unit_history").replaceAll("hr_app", role);
+        assert.equal(await h.failure(h.exec(block)), null);
+        const got = await privilegesOf(role);
+        assert.deepEqual(got.EmployeeUnitHistory, ["INSERT", "SELECT"]);
+        assert.deepEqual(got.PasswordResetToken, ["DELETE", "INSERT", "SELECT", "UPDATE"], "other tables are not touched");
+      });
+    });
+
+    test("orgunit_organization_immutable: the role loses the table-level UPDATE on OrgUnit and keeps UPDATE on exactly name, parentId, isActive and updatedAt", async () => {
+      await withRole(async (role) => {
+        await h.exec(`GRANT SELECT, INSERT, UPDATE ON "OrgUnit" TO "${role}"`); // what it had before
+        const block = grantsBlock("20261212100200_orgunit_organization_immutable").replaceAll("hr_app", role);
+        assert.equal(await h.failure(h.exec(block)), null);
+        assert.deepEqual((await privilegesOf(role)).OrgUnit, ["INSERT", "SELECT", "UPDATE"], "it can still update (some columns)");
+        assert.equal((await h.sql(`SELECT has_table_privilege($1, '"OrgUnit"', 'UPDATE') AS whole`, role))[0].whole, false, "but not the whole table");
+        const columns = await h.sql(`SELECT a.attname AS name FROM pg_attribute a WHERE a.attrelid = '"OrgUnit"'::regclass AND a.attnum > 0 AND NOT a.attisdropped AND has_column_privilege($1, '"OrgUnit"', a.attname, 'UPDATE') ORDER BY 1`, role);
+        assert.deepEqual(columns.map((c) => c.name), ["isActive", "name", "parentId", "updatedAt"]);
+      });
+    });
+
+    test("the script grants the same column-level UPDATE: organizationId, id and createdAt are not updatable, and there is no table-level UPDATE", async () => {
+      await withRole(async (role) => {
+        assert.equal(await runScript(role), null);
+        const columns = await h.sql(`SELECT a.attname AS name FROM pg_attribute a WHERE a.attrelid = '"OrgUnit"'::regclass AND a.attnum > 0 AND NOT a.attisdropped AND has_column_privilege($1, '"OrgUnit"', a.attname, 'UPDATE') ORDER BY 1`, role);
+        assert.deepEqual(columns.map((c) => c.name), ["isActive", "name", "parentId", "updatedAt"]);
+        assert.equal((await h.sql(`SELECT has_table_privilege($1, '"OrgUnit"', 'UPDATE') AS whole`, role))[0].whole, false);
+      });
+    });
+
+    test("a role that has UPDATE on a column the model does not list (given beforehand) is taken back to the model by the script", async () => {
+      await withRole(async (role) => {
+        await h.exec(`GRANT UPDATE ("organizationId") ON "OrgUnit" TO "${role}"`);
+        assert.equal(await runScript(role), null);
+        assert.equal((await h.sql(`SELECT has_column_privilege($1, '"OrgUnit"', 'organizationId', 'UPDATE') AS can`, role))[0].can, false);
+      });
+    });
+
     test("both privilege statements do nothing when the role does not exist", async () => {
       const absent = `hr_it_absent_${crypto.randomBytes(3).toString("hex")}`;
-      for (const name of ["20261209130000_business_time_zone", "20261209130100_organization_check_gate", "20261209140000_orgunit_names_among_active_units", "20261210100000_organization_management_privilege", "20261211100000_manager_assignment_history"]) {
+      for (const name of ["20261209130000_business_time_zone", "20261209130100_organization_check_gate", "20261209140000_orgunit_names_among_active_units", "20261210100000_organization_management_privilege", "20261211100000_manager_assignment_history", "20261212100000_employee_unit_history", "20261212100200_orgunit_organization_immutable"]) {
         assert.equal(await h.failure(h.exec(grantsBlock(name).replaceAll("hr_app", absent))), null, name);
       }
     });

@@ -21,6 +21,7 @@ app.use(ipLimiter); // coarse per-IP guard; the login route has its own layers, 
 app.use(express.json({ limit: '10kb' }));
 
 app.use('/api/auth', require('./modules/auth/auth.routes'));
+app.use('/api/users', require('./modules/employee-transfers/employee-transfers.routes')); // /:id/transfer(s): BEFORE the users router (no router-level middleware: see its routes file)
 app.use('/api/users', require('./modules/users/users.routes'));
 app.use('/api/organizations', require('./modules/organizations/organizations.routes'));
 app.use('/api/managers', require('./modules/manager-assignments/manager-assignments.routes'));

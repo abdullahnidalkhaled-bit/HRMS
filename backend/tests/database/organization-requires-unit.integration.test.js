@@ -110,7 +110,8 @@ describe("an Organization always has at least one unit", () => {
     test("moving the last unit out of its Organization is refused too", async () => {
       const { organization, unit } = await h.createOrganization("Mover source", "Only");
       const other = await h.createOrganization("Mover target", "Other");
-      const error = await h.failure(h.exec(`UPDATE "OrgUnit" SET "organizationId" = $1 WHERE "id" = $2`, other.organization.id, unit.id));
+      // declared as a maintenance operation (Phase 4), so that it is the minimum-unit check that decides here, as it always did
+      const error = await h.failure(h.exec(`UPDATE "OrgUnit" SET "organizationId" = $1 FROM ${h.MAINTENANCE} WHERE "id" = $2`, other.organization.id, unit.id));
       assert.match(error?.message ?? "", LAST_UNIT);
       assert.equal(await unitCount(organization.id), 1);
     });

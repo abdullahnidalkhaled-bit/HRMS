@@ -138,6 +138,34 @@ const MATRIX = [
     expect: adminOnly(200),
   },
 
+  // ---- employees: transfer and its history (Phase 4) -------------------------------------------------------
+  {
+    route: "POST /api/users/:id/transfer",
+    method: "post",
+    path: (w) => `/api/users/${w.peer.id}/transfer`,
+    body: (w) => ({ orgUnitId: w.units.empty.id, reason: "Matrix test transfer" }),
+    expect: adminOnly(200), // a MANAGER or an EMPLOYEE never initiates a transfer, not even of someone in their own unit
+    verify: async (w, res, actor) => {
+      assert.equal((await h.ctx.prisma.user.findUnique({ where: { id: w.peer.id } })).orgUnitId, w.units.empty.id);
+      const [last] = await h.ctx.prisma.employeeUnitHistory.findMany({ where: { userId: w.peer.id }, orderBy: { effectiveAt: "desc" }, take: 1 });
+      assert.deepEqual([last.fromUnitId, last.toUnitId, last.actorId, last.reason], [w.units.sales.id, w.units.empty.id, actor.id, "Matrix test transfer"]);
+      assert.equal(await h.ctx.prisma.auditLog.count({ where: { action: "EMPLOYEE_TRANSFERRED", subjectUserId: w.peer.id } }), 1, "and exactly one audit entry");
+    },
+  },
+  {
+    route: "GET /api/users/:id/transfers (a colleague's)",
+    method: "get",
+    path: (w) => `/api/users/${w.peer.id}/transfers`,
+    expect: adminOnly(200),
+  },
+  {
+    route: "GET /api/users/:id/transfers (their own)",
+    method: "get",
+    path: (w, actor) => `/api/users/${(actor ?? w.employee).id}/transfers`,
+    // an EMPLOYEE reads their own; a MANAGER has no access to any transfer history, their own included (no policy grants it)
+    expect: { anonymous: 401, employee: 200, manager: 403, admin: 200, superAdmin: 200 },
+  },
+
   // ---- attendance -----------------------------------------------------------------------------------------
   {
     route: "POST /api/attendance/check-in",

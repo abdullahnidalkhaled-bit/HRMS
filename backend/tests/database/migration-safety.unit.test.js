@@ -77,6 +77,14 @@ const PHASE_3_EXECUTABLE = {
   "20261211100100_manager_assignment_recording": "330f8f7d6712a6717204c57de13d4a7b3e20814f7b134b8c71ff052b021dfc36",
   "20261211100200_orgunit_hierarchy_acyclic": "d47c85d231893e6338be7d839c123c3c00db098ed10ea4cd7bff62c24f0f31b6",
 };
+// Phase 4 (employee transfers): the employee unit history (no baseline), the trigger that records it, and the immutable Organization of a unit (a trigger and a
+// column-level privilege). Their executable SQL is sealed from here on, like every migration before them: a later change is a NEW migration, never an edit of these.
+const PHASE_4 = ["20261212100000_employee_unit_history", "20261212100100_employee_unit_recording", "20261212100200_orgunit_organization_immutable"];
+const PHASE_4_EXECUTABLE = {
+  "20261212100000_employee_unit_history": "57ac56f288ecd8812f28d16494e526b7345d18405cdb73401bff94003d329729",
+  "20261212100100_employee_unit_recording": "ecc514af979d2b20a23f7eefa9f2aacd603d944332f62dd440d17a688adbaee1",
+  "20261212100200_orgunit_organization_immutable": "894bcd0b6710aeaebcaea8e7640afdfd90506840fa7e644b5b7513c9732590af",
+};
 const PHASE_2_EXECUTABLE = {
   "20261210100000_organization_management_privilege": "16e2025819360531f69aceef09bf557e92e0655a1929cd3443cc89614600040a",
   "20261210100100_last_privileged_account_protection": "28c51180f8b2384091c0675e94c07fa2ead4f00809af448f56b8a970a581dbcf",
@@ -90,14 +98,20 @@ const statements = (sql) => code(sql).replace(/'(?:[^']|'')*'/g, "''");
 const executable = (sql) => code(sql).replace(/\s+/g, " ").trim();
 
 describe("migration files", () => {
-  test("the migrations of the project are exactly the sealed originals, the six Phase 1 migrations, the five remediation migrations, the one of the final correction, the two of Phase 2 and the three of Phase 3", () => {
+  test("the migrations of the project are exactly the sealed originals, the six Phase 1 migrations, the five remediation migrations, the one of the final correction, the two of Phase 2, the three of Phase 3 and the three of Phase 4", () => {
     const names = fs
       .readdirSync(MIGRATIONS, { withFileTypes: true })
       .filter((entry) => entry.isDirectory())
       .map((entry) => entry.name)
       .sort();
-    assert.deepEqual(names, [...Object.keys(SEALED), ...PHASE_1, ...REMEDIATION, ...CORRECTION, ...PHASE_2, ...PHASE_3]);
+    assert.deepEqual(names, [...Object.keys(SEALED), ...PHASE_1, ...REMEDIATION, ...CORRECTION, ...PHASE_2, ...PHASE_3, ...PHASE_4]);
   });
+
+  for (const [name, expected] of Object.entries(PHASE_4_EXECUTABLE)) {
+    test(`the executable SQL of Phase 4 migration ${name} is unchanged (later changes are NEW migrations)`, () => {
+      assert.equal(crypto.createHash("sha256").update(executable(read(name))).digest("hex"), expected, "add a new forward-only migration instead of editing this one");
+    });
+  }
 
   for (const [name, expected] of Object.entries(PHASE_3_EXECUTABLE)) {
     test(`the executable SQL of Phase 3 migration ${name} is unchanged (later changes are NEW migrations)`, () => {
@@ -446,6 +460,98 @@ describe("migration files", () => {
       for (const name of PHASE_3) {
         const sql = read(name);
         assert.match(sql, /^-- Phase 3, migration \d:/, `${name} starts with its purpose`);
+        assert.match(sql, /Recovery:/, `${name} documents how to recover`);
+      }
+    });
+  });
+
+  describe("the Phase 4 migrations: one new table with its guards, one recording trigger with NO baseline, one immutability trigger - and no existing data is changed", () => {
+    const [history, recording, immutable] = PHASE_4;
+
+    test("none of them drops, truncates, deletes, renames or alters anything that exists, switches a trigger off, or replaces a function", () => {
+      for (const name of PHASE_4) {
+        const sql = statements(read(name));
+        for (const [pattern, label] of [
+          [/\bDROP\b/i, "DROP"],
+          [/\bTRUNCATE\b/i, "TRUNCATE"],
+          [/\bDISABLE\s+TRIGGER\b/i, "DISABLE TRIGGER"],
+          [/\bDELETE\s+FROM\b/i, "DELETE FROM"],
+          [/\bUPDATE\s+"/i, "UPDATE of a table"],
+          [/\bRENAME\b/i, "RENAME"],
+          [/\bCREATE\s+OR\s+REPLACE\b/i, "CREATE OR REPLACE (nothing existing is replaced)"],
+          [/\bSECURITY\s+DEFINER\b/i, "SECURITY DEFINER (every trigger of this project runs as the invoker)"],
+        ]) {
+          assert.ok(!pattern.test(sql), `${name} contains ${label}`);
+        }
+        // the only ALTER TABLE is on the table this phase creates (its own foreign keys)
+        for (const m of sql.matchAll(/\bALTER\s+TABLE\s+("?\w+"?)/gi)) assert.equal(m[1], '"EmployeeUnitHistory"', `${name} alters ${m[1]}`);
+      }
+    });
+
+    test("NOTHING is written to the history by a migration: the only INSERT is the trigger's own, inside the function of the recording migration - no baseline, no invented row", () => {
+      for (const name of [history, immutable]) assert.deepEqual([...statements(read(name)).matchAll(/\bINSERT\s+INTO\b/gi)], [], name);
+      const sql = statements(read(recording));
+      assert.equal([...sql.matchAll(/\bINSERT\s+INTO\b/gi)].length, 1);
+      assert.ok(sql.indexOf("CREATE FUNCTION") < sql.indexOf("INSERT INTO"), "the INSERT is inside the function: nothing runs before the trigger exists");
+      assert.ok(!/Baseline/i.test(sql), "no baseline label");
+    });
+
+    test("the history migration creates exactly one table, its indexes and constraints, two triggers on its own table, and a conditional SELECT / INSERT grant", () => {
+      const sql = statements(read(history));
+      assert.deepEqual([...sql.matchAll(/\bCREATE\s+TABLE\s+("?\w+"?)/gi)].map((m) => m[1]), ['"EmployeeUnitHistory"']);
+      assert.deepEqual([...sql.matchAll(/\bCREATE\s+(?:UNIQUE\s+)?INDEX\s+("?\w+"?)\s+ON\s+("?\w+"?)/gi)].map((m) => m[2]), ['"EmployeeUnitHistory"', '"EmployeeUnitHistory"', '"EmployeeUnitHistory"', '"EmployeeUnitHistory"']);
+      assert.deepEqual([...sql.matchAll(/CREATE\s+TRIGGER\s+("?\w+"?)\s+(BEFORE[^;]*?ON\s+"EmployeeUnitHistory")/gi)].map((m) => m[1]), ['"EmployeeUnitHistory_append_only"', '"EmployeeUnitHistory_guard"']);
+      assert.match(sql.replace(/\s+/g, " "), /IF EXISTS \(SELECT 1 FROM pg_roles WHERE rolname = ''\) THEN REVOKE ALL ON "EmployeeUnitHistory" FROM hr_app; GRANT SELECT, INSERT ON "EmployeeUnitHistory" TO hr_app; END IF;/);
+      assert.ok(!/GRANT[^;]*\b(UPDATE|DELETE|TRUNCATE)\b/i.test(sql), "the application role never gets UPDATE, DELETE or TRUNCATE on it");
+    });
+
+    test("the history is append-only for everybody (42501, like the audit table), and every row is checked: current unit, no fork, strictly later, same Organization", () => {
+      const raw = read(history);
+      assert.match(raw, /RAISE EXCEPTION 'EmployeeUnitHistory is append-only: % is not allowed', TG_OP USING ERRCODE = '42501'/);
+      for (const constraint of ["EmployeeUnitHistory_describes_current_unit", "EmployeeUnitHistory_continuous", "EmployeeUnitHistory_in_order"]) assert.ok(raw.includes(constraint), constraint);
+      for (const fk of ["employee_same_organization_fkey", "from_unit_same_organization_fkey", "to_unit_same_organization_fkey"]) assert.ok(raw.includes(`EmployeeUnitHistory_${fk}`), fk);
+      assert.match(code(raw), /CHECK \("fromUnitId" IS DISTINCT FROM "toUnitId"\)/, "a no-op never leaves a row");
+      assert.match(code(raw), /FOR NO KEY UPDATE/, "the guard locks the employee's row before it reads the last one");
+      assert.match(code(raw), /"role" = 'EMPLOYEE'/, "a row is about an EMPLOYEE (a manager's unit has a history of its own)");
+    });
+
+    test("the recording trigger fires AFTER an INSERT or an UPDATE of role / orgUnitId of an account, as the invoker, and writes a row only for an EMPLOYEE whose unit changed", () => {
+      const sql = code(read(recording));
+      assert.match(sql, /CREATE TRIGGER "User_record_employee_unit"\s+AFTER INSERT OR UPDATE OF "role", "orgUnitId" ON "User"\s+FOR EACH ROW/);
+      assert.match(sql, /NEW\."role" <> 'EMPLOYEE' OR NEW\."orgUnitId" IS NULL THEN\s+RETURN NULL/);
+      assert.match(sql, /IF FOUND AND last_unit = NEW\."orgUnitId" THEN\s+RETURN NULL/, "the unit did not change: no row");
+      assert.match(sql, /OLD\."role" = 'EMPLOYEE' AND OLD\."orgUnitId" IS NOT NULL THEN\s+from_unit := OLD\."orgUnitId"/, "the source unit is the one the employee provably was in");
+      assert.match(sql, /nullif\(current_setting\('hr\.actor_id', true\), ''\)/);
+      assert.match(sql, /nullif\(current_setting\('hr\.transfer_reason', true\), ''\)/, "its own reason setting: it never reads the manager history's");
+      assert.match(sql, /moment := last_at \+ interval '1 microsecond'/, "effectiveAt moves strictly forward whatever the clock did");
+      assert.match(sql, /\(clock_timestamp\(\) AT TIME ZONE 'UTC'\)/, "the database clock, in UTC like every timestamp of the project");
+    });
+
+    test("the immutability migration adds one BEFORE UPDATE trigger that refuses a change of organizationId unless a maintenance operation declared itself, and a column-level grant", () => {
+      const raw = read(immutable);
+      const sql = code(raw);
+      assert.match(sql, /CREATE TRIGGER "OrgUnit_organization_is_immutable"\s+BEFORE UPDATE OF "organizationId" ON "OrgUnit"\s+FOR EACH ROW WHEN \(OLD\."organizationId" IS DISTINCT FROM NEW\."organizationId"\)/);
+      assert.match(sql, /current_setting\('hr\.allow_unit_organization_change', true\) = 'on'/);
+      assert.match(sql, /ERRCODE = '23514', CONSTRAINT = 'OrgUnit_organization_is_immutable'/);
+      assert.match(sql.replace(/\s+/g, " "), /REVOKE UPDATE ON "OrgUnit" FROM hr_app; GRANT UPDATE \("name", "parentId", "isActive", "updatedAt"\) ON "OrgUnit" TO hr_app;/);
+      assert.ok(!/GRANT[^;]*"organizationId"/i.test(sql), "the application role is never granted the column");
+    });
+
+    test("no code of the application ever declares the maintenance operation or writes a unit's Organization", () => {
+      const walk = (dir) => fs.readdirSync(dir, { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? walk(path.join(dir, e.name)) : [path.join(dir, e.name)]));
+      for (const file of walk(path.resolve(__dirname, "..", "..", "src")).filter((f) => f.endsWith(".js"))) {
+        const text = fs.readFileSync(file, "utf8");
+        assert.ok(!text.includes("allow_unit_organization_change"), `${file} declares a maintenance operation`);
+      }
+      // the service of the units updates name and parentId only (a unit has no organizationId field to update)
+      const service = fs.readFileSync(path.resolve(__dirname, "..", "..", "src", "modules", "org-units", "org-units.service.js"), "utf8");
+      assert.ok(!/orgUnit\.update\([^)]*organizationId/s.test(service));
+    });
+
+    test("each documents its purpose and its recovery", () => {
+      for (const name of PHASE_4) {
+        const sql = read(name);
+        assert.match(sql, /^-- Phase 4, migration \d:/, `${name} starts with its purpose`);
         assert.match(sql, /Recovery:/, `${name} documents how to recover`);
       }
     });

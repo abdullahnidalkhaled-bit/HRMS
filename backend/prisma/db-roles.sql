@@ -25,8 +25,11 @@
 --
 -- THE MODEL (what the code really does; see src/modules and prisma/seed.js)
 --   "User"                SELECT, INSERT, UPDATE           users are deactivated, never deleted
---   "OrgUnit"             SELECT, INSERT, UPDATE           units are DEACTIVATED, never deleted: DELETE /api/org-units/:id sets
---                                                          "isActive" = false (an UPDATE). No runtime operation deletes a unit.
+--   "OrgUnit"             SELECT, INSERT, UPDATE (columns)  units are DEACTIVATED, never deleted: DELETE /api/org-units/:id sets
+--                                                          "isActive" = false (an UPDATE). No runtime operation deletes a unit. UPDATE is COLUMN-level
+--                                                          (Phase 4): "name", "parentId", "isActive" and "updatedAt" - rename, move, deactivate. The
+--                                                          application role can never change the "organizationId" of a unit (a unit never changes
+--                                                          Organization; migration orgunit_organization_immutable), nor its id.
 --   "Organization"        SELECT, INSERT, UPDATE           INSERT: the first-run seed and POST /api/organizations. UPDATE (Phase 2,
 --                                                          migration organization_management_privilege): a SUPER_ADMIN renames,
 --                                                          deactivates and re-activates Organizations. The "at least one (active)
@@ -41,6 +44,9 @@
 --                                                          "User_record_manager_assignment", as the invoker, so INSERT is needed) and a guard refuses any
 --                                                          row that is not exactly that; no UPDATE, no DELETE, no TRUNCATE (a trigger refuses the first two
 --                                                          for everybody, the privilege all three for this role).
+--   "EmployeeUnitHistory" SELECT, INSERT                   APPEND-ONLY (Phase 4): the timeline of each employee's unit, written by the trigger
+--                                                          "User_record_employee_unit" (as the invoker, so INSERT is needed) and guarded exactly like the
+--                                                          manager history; no UPDATE, no DELETE, no TRUNCATE.
 --   "AuditLog"            SELECT, INSERT                   APPEND-ONLY: no UPDATE, no DELETE, no TRUNCATE. The trigger
 --                                                          "AuditLog_append_only" refuses them for everybody as well; both stay.
 --   "PasswordResetToken"  SELECT, INSERT, UPDATE, DELETE   created, marked used, cleaned up
@@ -72,10 +78,16 @@ DECLARE
     "Attendance":         "SELECT, INSERT, UPDATE",
     "AuditLog":           "SELECT, INSERT",
     "ManagerAssignmentHistory": "SELECT, INSERT",
+    "EmployeeUnitHistory": "SELECT, INSERT",
     "PasswordResetToken": "SELECT, INSERT, UPDATE, DELETE"
+  }';
+  -- Tables whose UPDATE is granted on COLUMNS only (the model above still says UPDATE: "on some column"). Everything else about them is the model's.
+  column_updates jsonb := '{
+    "OrgUnit": ["name", "parentId", "isActive", "updatedAt"]
   }';
   app_oid    oid;
   model_row  record;
+  col        record;
   rel        record;
   allowed    text[];
   privilege  text;
@@ -113,7 +125,19 @@ BEGIN
     IF to_regclass(format('%I.%I', target, model_row.table_name)) IS NULL THEN
       RAISE EXCEPTION 'Table "%" does not exist in schema "%": run prisma migrate deploy first.', model_row.table_name, target;
     END IF;
-    EXECUTE format('GRANT %s ON %I.%I TO %I', model_row.privileges, target, model_row.table_name, app_role);
+    IF column_updates -> model_row.table_name IS NOT NULL THEN
+      -- the table-level privileges of the model WITHOUT UPDATE, then UPDATE on the listed columns only
+      EXECUTE format(
+        'GRANT %s ON %I.%I TO %I',
+        (SELECT string_agg(p, ', ') FROM unnest(string_to_array(replace(model_row.privileges, ' ', ''), ',')) AS p WHERE p <> 'UPDATE'),
+        target, model_row.table_name, app_role);
+      EXECUTE format(
+        'GRANT UPDATE (%s) ON %I.%I TO %I',
+        (SELECT string_agg(quote_ident(c), ', ') FROM jsonb_array_elements_text(column_updates -> model_row.table_name) AS c),
+        target, model_row.table_name, app_role);
+    ELSE
+      EXECUTE format('GRANT %s ON %I.%I TO %I', model_row.privileges, target, model_row.table_name, app_role);
+    END IF;
   END LOOP;
 
   -- 3. timeouts, for this database only (a role setting without IN DATABASE would follow the role into every database)
@@ -139,6 +163,21 @@ BEGIN
           CASE WHEN privilege = ANY (allowed) THEN 'it must have it' ELSE 'it must not have it' END;
       END IF;
     END LOOP;
+
+    -- a table whose UPDATE is column-level: no table-level UPDATE, and UPDATE on exactly the listed columns
+    IF column_updates -> rel.relname IS NOT NULL THEN
+      IF has_table_privilege(app_oid, rel.oid, 'UPDATE') THEN
+        RAISE EXCEPTION 'Privilege check failed: role "%" has UPDATE on the whole table "%" (the model says: only on columns %)', app_role, rel.relname, column_updates -> rel.relname;
+      END IF;
+      FOR col IN SELECT a.attname FROM pg_attribute a WHERE a.attrelid = rel.oid AND a.attnum > 0 AND NOT a.attisdropped LOOP
+        actual := has_column_privilege(app_oid, rel.oid, col.attname, 'UPDATE');
+        IF actual <> EXISTS (SELECT 1 FROM jsonb_array_elements_text(column_updates -> rel.relname) AS listed WHERE listed = col.attname::text) THEN
+          RAISE EXCEPTION 'Privilege check failed: role "%" % UPDATE on column "%"."%" (the model says %)',
+            app_role, CASE WHEN actual THEN 'has' ELSE 'lacks' END, rel.relname, col.attname,
+            CASE WHEN actual THEN 'it must not have it' ELSE 'it must have it' END;
+        END IF;
+      END LOOP;
+    END IF;
   END LOOP;
 END
 $roles$;

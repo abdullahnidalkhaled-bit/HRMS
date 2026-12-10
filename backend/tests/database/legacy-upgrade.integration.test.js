@@ -34,6 +34,8 @@ const REMEDIATION = [
 const PHASE_2 = ["20261210100000_organization_management_privilege", "20261210100100_last_privileged_account_protection"];
 // Phase 3 (units, managers and assignment history): the history table, the trigger that records it (with a baseline row per existing manager), the acyclic hierarchy
 const PHASE_3 = ["20261211100000_manager_assignment_history", "20261211100100_manager_assignment_recording", "20261211100200_orgunit_hierarchy_acyclic"];
+// Phase 4 (employee transfers): the employee unit history (NO baseline: nothing is invented), the trigger that records it, and the immutable Organization of a unit
+const PHASE_4 = ["20261212100000_employee_unit_history", "20261212100100_employee_unit_recording", "20261212100200_orgunit_organization_immutable"];
 
 // A NEW session, written the way the attendance service writes it (workDate = the date of the check-in in the zone it names; closed
 // here, so only the work-date rule can refuse it).
@@ -78,8 +80,8 @@ describe("upgrading a legacy installation to the Phase 1 foundation", () => {
       assert.equal(legacy.expected.users, 12);
     });
 
-    test("exactly the six Phase 1 migrations, the five remediation migrations, the final correction, the two of Phase 2 and the three of Phase 3 were applied, in order, and the five originals were not touched", async () => {
-      assert.deepEqual(applied, [...PHASE_1, ...REMEDIATION, ...PHASE_2, ...PHASE_3]);
+    test("exactly the six Phase 1 migrations, the five remediation migrations, the final correction, the two of Phase 2, the three of Phase 3 and the three of Phase 4 were applied, in order, and the five originals were not touched", async () => {
+      assert.deepEqual(applied, [...PHASE_1, ...REMEDIATION, ...PHASE_2, ...PHASE_3, ...PHASE_4]);
       const recorded = await h.sql("SELECT migration_name, finished_at IS NOT NULL AS done, rolled_back_at IS NOT NULL AS rolled_back FROM _prisma_migrations ORDER BY started_at");
       assert.deepEqual(recorded.map((r) => r.migration_name), h.migrationNames());
       assert.ok(recorded.every((r) => r.done && !r.rolled_back));
@@ -403,6 +405,17 @@ describe("upgrading a legacy installation to the Phase 1 foundation", () => {
       assert.deepEqual(rows, [{ previousUnitId: null, newUnitId: unit.id }]);
       assert.deepEqual((await h.sql(`SELECT * FROM "ManagerAssignmentHistory" WHERE "managerId" = $1`, legacy.users.manager))[0], baseline);
       await h.exec(`UPDATE "User" SET "orgUnitId" = NULL WHERE "id" = $1`, legacy.users.inactiveManager); // as it was: the legacy account stays a legacy account
+    });
+
+    test("Phase 4: the legacy EMPLOYEES have NO history row - their earlier placements were never recorded and are not invented - and the first REAL transfer of one records the unit they were really in", async () => {
+      assert.equal((await h.sql(`SELECT count(*)::int AS n FROM "EmployeeUnitHistory"`))[0].n, 0, "no baseline, no guessed date, no guessed unit");
+      const [employee] = await h.sql(`SELECT "id", "orgUnitId" FROM "User" WHERE "id" = $1`, legacy.users.e1);
+      const [other] = await h.sql(`SELECT "id" FROM "OrgUnit" WHERE "isActive" AND "id" <> $1 ORDER BY "createdAt" LIMIT 1`, employee.orgUnitId);
+      assert.equal(await h.failure(h.exec(`UPDATE "User" SET "orgUnitId" = $2 WHERE "id" = $1`, employee.id, other.id)), null);
+      const rows = await h.sql(`SELECT "fromUnitId", "toUnitId", "actorId" FROM "EmployeeUnitHistory" WHERE "userId" = $1`, employee.id);
+      assert.deepEqual(rows.map((r) => ({ ...r })), [{ fromUnitId: employee.orgUnitId, toUnitId: other.id, actorId: null }]);
+      assert.equal((await h.sql(`SELECT count(*)::int AS n FROM "EmployeeUnitHistory"`))[0].n, 1, "and nobody else has one");
+      await h.exec(`UPDATE "User" SET "orgUnitId" = $2 WHERE "id" = $1`, employee.id, employee.orgUnitId); // as it was
     });
 
     test("an inactive legacy EMPLOYEE or MANAGER without a unit stays valid and can still be edited", async () => {

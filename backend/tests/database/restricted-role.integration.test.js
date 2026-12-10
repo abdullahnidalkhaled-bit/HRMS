@@ -18,8 +18,9 @@ const PRIVILEGES = ["SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE", "REFEREN
 const MODEL = {
   Attendance: ["SELECT", "INSERT", "UPDATE"],
   AuditLog: ["SELECT", "INSERT"],
+  EmployeeUnitHistory: ["SELECT", "INSERT"], // Phase 4: append-only; the rows are written by a trigger that runs as the invoker
   ManagerAssignmentHistory: ["SELECT", "INSERT"], // Phase 3: append-only; the rows are written by a trigger that runs as the invoker
-  OrgUnit: ["SELECT", "INSERT", "UPDATE"], // units are DEACTIVATED (an UPDATE), never deleted: no runtime operation needs DELETE
+  OrgUnit: ["SELECT", "INSERT", "UPDATE"], // units are DEACTIVATED (an UPDATE), never deleted: no runtime operation needs DELETE. UPDATE is COLUMN-level since Phase 4 (see test 13)
   Organization: ["SELECT", "INSERT", "UPDATE"], // Phase 2: a SUPER_ADMIN renames, deactivates and re-activates Organizations (never DELETE); the unit checks need no row lock
   PasswordResetToken: ["SELECT", "INSERT", "UPDATE", "DELETE"],
   SystemConfiguration: ["SELECT"], // the business time zone: read by the application, changed only by the migration role
@@ -94,8 +95,9 @@ describe("the application runs as a restricted database role", () => {
 
   describe("the permission model: what the role may do to each table", () => {
     test("every table of the schema is in the model, and the role has EXACTLY the modelled privileges on it (nothing more, nothing less)", async () => {
+      // "may UPDATE" = on the table or on any column (OrgUnit: columns only, Phase 4); a column-level UPDATE on any OTHER table would show up here too
       const rows = await h.sql(
-        `SELECT c.relname AS "table", p.privilege, has_table_privilege($1, c.oid, p.privilege) AS granted
+        `SELECT c.relname AS "table", p.privilege, (CASE WHEN p.privilege IN ('SELECT', 'INSERT', 'UPDATE', 'REFERENCES') THEN has_any_column_privilege($1, c.oid, p.privilege) ELSE has_table_privilege($1, c.oid, p.privilege) END) AS granted
            FROM pg_class c CROSS JOIN (VALUES ${PRIVILEGES.map((p) => `('${p}')`).join(", ")}) AS p(privilege)
           WHERE c.relnamespace = current_schema()::regnamespace AND c.relkind IN ('r', 'p') ORDER BY 1, 2`,
         role,
@@ -384,8 +386,27 @@ describe("the application runs as a restricted database role", () => {
       assert.equal(await h.failure(rt.$executeRawUnsafe(`UPDATE "OrgUnit" SET "isActive" = false WHERE "id" = $1`, unit.id)), null);
       const last = await h.failure(rt.$executeRawUnsafe(`UPDATE "OrgUnit" SET "isActive" = false WHERE "id" = $1`, second.id));
       assert.equal(last?.code, "23514", "the invariant is enforced for this role too");
-      assert.equal(await h.failure(rt.$executeRawUnsafe(`UPDATE "OrgUnit" SET "organizationId" = $2 WHERE "id" = $1`, unit.id, other.organization.id)), null);
-      assert.equal((await h.sql(`SELECT "organizationId" FROM "OrgUnit" WHERE "id" = $1`, unit.id))[0].organizationId, other.organization.id);
+      // Until Phase 4 this role could also MOVE the unit to another Organization with raw SQL (this test used to assert that it works): it can not any more -
+      // PostgreSQL refuses the column (42501) before any check is asked. Test 13 and tests/database/orgunit-organization-immutable have the rest.
+      const moved = await h.failure(rt.$executeRawUnsafe(`UPDATE "OrgUnit" SET "organizationId" = $2 WHERE "id" = $1`, unit.id, other.organization.id));
+      assert.equal(moved?.code, "42501");
+      assert.equal((await h.sql(`SELECT "organizationId" FROM "OrgUnit" WHERE "id" = $1`, unit.id))[0].organizationId, organization.id, "the unit stays in its Organization");
+    });
+
+    test("13. UPDATE on OrgUnit is COLUMN-level: rename, move and deactivate work; organizationId, id and createdAt can not be written, whatever the statement", async () => {
+      const { organization, unit } = await h.createOrganization("Column test", "Root");
+      const child = await h.createOrgUnit({ organizationId: organization.id, name: "Child" });
+      assert.equal((await h.sql(`SELECT has_table_privilege($1, '"OrgUnit"', 'UPDATE') AS whole`, role))[0].whole, false, "no table-level UPDATE");
+      const updatable = await h.sql(`SELECT a.attname AS name FROM pg_attribute a WHERE a.attrelid = '"OrgUnit"'::regclass AND a.attnum > 0 AND NOT a.attisdropped AND has_column_privilege($1, '"OrgUnit"', a.attname, 'UPDATE') ORDER BY 1`, role);
+      assert.deepEqual(updatable.map((c) => c.name), ["isActive", "name", "parentId", "updatedAt"]);
+      assert.equal(await h.failure(rt.$executeRawUnsafe(`UPDATE "OrgUnit" SET "name" = 'Renamed', "parentId" = $2, "updatedAt" = now() WHERE "id" = $1`, child.id, unit.id)), null, "rename + move");
+      assert.equal(await h.failure(rt.$executeRawUnsafe(`UPDATE "OrgUnit" SET "isActive" = false WHERE "id" = $1`, child.id)), null, "deactivate");
+      for (const [column, value] of [["organizationId", "'x'"], ["id", "'x'"], ["createdAt", "now()"]]) {
+        const error = await h.failure(rt.$executeRawUnsafe(`UPDATE "OrgUnit" SET "${column}" = ${value} WHERE "id" = $1`, child.id));
+        assert.equal(error?.code, "42501", column);
+      }
+      // a statement that only LOCKS rows (what the deactivation of a unit does) needs UPDATE on some column, which it has
+      assert.equal(await h.failure(rt.$queryRawUnsafe(`SELECT "id" FROM "OrgUnit" WHERE "id" = $1 FOR NO KEY UPDATE`, unit.id)), null);
     });
 
     test("the earlier claim 'UPDATE on Organization is needed for the lock' is retired, and the PostgreSQL fact behind it is recorded: a COLUMN-level UPDATE would have been enough", async () => {

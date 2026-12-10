@@ -325,14 +325,17 @@ describe("an active Organization always has at least one active unit", () => {
 
   // ---- 11: moving a unit between Organizations ----------------------------------------------------------------------------------
   describe("moving a unit to another Organization", () => {
-    const move = (client, unitId, orgId) => client.$executeRawUnsafe(`UPDATE "OrgUnit" SET "organizationId" = $2 WHERE "id" = $1`, unitId, orgId);
+    // Phase 4: a unit never changes Organization unless a maintenance operation declares it (h.MAINTENANCE), and the APPLICATION role can not do it at all (42501: it has no
+    // UPDATE on that column). These tests use the move as the MECHANISM of what they prove - the invariant of the Organization it leaves - so the move is made by a PRIVILEGED
+    // role, the integrity role; the deactivations of the races below stay with the application role.
+    const move = (client, unitId, orgId) => client.$executeRawUnsafe(`UPDATE "OrgUnit" SET "organizationId" = $2 FROM ${h.MAINTENANCE} WHERE "id" = $1`, unitId, orgId);
 
     test("11. the Organization it leaves keeps its last active unit: refused (23514), and the unit stays where it was", async () => {
       const source = await organization({ units: [true] });
       const target = await organization({ units: [true] });
       // the older rule (at least one unit row) fires first when the unit is the only one; give the source an inactive unit as well
       await h.exec(`INSERT INTO "OrgUnit" ("id", "name", "organizationId", "isActive", "updatedAt") VALUES ($1, 'Inactive companion', $2, false, now())`, id("u"), source.orgId);
-      const error = await h.failure(move(rt, source.unitIds[0], target.orgId));
+      const error = await h.failure(move(integrity, source.unitIds[0], target.orgId));
       assert.equal(error?.code, "23514");
       assert.match(error.message, KEEP_ACTIVE);
       assert.equal((await h.sql(`SELECT "organizationId" FROM "OrgUnit" WHERE "id" = $1`, source.unitIds[0]))[0].organizationId, source.orgId);
@@ -341,7 +344,7 @@ describe("an active Organization always has at least one active unit", () => {
     test("11b. ... allowed when the source keeps another active unit; the target only gains", async () => {
       const source = await organization({ units: [true, true] });
       const target = await organization({ units: [true] });
-      assert.equal(await h.failure(move(rt, source.unitIds[0], target.orgId)), null);
+      assert.equal(await h.failure(move(integrity, source.unitIds[0], target.orgId)), null);
       assert.equal(await activeUnits(source.orgId), 1);
       assert.equal(await activeUnits(target.orgId), 2);
     });
@@ -349,10 +352,10 @@ describe("an active Organization always has at least one active unit", () => {
     test("11c. an INACTIVE source Organization may lose its last active unit (it keeps another unit row); an inactive unit moves freely", async () => {
       const source = await organization({ active: false, units: [true, false] });
       const target = await organization({ active: false, units: [false] });
-      assert.equal(await h.failure(move(rt, source.unitIds[0], target.orgId)), null);
+      assert.equal(await h.failure(move(integrity, source.unitIds[0], target.orgId)), null);
       assert.equal(await activeUnits(source.orgId), 0);
       // ... but the older rule is unchanged for every Organization: it keeps at least one unit ROW, so its last unit cannot leave
-      const last = await h.failure(move(rt, source.unitIds[1], target.orgId));
+      const last = await h.failure(move(integrity, source.unitIds[1], target.orgId));
       assert.equal(last?.code, "23514");
       assert.match(last.message, KEEP_ROWS);
       assert.equal(await allUnits(source.orgId), 1);
@@ -361,7 +364,7 @@ describe("an active Organization always has at least one active unit", () => {
     test("11d. the target's own invariant is untouched: a unit can move INTO an inactive Organization without changing it", async () => {
       const source = await organization({ units: [true, true] });
       const target = await organization({ active: false, units: [false] });
-      assert.equal(await h.failure(move(rt, source.unitIds[0], target.orgId)), null);
+      assert.equal(await h.failure(move(integrity, source.unitIds[0], target.orgId)), null);
       assert.equal(await organizationActive(target.orgId), false);
     });
 
@@ -369,7 +372,7 @@ describe("an active Organization always has at least one active unit", () => {
       const source = await organization({ units: [true, true] });
       const target = await organization({ units: [true] });
       const result = await holdAndRace(
-        { client: rtA, work: (tx) => move(tx, source.unitIds[0], target.orgId) },
+        { client: integrityA, work: (tx) => move(tx, source.unitIds[0], target.orgId) },
         [{ client: rtB, work: (tx) => setUnit(tx, source.unitIds[1], false) }],
       );
       t.diagnostic(`move + deactivation: ${summary([result.holder, ...result.challengers])}`);
@@ -394,7 +397,7 @@ describe("an active Organization always has at least one active unit", () => {
               await together.arrive(); // both moves are made before either commit
             }
           });
-        const results = await Promise.all([run(rtA, a.unitIds[0], b.orgId), run(rtB, b.unitIds[0], a.orgId)]);
+        const results = await Promise.all([run(integrityA, a.unitIds[0], b.orgId), run(integrityB, b.unitIds[0], a.orgId)]);
         assert.deepEqual(results.map((r) => r.ok), [true, true], `round ${round}: ${summary(results)}`);
         assert.equal(await activeUnits(a.orgId), 2);
         assert.equal(await activeUnits(b.orgId), 2);
