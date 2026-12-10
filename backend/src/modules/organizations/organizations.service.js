@@ -56,6 +56,9 @@ async function getOrganization(id) {
 // "Organization_requires_unit_active", also under concurrency); this is the clear answer.
 async function updateOrganization(actor, id, data) {
   return prisma.$transaction(async (tx) => {
+    // One change of an Organization at a time: the row is locked BEFORE it is read, so of several identical requests at the same moment only the first changes
+    // anything (and is audited, and revokes the tokens once) - the others read the committed result and are the no-op "deactivating twice" always was.
+    await tx.$queryRaw`SELECT "id" FROM "Organization" WHERE "id" = ${id} FOR NO KEY UPDATE`;
     const before = await tx.organization.findUnique({ where: { id }, select: ORGANIZATION_SELECT });
     if (!before) throw new AppError(404, "NOT_FOUND", "Organization not found");
 

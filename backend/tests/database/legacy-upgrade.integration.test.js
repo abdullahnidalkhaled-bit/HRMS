@@ -41,6 +41,9 @@ const PHASE_5 = ["20261213100000_attendance_snapshot_cutover", "20261213100100_a
 
 // A NEW session, written the way the attendance service writes it (workDate = the date of the check-in in the zone it names; closed
 // here, so only the work-date rule can refuse it).
+// The dates of the NEW sessions of this file (2099-12-1x) are deliberately far in the future: a session is "new" only when it is checked in at or after the CUTOVER, which
+// is the real moment the migrations ran in this test. Dates in 2026 were after it only while the suite was written; as the calendar passed them, the sessions became history
+// (no unit required) and the test that counts "historical sessions with a unit" began to fail. The assertions are unchanged.
 const insertNewSession = (userId, checkIn, checkOut, { autoClosed = false } = {}) =>
   h.exec(
     `INSERT INTO "Attendance" ("id", "userId", "organizationId", "orgUnitId", "workDate", "checkInAt", "checkOutAt", "autoClosed", "timeZoneSnapshot", "createdAt")
@@ -275,30 +278,30 @@ describe("upgrading a legacy installation to the Phase 1 foundation", () => {
 
     test("a new session is refused for a work date even if the first one is closed, or was closed automatically", async () => {
       const user = legacy.users.manager;
-      await insertNewSession(user, "2026-12-10 09:00:00", "2026-12-10 10:00:00"); // the first session of the day: accepted, closed
-      const second = await h.failure(insertNewSession(user, "2026-12-10 12:00:00", "2026-12-10 13:00:00"));
+      await insertNewSession(user, "2099-12-10 09:00:00", "2099-12-10 10:00:00"); // the first session of the day: accepted, closed
+      const second = await h.failure(insertNewSession(user, "2099-12-10 12:00:00", "2099-12-10 13:00:00"));
       assert.equal(second?.key, WORKDATE_KEY);
 
-      await insertNewSession(user, "2026-12-11 09:00:00", "2026-12-11 17:00:00", { autoClosed: true }); // closed by the system
-      const afterAuto = await h.failure(insertNewSession(user, "2026-12-11 18:00:00", "2026-12-11 19:00:00"));
+      await insertNewSession(user, "2099-12-11 09:00:00", "2099-12-11 17:00:00", { autoClosed: true }); // closed by the system
+      const afterAuto = await h.failure(insertNewSession(user, "2099-12-11 18:00:00", "2099-12-11 19:00:00"));
       assert.equal(afterAuto?.key, WORKDATE_KEY);
     });
 
     test("a different work date is unaffected: the rule is per user and per day", async () => {
-      assert.equal(await h.failure(insertNewSession(legacy.users.e2, "2026-12-12 09:00:00", "2026-12-12 10:00:00")), null);
-      assert.equal(await h.failure(insertNewSession(legacy.users.e3, "2026-12-12 09:00:00", "2026-12-12 10:00:00")), null, "another user, same day");
+      assert.equal(await h.failure(insertNewSession(legacy.users.e2, "2099-12-12 09:00:00", "2099-12-12 10:00:00")), null);
+      assert.equal(await h.failure(insertNewSession(legacy.users.e3, "2099-12-12 09:00:00", "2099-12-12 10:00:00")), null, "another user, same day");
     });
 
     test("CONCURRENT attempts to create the new session of one user and day: exactly one wins", async () => {
       // an ACTIVE legacy employee: since Phase 5 the database refuses a NEW session for an inactive account before it ever reaches the unique index this test is about
       const user = legacy.users.e3;
-      const attempts = Array.from({ length: 8 }, (_, n) => insertNewSession(user, `2026-12-13 ${String(8 + n).padStart(2, "0")}:00:00`, `2026-12-13 ${String(8 + n).padStart(2, "0")}:30:00`));
+      const attempts = Array.from({ length: 8 }, (_, n) => insertNewSession(user, `2099-12-13 ${String(8 + n).padStart(2, "0")}:00:00`, `2099-12-13 ${String(8 + n).padStart(2, "0")}:30:00`));
       const results = await Promise.allSettled(attempts);
       assert.equal(results.filter((r) => r.status === "fulfilled").length, 1);
       const refused = results.filter((r) => r.status === "rejected");
       assert.equal(refused.length, 7);
       assert.ok(refused.every((r) => r.reason.meta?.code === "23505"), "every other attempt hit the unique index");
-      const [{ n }] = await h.sql(`SELECT count(*)::int AS n FROM "Attendance" WHERE "userId" = $1 AND "workDate" = '2026-12-13'::date`, user);
+      const [{ n }] = await h.sql(`SELECT count(*)::int AS n FROM "Attendance" WHERE "userId" = $1 AND "workDate" = '2099-12-13'::date`, user);
       assert.equal(n, 1);
     });
 
@@ -347,7 +350,7 @@ describe("upgrading a legacy installation to the Phase 1 foundation", () => {
         const [open] = await h.sql(`SELECT "id" FROM "Attendance" WHERE "checkOutAt" IS NULL LIMIT 1`);
         assert.equal(await h.failure(h.exec(`UPDATE "Attendance" SET "workDate" = "workDate", "autoClosed" = false WHERE "id" = $1`, open.id)), null);
         // ... but a NEW session now needs the NEW zone
-        const refused = await h.failure(insertNewSession(legacy.users.e2, "2026-12-14 08:00:00", "2026-12-14 09:00:00")); // written with 'UTC'
+        const refused = await h.failure(insertNewSession(legacy.users.e2, "2099-12-14 08:00:00", "2099-12-14 09:00:00")); // written with 'UTC'
         assert.equal(refused?.code, "23514");
         assert.match(refused.message, /timeZoneSnapshot must be the business time zone of the installation/);
       } finally {

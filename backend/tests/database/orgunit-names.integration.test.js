@@ -75,6 +75,9 @@ describe("OrgUnit names: case-insensitive uniqueness enforced by PostgreSQL", ()
       const again = await unit("ALPHA", parent.id);
       await prisma().orgUnit.update({ where: { id: again.id }, data: { name: "Beta" } });
       await unit("alpha", parent.id);
+      // (Phase 7: the test had no assertion - it passed if nothing threw) what is left under the parent is exactly what the story says, and the deleted unit is gone
+      assert.equal(await prisma().orgUnit.count({ where: { id: old.id } }), 0);
+      assert.deepEqual((await prisma().orgUnit.findMany({ where: { parentId: parent.id }, select: { name: true } })).map((u) => u.name).sort(), ["Beta", "alpha"]);
     });
 
     test("the name of a DEACTIVATED unit is free: it can be taken again, by a root and by a sibling, in any letter case", async () => {
