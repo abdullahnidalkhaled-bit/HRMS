@@ -91,17 +91,26 @@ describe("audit trail (Phase 2)", () => {
   });
 
   describe("ADMIN and SUPER_ADMIN accounts are recorded like any account - and identified by the role in the row", () => {
-    test("a SUPER_ADMIN creating, promoting to, changing and deactivating ADMINs: actor = the SUPER_ADMIN, Organization = the ADMIN's", async () => {
+    test("a SUPER_ADMIN creating, changing, resetting, deactivating and re-activating ADMINs: actor = the SUPER_ADMIN, Organization = the ADMIN's", async () => {
       const made = (await create(w.superAdmin, { role: "ADMIN", organizationId: o.organization.id })).body;
-      await patch(w.superAdmin, o.employee.id, { role: "ADMIN", orgUnitId: null });
       await patch(w.superAdmin, made.id, { name: "Renamed Admin" });
+      await patch(w.superAdmin, made.id, { password: "Reset-pass-9" });
       await h.req(w.superAdmin, "delete", `/api/users/${made.id}`);
+      await patch(w.superAdmin, made.id, { isActive: true });
       const trail = await h.ctx.prisma.auditLog.findMany({ where: { actorId: w.superAdmin.id }, orderBy: { createdAt: "asc" } });
-      assert.deepEqual(trail.map((r) => r.action), ["USER_CREATED", "USER_ROLE_CHANGED", "USER_ORG_UNIT_CHANGED", "USER_RENAMED", "USER_DEACTIVATED"]);
+      assert.deepEqual(trail.map((r) => r.action), ["USER_CREATED", "USER_RENAMED", "USER_PASSWORD_RESET_BY_ADMIN", "USER_DEACTIVATED", "USER_ACTIVATED"]);
       assert.ok(trail.every((r) => r.organizationId === o.organization.id), "every row names the ADMIN's Organization");
+      assert.ok(trail.every((r) => r.subjectUserId === made.id));
       assert.equal(trail[0].after.role, "ADMIN");
-      assert.equal(trail[1].after.role, "ADMIN");
-      assert.equal(trail[4].before.role, "ADMIN");
+      assert.equal(trail[3].before.role, "ADMIN");
+    });
+
+    test("the platform identity is no more powerful in the trail than on the routes: promoting an employee to ADMIN is refused and recorded as a refusal, never as a role change", async () => {
+      const res = await patch(w.superAdmin, o.employee.id, { role: "ADMIN", orgUnitId: null });
+      assert.equal(res.status, 404, "an employee does not exist for the platform identity");
+      assert.equal((await rows("USER_ROLE_CHANGED")).length, 0);
+      const denial = await one("USER_UPDATE_DENIED");
+      assert.deepEqual([denial.actorId, denial.subjectUserId, denial.reason, denial.organizationId], [w.superAdmin.id, o.employee.id, "OPERATIONAL_ACCOUNT", null]);
     });
 
     test("an action on a SUPER_ADMIN belongs to no Organization (null), and is recorded all the same", async () => {
@@ -125,7 +134,21 @@ describe("audit trail (Phase 2)", () => {
       ["an ADMIN changing another ADMIN", (x) => patch(x.w.admin, x.sameOrganizationAdmin.id, { name: "Taken Over" }), "USER_UPDATE_DENIED", "PRIVILEGED_ACCOUNT"],
       ["an ADMIN changing a user of another Organization", (x) => patch(x.w.admin, x.o.employee.id, { name: "Taken Over" }), "USER_UPDATE_DENIED", "CROSS_ORGANIZATION"],
       ["an ADMIN granting ADMIN (elevation)", (x) => patch(x.w.admin, x.w.peer.id, { role: "ADMIN", orgUnitId: null }), "USER_UPDATE_DENIED", "ROLE_ELEVATION"],
-      ["a SUPER_ADMIN granting SUPER_ADMIN", (x) => patch(x.w.superAdmin, x.w.peer.id, { role: "SUPER_ADMIN", orgUnitId: null }), "USER_UPDATE_DENIED", "SUPER_ADMIN_ROLE_IMMUTABLE"],
+      ["a SUPER_ADMIN granting SUPER_ADMIN", (x) => patch(x.w.superAdmin, x.sameOrganizationAdmin.id, { role: "SUPER_ADMIN" }), "USER_UPDATE_DENIED", "SUPER_ADMIN_ROLE_IMMUTABLE"],
+      // Phase 10: the platform identity manages ADMIN accounts and nothing operational
+      ["a SUPER_ADMIN creating an EMPLOYEE", (x) => create(x.w.superAdmin, { role: "EMPLOYEE", orgUnitId: x.w.units.sales.id, organizationId: x.w.organization.id }), "USER_CREATE_DENIED", "ROLE_NOT_CREATABLE"],
+      ["a SUPER_ADMIN creating a MANAGER", (x) => create(x.w.superAdmin, { role: "MANAGER", orgUnitId: x.w.units.sales.id, organizationId: x.w.organization.id }), "USER_CREATE_DENIED", "ROLE_NOT_CREATABLE"],
+      ["a SUPER_ADMIN changing an EMPLOYEE", (x) => patch(x.w.superAdmin, x.w.peer.id, { name: "Taken Over" }), "USER_UPDATE_DENIED", "OPERATIONAL_ACCOUNT"],
+      ["a SUPER_ADMIN deactivating a MANAGER", (x) => h.req(x.w.superAdmin, "delete", `/api/users/${x.w.manager.id}`), "USER_DEACTIVATE_DENIED", "OPERATIONAL_ACCOUNT"],
+      ["a SUPER_ADMIN re-roling an ADMIN", (x) => patch(x.w.superAdmin, x.sameOrganizationAdmin.id, { role: "MANAGER", orgUnitId: x.w.units.sales.id }), "USER_UPDATE_DENIED", "ROLE_ELEVATION"],
+      // Phase 10: the one right of a MANAGER over somebody else, and everything around it
+      ["a MANAGER renaming an employee of their subtree", (x) => patch(x.w.manager, x.w.peer.id, { name: "Renamed" }), "USER_UPDATE_DENIED", "PRIVILEGE_ESCALATION"],
+      ["a MANAGER sending isActive together with another field", (x) => patch(x.w.manager, x.w.peer.id, { isActive: false, name: "Mixed" }), "USER_UPDATE_DENIED", "PRIVILEGE_ESCALATION"],
+      ["a MANAGER deactivating an employee outside their subtree", (x) => patch(x.w.manager, x.w.outsider.id, { isActive: false }), "USER_UPDATE_DENIED", "OUTSIDE_MANAGEMENT_SCOPE"],
+      ["a MANAGER deactivating another manager", (x) => patch(x.w.manager, x.w.outsiderManager.id, { isActive: false }), "USER_UPDATE_DENIED", "NOT_A_MANAGEABLE_ROLE"],
+      ["a MANAGER deactivating an ADMIN", (x) => patch(x.w.manager, x.w.admin.id, { isActive: false }), "USER_UPDATE_DENIED", "NOT_A_MANAGEABLE_ROLE"],
+      ["a MANAGER deactivating a user of another Organization", (x) => patch(x.w.manager, x.o.employee.id, { isActive: false }), "USER_UPDATE_DENIED", "CROSS_ORGANIZATION"],
+      ["a MANAGER deactivating themselves", (x) => patch(x.w.manager, x.w.manager.id, { isActive: false }), "USER_UPDATE_DENIED", "PRIVILEGE_ESCALATION"],
       ["an EMPLOYEE changing somebody else", (x) => patch(x.w.employee, x.w.peer.id, { name: "Renamed" }), "USER_UPDATE_DENIED", "NOT_AN_ADMINISTRATOR"],
       ["an EMPLOYEE granting themselves a role", (x) => patch(x.w.employee, x.w.employee.id, { role: "ADMIN" }), "USER_UPDATE_DENIED", "PRIVILEGE_ESCALATION"],
       ["an ADMIN changing their own role", (x) => patch(x.w.admin, x.w.admin.id, { role: "EMPLOYEE" }), "USER_UPDATE_DENIED", "SELF_MODIFICATION"],
@@ -145,7 +168,7 @@ describe("audit trail (Phase 2)", () => {
         assert.equal(row.before, null);
         assert.equal(row.after, null, "no content of the request is recorded");
         assert.equal(row.requestId?.length > 0, true, "it can be matched with the application log");
-        assert.ok([w.admin.id, w.superAdmin.id, w.employee.id].includes(row.actorId));
+        assert.ok([w.admin.id, w.superAdmin.id, w.employee.id, w.manager.id].includes(row.actorId));
         assert.equal(row.organizationId, row.actorId === w.superAdmin.id ? null : w.organization.id);
       });
     }
@@ -175,7 +198,8 @@ describe("audit trail (Phase 2)", () => {
       await h.req(w.admin, "post", "/api/users", { name: "Refused", email: email(), password: "Refused-pass-6", role: "ADMIN" });
       await h.req(null, "post", "/api/auth/login", { email: w.employee.email, password: "Passw0rd-1" });
       await h.req(w.employee, "post", "/api/auth/logout");
-      await h.req(w.superAdmin, "post", "/api/organizations", { name: "Initech", unitName: "Initech HQ", admin: { name: "Initech Admin", email: email(), password: "Initech-pass-7" } });
+      const initech = await h.req(w.superAdmin, "post", "/api/organizations", { name: "Initech", admin: { name: "Initech Admin", email: email(), password: "Initech-pass-7" } });
+      assert.equal(initech.status, 201, JSON.stringify(initech.body));
 
       const all = JSON.stringify(await h.ctx.prisma.auditLog.findMany());
       for (const secret of [...secrets, "Take-over-pass-9", "Refused-pass-6", "Initech-pass-7", "Passw0rd-1"]) assert.ok(!all.includes(secret), `"${secret}" is not in the audit trail`);
@@ -184,7 +208,7 @@ describe("audit trail (Phase 2)", () => {
       assert.ok(!/"(password|passwordHash|currentPassword|token|tokenHash|secret)"/i.test(all), "not even a field with such a name");
       for (const row of await h.ctx.prisma.auditLog.findMany()) {
         for (const side of [row.before, row.after]) {
-          for (const key of Object.keys(side ?? {})) assert.ok(["name", "email", "role", "isActive", "orgUnitId", "mustChangePassword", "passwordChanged", "sessionsRevoked", "transferId", "parentId", "checkInAt", "checkOutAt", "autoClosed", "correctedAt"].includes(key), `unexpected field "${key}" in ${row.action}`);
+          for (const key of Object.keys(side ?? {})) assert.ok(["name", "email", "role", "isActive", "orgUnitId", "mustChangePassword", "passwordChanged", "sessionsRevoked", "transferId", "parentId", "setupCompletedAt", "checkInAt", "checkOutAt", "autoClosed", "correctedAt"].includes(key), `unexpected field "${key}" in ${row.action}`);
         }
       }
     });

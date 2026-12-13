@@ -2,12 +2,13 @@ const prisma = require("../../config/db");
 const AppError = require("../../utils/AppError");
 const audit = require("../../utils/audit");
 const { hashPassword, verifyPassword } = require("../../utils/password");
-const { getVisibleUnitIds } = require("../../utils/orgTree");
+const { getSubtreeIds, getVisibleUnitIds } = require("../../utils/orgTree");
 const permissions = require("../../utils/permissions");
 const { loadOrgUnit, unitForAccount, assertUnitActive } = require("../../utils/orgUnitAccess");
 const managerAssignments = require("../../utils/managerAssignments");
 const employeeTransfers = require("../../utils/employeeTransfers");
 const { toPrisma, buildMeta } = require("../../utils/pagination");
+const { HIERARCHY_LOCK } = require("../org-units/org-units.service"); // the lock every change of the hierarchy takes (exclusive); a manager's status change takes it SHARED
 
 // passwordHash is never selected unless explicitly needed.
 const USER_SELECT = {
@@ -24,13 +25,20 @@ const USER_SELECT = {
 // What the SERVICE needs to read: the Organization as well. It is not part of an answer, except to a SUPER_ADMIN (publicUser).
 const INTERNAL_SELECT = { ...USER_SELECT, organizationId: true };
 
-// A SUPER_ADMIN administers every Organization, so their answers say which one an account belongs to. To everybody else the API keeps
+// A SUPER_ADMIN manages the ADMIN accounts of every Organization, so their answers say which one an account belongs to. To everybody else the API keeps
 // hiding it, as it did before Phase 2: an ADMIN's own Organization is already known to them, and nobody else's is their business.
 function publicUser(actor, user) {
   if (!user) return user;
   const { organizationId, ...visible } = user;
   return permissions.isSuperAdmin(actor) ? { ...visible, organizationId } : visible;
 }
+
+// What a MANAGER sees of ANOTHER manager of the Organization who is not in their own unit subtree (interpretation I6): the account information, nothing about
+// where that manager works - not their unit, not their attendance, not when the account was made.
+const limitedView = ({ id, name, email, role, isActive }) => ({ id, name, email, role, isActive });
+
+// ADMIN and SUPER_ADMIN: the identities that administer accounts (a SUPER_ADMIN the ADMIN accounts, an ADMIN the MANAGER and EMPLOYEE accounts of their Organization).
+const isAccountAdministrator = (actor) => permissions.isSuperAdmin(actor) || permissions.isOrganizationAdmin(actor);
 
 // The fields only an administrator (SUPER_ADMIN, ADMIN) may change; everybody else changes their own name and password.
 const ADMIN_ONLY_FIELDS = ["email", "role", "isActive", "orgUnitId"];
@@ -115,16 +123,25 @@ function resultingState(target, update) {
   };
 }
 
-// ADMIN and SUPER_ADMIN see everyone they administer, anyone sees themselves, MANAGER sees users inside their unit tree. A user of
-// ANOTHER Organization does not exist for anybody but a SUPER_ADMIN (404, the answer for an unknown id: ids cannot be probed); a user of
-// the caller's own Organization that is outside their unit tree is a 403, as it was in Phase 1.
+// WHO may read ONE account, and HOW MUCH of it ("full" or "limited"). Anyone sees themselves. A SUPER_ADMIN sees the accounts it manages (ADMIN, SUPER_ADMIN): an
+// operational account - a MANAGER, an EMPLOYEE - does not exist for the platform identity (404). An ADMIN sees everyone in their Organization. A MANAGER sees the
+// people of their unit subtree, and the account information of every other MANAGER of the Organization (I6: "limited"). An EMPLOYEE sees only themselves. A user of
+// ANOTHER Organization does not exist for anybody (404, the answer for an unknown id: ids cannot be probed); a user of the caller's own Organization that they may not
+// see is a 403, as it was in Phase 1.
 async function assertCanView(actor, target) {
-  if (permissions.isSuperAdmin(actor) || actor.id === target.id) return;
+  if (actor.id === target.id) return "full";
+  if (permissions.isSuperAdmin(actor)) {
+    permissions.assertCanManageAccount(actor, target); // 404 for an operational account
+    return "full";
+  }
   permissions.assertSameOrganization(actor, target.organizationId, "User not found");
-  if (actor.role === permissions.ADMIN) return;
-  if (actor.role === permissions.MANAGER && target.orgUnitId) {
-    const visible = await getVisibleUnitIds(actor);
-    if (visible.includes(target.orgUnitId)) return;
+  if (actor.role === permissions.ADMIN) return "full";
+  if (actor.role === permissions.MANAGER) {
+    if (target.orgUnitId) {
+      const visible = await getVisibleUnitIds(actor);
+      if (visible.includes(target.orgUnitId)) return "full";
+    }
+    if (permissions.MANAGER_SEES_ALL_MANAGERS && target.role === permissions.MANAGER) return "limited";
   }
   throw new AppError(403, "FORBIDDEN", "You are not allowed to view this user");
 }
@@ -134,14 +151,19 @@ async function createUser(actor, data) {
 
   const { unit, organizationId } = await audited(actor, denied, async () => {
     permissions.assertCanCreateRole(actor, data.role);
-    // The Organization comes from the caller (ADMIN) or is NAMED by the caller (SUPER_ADMIN, for an ADMIN account): never believed.
+    if (permissions.isSuperAdmin(actor)) {
+      // The platform creates ADMIN accounts (assertCanCreateRole: nothing else), for an Organization it NAMES - there is no Organization to infer, and the one
+      // named is only believed after it is found to exist (in the transaction below). An ADMIN has no unit: a unit given is refused by assertUnitRules.
+      if (!data.organizationId) throw new AppError(400, "INVALID_ORGANIZATION", "organizationId is required to create an ADMIN");
+      return { unit: null, organizationId: data.organizationId };
+    }
+    // The Organization of everybody else is their own: the one named in the body, if any, must be it (never believed).
     const requested = permissions.resolveOrganization(actor, data.organizationId);
     const loaded = await loadOrgUnit(data.orgUnitId);
-    // a unit of another Organization than the one asked for (always set for an ADMIN: their own) is refused
-    const unit = requested ? unitForAccount(actor, loaded, requested) : loaded;
-    return { unit, organizationId: requested };
+    // a unit of another Organization than the caller's is refused
+    return { unit: unitForAccount(actor, loaded, requested), organizationId: requested };
   });
-  assertUnitRules({ role: data.role, isActive: true, orgUnitId: unit?.id ?? null });
+  assertUnitRules({ role: data.role, isActive: true, orgUnitId: unit ? unit.id : (data.orgUnitId ?? null) });
 
   // The account belongs to the Organization of its unit; an ADMIN, who has no unit, to the one the SUPER_ADMIN named.
   const accountOrganizationId = unit ? unit.organizationId : organizationId;
@@ -187,16 +209,30 @@ async function createUser(actor, data) {
   });
 }
 
+// SUPER_ADMIN: the ADMIN accounts (every Organization, or the one they narrow it to): never an operational account, so the filter on the role is not theirs to
+// remove. ADMIN: everyone in their Organization. MANAGER: themselves, the people of their unit subtree and - for each other MANAGER of the Organization - the
+// account information only (I6). EMPLOYEE: refused (the route says the same). Everybody but the platform identity is confined to their own Organization.
 async function listUsers(actor, query) {
+  if (![permissions.SUPER_ADMIN, permissions.ADMIN, permissions.MANAGER].includes(actor?.role)) {
+    throw new AppError(403, "FORBIDDEN", "You are not allowed to do this");
+  }
   const conditions = [];
+  let visible = null; // a MANAGER's own subtree: the people in it are shown in full
 
-  // Everybody but a SUPER_ADMIN is confined to their own Organization, whatever else they ask for.
-  const organizationId = permissions.resolveOrganization(actor, query.organizationId);
-  if (organizationId) conditions.push({ organizationId });
+  if (permissions.isSuperAdmin(actor)) {
+    conditions.push({ role: permissions.ADMIN });
+    if (query.organizationId) conditions.push({ organizationId: query.organizationId });
+  } else {
+    conditions.push({ organizationId: permissions.resolveOrganization(actor, query.organizationId) });
+  }
 
   if (actor.role === permissions.MANAGER) {
-    const visible = await getVisibleUnitIds(actor);
-    conditions.push({ OR: [{ id: actor.id }, { orgUnitId: { in: visible } }] });
+    visible = await getVisibleUnitIds(actor);
+    conditions.push({
+      OR: [{ id: actor.id }, { orgUnitId: { in: visible } }, ...(permissions.MANAGER_SEES_ALL_MANAGERS ? [{ role: permissions.MANAGER }] : [])],
+    });
+    // The other managers are in the list, so a filter by unit must not become a way to learn which unit they work in.
+    if (query.orgUnitId && !visible.includes(query.orgUnitId)) conditions.push({ id: { in: [] } });
   }
   if (query.orgUnitId) conditions.push({ orgUnitId: query.orgUnitId });
   if (query.role) conditions.push({ role: query.role });
@@ -223,7 +259,11 @@ async function listUsers(actor, query) {
     prisma.user.count({ where }),
   ]);
 
-  return { data: data.map((user) => publicUser(actor, user)), meta: buildMeta(query, total) };
+  const inSubtree = (user) => user.id === actor.id || (user.orgUnitId !== null && visible.includes(user.orgUnitId));
+  return {
+    data: data.map((user) => (visible && !inSubtree(user) ? limitedView(user) : publicUser(actor, user))),
+    meta: buildMeta(query, total),
+  };
 }
 
 async function getUser(actor, id) {
@@ -232,8 +272,8 @@ async function getUser(actor, id) {
     select: INTERNAL_SELECT,
   });
   if (!user) throw new AppError(404, "NOT_FOUND", "User not found");
-  await assertCanView(actor, user);
-  return publicUser(actor, user);
+  const view = await assertCanView(actor, user);
+  return view === "limited" ? limitedView(user) : publicUser(actor, user);
 }
 
 // Every distinct sensitive thing a change does gets its own audit row (all written in the transaction of the change).
@@ -254,14 +294,15 @@ function auditActions(target, update, isSelf) {
 // and again inside the transaction on the row it re-reads - so a role changed in between cannot be used against the rule).
 function authorizeUpdate(actor, target, data, isSelf) {
   if (!isSelf) {
-    if (!permissions.isAdministrator(actor)) {
+    if (!isAccountAdministrator(actor)) {
       throw permissions.deny(403, "FORBIDDEN", "You are not allowed to update this user", "NOT_AN_ADMINISTRATOR");
     }
-    // another Organization's account does not exist for an ADMIN; a privileged account is not theirs to change
+    // another Organization's account does not exist for an ADMIN, and an operational account does not exist for a SUPER_ADMIN; a privileged account is not
+    // an ADMIN's to change
     permissions.assertCanManageAccount(actor, target);
   }
   // Privilege escalation guard: non-administrators can only change their own name and password.
-  if (!permissions.isAdministrator(actor) && ADMIN_ONLY_FIELDS.some((field) => field in data)) {
+  if (!isAccountAdministrator(actor) && ADMIN_ONLY_FIELDS.some((field) => field in data)) {
     throw permissions.deny(403, "FORBIDDEN", "You can only update your name and password", "PRIVILEGE_ESCALATION");
   }
   // Prevents an administrator from locking themselves out - or placing or promoting themselves.
@@ -269,6 +310,80 @@ function authorizeUpdate(actor, target, data, isSelf) {
     throw permissions.deny(400, "INVALID_OPERATION", "You cannot change your own role, active status or unit", "SELF_MODIFICATION");
   }
   if (data.role !== undefined) permissions.assertCanChangeRole(actor, target, data.role);
+}
+
+// A MANAGER activates or deactivates an EMPLOYEE of their unit subtree - PATCH /api/users/:id with isActive as the ONLY field - and nothing else about anybody else.
+// The shape of the request and the kind of account are decided by the policy (permissions.assertManagerMayChangeStatusOf); whether the employee is really in the
+// manager's subtree cannot be decided on a read that is already out of date: the hierarchy, the employee's unit and the manager's own unit all change under a
+// running request. So the decision is taken INSIDE ONE TRANSACTION, on rows this transaction holds locks on, in a fixed order:
+//   1. the hierarchy lock, SHARED (every move, creation and deactivation of a unit takes it exclusively: none can happen while this runs);
+//   2. the employee's unit row, FOR SHARE (the pair of the lock a unit's deactivation takes: whichever comes first, the other waits and then sees its result);
+//   3. the manager's own row, FOR SHARE (a promotion, a demotion, a deactivation or a move of the manager waits for this transaction);
+//   4. the employee's row, FOR NO KEY UPDATE (a transfer, a change of role or another status change of the employee waits, or this waits for it);
+// then the policy decides on what was read AFTER the locks: the manager is still an active MANAGER, the employee is still an EMPLOYEE of the same Organization in the
+// unit that was locked, that unit is in the subtree computed NOW from the manager's CURRENT unit, and it is active (for an activation and a deactivation alike).
+// Units first, then accounts, is the order of every operation that puts an account into a unit (utils/orgUnitAccess.js), so none of them can wait for another in a circle.
+// A refusal is a decision of the policy: it is audited (guarded) after the transaction has rolled back.
+function changeEmployeeStatusAsManager(actor, id, data, denied) {
+  return audited(actor, denied, () =>
+    prisma.$transaction(async (tx) => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock_shared(${HIERARCHY_LOCK})`;
+
+      const peek = await tx.user.findUnique({ where: { id }, select: { orgUnitId: true } });
+      if (!peek) throw new AppError(404, "NOT_FOUND", "User not found");
+      const [unit] = peek.orgUnitId
+        ? await tx.$queryRaw`SELECT "id", "isActive" FROM "OrgUnit" WHERE "id" = ${peek.orgUnitId} FOR SHARE`
+        : [];
+
+      const [actorRow] = await tx.$queryRaw`SELECT "id", "role", "isActive", "organizationId", "orgUnitId" FROM "User" WHERE "id" = ${actor.id} FOR SHARE`;
+      if (!actorRow || !actorRow.isActive) throw new AppError(401, "UNAUTHENTICATED", "Invalid or expired token");
+      if (actorRow.role !== permissions.MANAGER) {
+        throw permissions.deny(403, "FORBIDDEN", "You are not allowed to update this user", "NOT_A_MANAGER");
+      }
+
+      await tx.$queryRaw`SELECT "id" FROM "User" WHERE "id" = ${id} FOR NO KEY UPDATE`;
+      const target = await tx.user.findUnique({ where: { id }, select: INTERNAL_SELECT });
+      if (!target) throw new AppError(404, "NOT_FOUND", "User not found");
+
+      // the Organization is the one of the manager's ROW (read under the lock), not the token's
+      permissions.assertSameOrganization(actorRow, target.organizationId, "User not found");
+      if (actorRow.id === target.id) {
+        throw permissions.deny(400, "INVALID_OPERATION", "You cannot change your own role, active status or unit", "SELF_MODIFICATION");
+      }
+      if (!permissions.MANAGER_MANAGEABLE_ROLES.includes(target.role)) {
+        throw permissions.deny(403, "FORBIDDEN", "A manager can only activate or deactivate an employee", "NOT_A_MANAGEABLE_ROLE");
+      }
+      const outOfScope = () =>
+        permissions.deny(403, "FORBIDDEN", "You are not allowed to manage this user: they are outside your unit", "OUTSIDE_MANAGEMENT_SCOPE");
+      // still in the unit that was locked (an employee moved in the meantime is not the one this transaction protects), and that unit is in the subtree NOW
+      if (!actorRow.orgUnitId || !target.orgUnitId || target.orgUnitId !== peek.orgUnitId || !unit) throw outOfScope();
+      const subtree = await getSubtreeIds(actorRow.orgUnitId, tx);
+      if (!subtree.includes(target.orgUnitId)) throw outOfScope();
+      // in scope: only now is it said that the unit is not active (a manager must not learn that of a unit that is not theirs)
+      if (!unit.isActive) {
+        throw permissions.deny(400, "INVALID_ORG_UNIT", "The unit of this user is not active: the account cannot be changed until the user is moved to an active unit", "UNIT_INACTIVE");
+      }
+
+      if (target.isActive === data.isActive) return publicUser(actor, target); // nothing to change: nothing written, nothing audited
+
+      const revokesSessions = data.isActive === false;
+      const updated = await tx.user.update({
+        where: { id },
+        data: { isActive: data.isActive, ...(revokesSessions ? { tokenVersion: { increment: 1 } } : {}) },
+        select: INTERNAL_SELECT,
+      });
+      await audit.record(tx, {
+        action: data.isActive ? "USER_ACTIVATED" : "USER_DEACTIVATED",
+        entity: "User",
+        entityId: id,
+        organizationId: target.organizationId,
+        subjectUserId: id,
+        before: target,
+        after: { ...updated, sessionsRevoked: revokesSessions || undefined },
+      });
+      return publicUser(actor, updated);
+    }),
+  );
 }
 
 async function updateUser(actor, id, data) {
@@ -280,6 +395,11 @@ async function updateUser(actor, id, data) {
 
   const isSelf = actor.id === id;
   const denied = { action: "USER_UPDATE_DENIED", entityId: id, subjectUserId: id };
+  if (!isSelf && actor.role === permissions.MANAGER) {
+    // The one thing a manager may do to somebody else. What the request and the kind of account allow is decided first (and audited when refused).
+    await audited(actor, denied, () => permissions.assertManagerMayChangeStatusOf(actor, target, data));
+    return changeEmployeeStatusAsManager(actor, id, data, denied);
+  }
   await audited(actor, denied, () => authorizeUpdate(actor, target, data, isSelf));
 
   const update = {};

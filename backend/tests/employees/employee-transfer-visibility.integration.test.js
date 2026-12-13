@@ -76,8 +76,13 @@ describe("employee transfer: visibility", () => {
       await transfer(w.employee, w.units.ops);
       assert.ok(!(await usersOf(o.manager)).includes(w.employee.id));
       assert.equal((await h.req(o.manager, "get", `/api/users/${w.employee.id}`)).status, 404);
-      assert.equal((await transfer(w.employee, o.units.team, w.superAdmin)).status, 400);
-      assert.equal((await transfer(o.employee, w.units.ops, w.superAdmin)).status, 400);
+      // the Organization's ADMIN: a unit of the other Organization does not exist for them (400), and neither does that Organization's employee (404)
+      assert.equal((await transfer(w.employee, o.units.team)).status, 400);
+      assert.equal((await transfer(o.employee, w.units.ops)).status, 404);
+      assert.equal((await transfer(o.employee, w.units.ops, o.admin)).status, 400);
+      // Phase 10: the platform identity moves nobody anywhere (403), whichever Organization it names
+      assert.equal((await transfer(w.employee, o.units.team, w.superAdmin)).status, 403);
+      assert.equal((await transfer(o.employee, w.units.ops, w.superAdmin)).status, 403);
       assert.equal((await h.req(o.admin, "get", `/api/users/${w.employee.id}`)).status, 404);
     });
 
@@ -116,11 +121,12 @@ describe("employee transfer: visibility", () => {
       assert.ok(!(await sessionsOf(w.manager)).includes(inSales), "no retained access to a unit they left");
     });
 
-    test("the employee's own attendance is theirs wherever they are, and an ADMIN and a SUPER_ADMIN see everything of their scope", async () => {
+    test("the employee's own attendance is theirs wherever they are, and an ADMIN sees everything of their Organization - a SUPER_ADMIN nothing (Phase 10: 403)", async () => {
       const mine = await session(w.employee, unitOf(w.units.sales));
       await transfer(w.employee, w.units.ops);
       assert.ok(ids(await h.req(w.employee, "get", "/api/attendance/me?limit=100")).includes(mine));
-      for (const actor of [w.admin, w.superAdmin]) assert.ok((await sessionsOf(actor)).includes(mine));
+      assert.ok((await sessionsOf(w.admin)).includes(mine));
+      assert.equal((await h.req(w.superAdmin, "get", "/api/attendance?limit=100")).status, 403);
       assert.ok(!(await sessionsOf(o.admin)).includes(mine));
     });
 
@@ -140,7 +146,8 @@ describe("employee transfer: visibility", () => {
       for (const manager of [w.manager, w.outsiderManager, hqManager]) assert.ok(!(await sessionsOf(manager)).includes(unrecorded), `before the transfer: ${manager.id}`);
       await transfer(w.employee, w.units.ops);
       for (const manager of [w.manager, w.outsiderManager, hqManager]) assert.ok(!(await sessionsOf(manager)).includes(unrecorded), `after the transfer: ${manager.id} (it no longer follows the employee)`);
-      for (const actor of [w.admin, w.superAdmin]) assert.ok((await sessionsOf(actor)).includes(unrecorded), "an ADMIN and a SUPER_ADMIN still read it");
+      assert.ok((await sessionsOf(w.admin)).includes(unrecorded), "an ADMIN still reads it");
+      assert.equal((await h.req(w.superAdmin, "get", "/api/attendance?limit=100")).status, 403, "a SUPER_ADMIN (platform identity) reads no attendance at all");
       const [row] = await h.sql(`SELECT "orgUnitId" FROM "Attendance" WHERE "id" = $1`, unrecorded);
       assert.equal(row.orgUnitId, null, "and the row itself was not given a unit by the transfer: an unknown unit stays unknown");
     });

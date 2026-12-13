@@ -1,8 +1,9 @@
 // Harness of the integration tests: the REAL Express app (called through built-in fetch on an ephemeral port), the REAL Prisma
-// client and a REAL PostgreSQL database with the REAL migrations applied by the Prisma CLI (`prisma migrate deploy`).
+// client and a REAL PostgreSQL database whose structure is the real one: prisma/schema.sql, a pg_dump snapshot of the database of the application (tables,
+// constraints, partial indexes, functions, triggers), applied to a disposable schema by buildSchema().
 //
 // TWO DATABASE ROLES, as in a real deployment:
-//   migration role   TEST_DATABASE_URL. Owns the tables, runs `prisma migrate deploy`, creates and drops the test schemas and
+//   migration role   TEST_DATABASE_URL. Owns the tables, builds the test schemas from prisma/schema.sql, drops them, and
 //                    builds the fixtures (ctx.prisma, h.sql, h.exec: PRIVILEGED).
 //   application role a RESTRICTED role that the application itself connects with (DATABASE_URL of the app under test, ctx.appPrisma,
 //                    h.runtime()). It is given its privileges by the real prisma/db-roles.sql, like in production. It is either
@@ -12,12 +13,12 @@
 //                    A superuser, or the migration role itself, is never accepted as the application role.
 //
 // Which database: TEST_DATABASE_URL, always explicit. There is no default, so a forgotten variable can never point the tests at
-// something else. Safety rules (the tests apply migrations and empty tables, so a wrong URL would be a disaster):
+// something else. Safety rules (the tests create schemas and empty tables, so a wrong URL would be a disaster):
 //   - the database name must end with "_test";
 //   - the host must be local, unless ALLOW_REMOTE_TEST_DB=true (only for a throw-away database);
 //   - it must not be the database of the application: DATABASE_URL / MIGRATE_DATABASE_URL, from the environment or from the
 //     project's .env, are compared by host, port and database name;
-//   - every test FILE works in its own PostgreSQL schema (created by the migrations, dropped at the end), so files can run in
+//   - every test FILE works in its own PostgreSQL schema (built from prisma/schema.sql, dropped at the end), so files can run in
 //     parallel without touching each other's data. Nothing outside that schema is ever changed or dropped.
 // If PostgreSQL cannot be reached the tests FAIL with instructions: they are never silently skipped. Credentials are never
 // printed (error messages name the host and the database, not the URL).
@@ -30,10 +31,8 @@ const os = require("node:os");
 const path = require("node:path");
 
 const ROOT = path.resolve(__dirname, "..", "..");
-const MIGRATIONS_DIR = path.join(ROOT, "prisma", "migrations");
-// The 29 migrations that the baseline replaced (Phase 9), untouched: reference and proof only, never read by Prisma. The tests that exercise the old upgrade path
-// (legacy-upgrade, migration-fail-closed) and the one that proves the baseline equal to it stage THEIR chain from here.
-const HISTORY_DIR = path.join(ROOT, "prisma", "migration-history");
+// The structure of the database of the application, as a plain SQL snapshot (pg_dump, schema only): what every test schema is built from.
+const SCHEMA_SQL = path.join(ROOT, "prisma", "schema.sql");
 const PRISMA_CLI = path.join(ROOT, "node_modules", "prisma", "build", "index.js");
 const LOCAL_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]", "::1"]);
 
@@ -99,7 +98,7 @@ function resolveBaseUrl(env = process.env, applications = applicationTargets(env
 
   const database = databaseOf(url);
   if (!/_test$/.test(database)) {
-    throw new Error(`Refusing to run: the test database name must end with "_test" (got "${database}"). The tests apply migrations and empty tables.`);
+    throw new Error(`Refusing to run: the test database name must end with "_test" (got "${database}"). The tests create schemas and empty tables.`);
   }
   if (!isLocalHost(url) && env.ALLOW_REMOTE_TEST_DB !== "true") {
     throw new Error(`Refusing to run: "${hostOf(url)}" is not a local host. Set ALLOW_REMOTE_TEST_DB=true only for a throw-away database.`);
@@ -163,18 +162,7 @@ function assertReachable(url) {
   });
 }
 
-// ---- migrations ----------------------------------------------------------------------------------------------------
-const folderNames = (dir) =>
-  fs
-    .readdirSync(dir, { withFileTypes: true })
-    .filter((entry) => entry.isDirectory())
-    .map((entry) => entry.name)
-    .sort();
-// The migrations of the project (what `prisma migrate deploy` applies) ...
-const migrationNames = () => folderNames(MIGRATIONS_DIR);
-// ... and the archived history that the baseline replaced.
-const historyNames = () => folderNames(HISTORY_DIR);
-
+// ---- the structure of the database -----------------------------------------------------------------------------------------
 function runPrisma(args, { cwd = ROOT, env = process.env } = {}) {
   const result = spawnSync(process.execPath, [PRISMA_CLI, ...args], { cwd, env, encoding: "utf8", timeout: 180_000 });
   if (result.status !== 0) {
@@ -186,50 +174,75 @@ function runPrisma(args, { cwd = ROOT, env = process.env } = {}) {
   return result;
 }
 
-// Applies every migration of the project, exactly as `npm run` users do (cwd = the project, its own schema.prisma).
-function applyAllMigrations() {
-  return runPrisma(["migrate", "deploy"]);
+// Splits a pg_dump style script into its statements: a semicolon ends a statement unless it is inside a '...' string, a "..." identifier, a comment or a
+// dollar-quoted body ($$...$$, $fn$...$fn$). The script is machine-generated, so these are all the quoting forms it has.
+function splitStatements(text) {
+  const statements = [];
+  let current = "";
+  let i = 0;
+  const n = text.length;
+  while (i < n) {
+    const c = text[i];
+    const two = text.slice(i, i + 2);
+    if (two === "--") {
+      const eol = text.indexOf("\n", i);
+      i = eol < 0 ? n : eol; // a comment line: dropped
+      continue;
+    }
+    if (two === "/*") {
+      const close = text.indexOf("*/", i + 2);
+      i = close < 0 ? n : close + 2;
+      continue;
+    }
+    if (c === "'" || c === '"') {
+      let j = i + 1;
+      while (j < n) {
+        if (text[j] === c) {
+          if (text[j + 1] === c) j += 2; // doubled quote: an escaped one
+          else break;
+        } else j += 1;
+      }
+      current += text.slice(i, j + 1);
+      i = j + 1;
+      continue;
+    }
+    if (c === "$") {
+      const tag = text.slice(i, i + 64).match(/^\$[A-Za-z_]*\$/);
+      if (tag) {
+        const close = text.indexOf(tag[0], i + tag[0].length);
+        if (close < 0) throw new Error("schema.sql: an unterminated dollar-quoted body");
+        current += text.slice(i, close + tag[0].length);
+        i = close + tag[0].length;
+        continue;
+      }
+    }
+    if (c === ";") {
+      if (current.trim()) statements.push(current.trim());
+      current = "";
+      i += 1;
+      continue;
+    }
+    current += c;
+    i += 1;
+  }
+  if (current.trim()) statements.push(current.trim());
+  return statements;
 }
 
-// STAGED application, for the tests that start from an OLDER database: a scratch Prisma project (the real schema.prisma and a
-// COPY of the migrations chosen so far) is deployed to the test schema. Calling `through(name)` again copies the migrations up
-// to `name` and deploys the new ones, which is what an upgrade of an existing installation did. The migrations come from the ARCHIVED HISTORY
-// (the 29 the baseline replaced, `{ from: HISTORY_DIR }` by default); `{ from: MIGRATIONS_DIR }` stages the migrations of the project (the baseline and what follows it).
-// `{ schema }` deploys into ANOTHER schema of the test database than the one of this test file (to build two schemas side by side and compare them).
-const inSchema = (text, schema) => {
-  const u = new URL(text);
-  u.searchParams.set("schema", schema);
-  return u.href;
-};
-function createStagedMigrations({ from = HISTORY_DIR, schema } = {}) {
-  const names = () => folderNames(from);
-  const env = schema ? { ...process.env, DATABASE_URL: inSchema(ctx.adminUrl, schema), MIGRATE_DATABASE_URL: inSchema(ctx.adminUrl, schema) } : process.env;
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hr-staged-"));
-  const prismaDir = path.join(dir, "prisma");
-  const migrations = path.join(prismaDir, "migrations");
-  fs.mkdirSync(migrations, { recursive: true });
-  fs.copyFileSync(path.join(ROOT, "prisma", "schema.prisma"), path.join(prismaDir, "schema.prisma"));
-  fs.copyFileSync(path.join(MIGRATIONS_DIR, "migration_lock.toml"), path.join(migrations, "migration_lock.toml"));
-  const copied = new Set();
-  return {
-    // `name` = the last migration to apply (inclusive). Returns the names applied by this call.
-    through(name) {
-      const wanted = names().filter((candidate) => candidate <= name && !copied.has(candidate));
-      for (const candidate of wanted) {
-        fs.cpSync(path.join(from, candidate), path.join(migrations, candidate), { recursive: true });
-        copied.add(candidate);
-      }
-      if (wanted.length > 0) runPrisma(["migrate", "deploy", "--schema", path.join(prismaDir, "schema.prisma")], { cwd: dir, env });
-      return wanted;
+// Builds the structure in the schema of this test file (the one the connection's search_path points at). The schema itself is created first; the extension
+// that the trigram indexes need lives in "public" (created once, by this very statement, when it is missing).
+// ONE transaction (so one connection, and all or nothing): pg_dump orders the functions before the tables that an SQL function refers to, which PostgreSQL accepts only
+// with check_function_bodies off for the transaction (what a restore of the dump does too).
+async function buildSchema(client) {
+  const statements = splitStatements(fs.readFileSync(SCHEMA_SQL, "utf8"));
+  await client.$transaction(
+    async (tx) => {
+      await tx.$executeRawUnsafe(`CREATE SCHEMA "${ctx.schema.replace(/"/g, '""')}"`);
+      await tx.$executeRawUnsafe("SET LOCAL check_function_bodies = false");
+      for (const statement of statements) await tx.$executeRawUnsafe(statement);
     },
-    dispose() {
-      try {
-        fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
-      } catch {
-        // best effort: a scratch folder in the system temp directory that Windows (indexer, antivirus) still holds is harmless
-      }
-    },
-  };
+    { timeout: 60_000, maxWait: 30_000 },
+  );
 }
 
 // ---- lifecycle -------------------------------------------------------------------------------------------------------
@@ -274,18 +287,12 @@ async function prepare(options = {}) {
   ctx.adminUrl = url.href;
   ctx.baseDatabaseUrl = base.href;
 
-  if (options.staged) {
-    ctx.staged = createStagedMigrations(); // the test decides how far to migrate, see createStagedMigrations
-  } else {
-    applyAllMigrations(); // also what proves the migrations work from scratch
-  }
-
   // PRIVILEGED client: fixtures and assertions. It is NOT the application's client (that one is ctx.appPrisma, restricted).
   const { PrismaClient } = require("@prisma/client");
   ctx.prisma = new PrismaClient({ datasources: { db: { url: ctx.adminUrl } } });
+  await buildSchema(ctx.prisma); // the real structure, from prisma/schema.sql (also what proves the snapshot works from scratch)
 
-  // A staged (upgrade) test migrates step by step and never runs the application: it has no application role.
-  if (!options.staged) await provisionApplicationRole(base);
+  await provisionApplicationRole(base);
 
   if (options.app !== false) {
     process.env.DATABASE_URL = ctx.runtimeUrl; // BEFORE the application loads its client
@@ -553,7 +560,8 @@ async function failure(promiseOrFn) {
   } catch (err) {
     const message = String(err.meta?.message ?? err.message ?? "");
     return {
-      code: err.meta?.code ?? err.code ?? null,
+      // raw queries carry the SQLSTATE in meta.code; the model API wraps a trigger's refusal in an "unknown request" error that has it only in its text
+      code: err.meta?.code ?? err.code ?? /PostgresError \{ code: "([0-9A-Z]{5})"/.exec(message)?.[1] ?? null,
       prismaCode: err.code ?? null,
       message,
       constraint: /constraint "([^"]+)"/.exec(message)?.[1] ?? null,
@@ -563,13 +571,30 @@ async function failure(promiseOrFn) {
 }
 
 // ---- data builders (model API: the schema of this test must be fully migrated) -------------------------------------------------
-// An Organization together with its first unit, in ONE transaction (the database requires a unit at commit).
-async function createOrganization(name = `Organization ${++counter}`, unitName = "First unit") {
+// An OPERATIONAL Organization (its setup is complete: setupCompletedAt defaults to now) together with its first unit, in ONE transaction (the database requires a unit at
+// commit). Like the Organizations that existed before subscriptions it gets the plan LEGACY_FULL and the ATTENDANCE module ACTIVATED, so that fixtures can record attendance;
+// { modules: false } makes one with no plan and nothing activated (what POST /api/organizations creates).
+async function createOrganization(name = `Organization ${++counter}`, unitName = "First unit", { modules = true } = {}) {
   return ctx.prisma.$transaction(async (tx) => {
     const organization = await tx.organization.create({ data: { name } });
     const unit = await tx.orgUnit.create({ data: { name: unitName, organizationId: organization.id } });
+    if (modules) await grantModules(tx, organization.id);
     return { organization, unit };
   });
+}
+
+// The plan LEGACY_FULL and every optional module activated, for one Organization.
+async function grantModules(db, organizationId) {
+  const plan = await db.subscriptionPlan.findUnique({ where: { code: "LEGACY_FULL" } });
+  await db.organizationSubscription.create({ data: { organizationId, planId: plan.id } });
+  for (const module of await db.module.findMany()) {
+    await db.organizationModule.create({ data: { organizationId, moduleId: module.id, isEnabled: true } });
+  }
+}
+
+// An Organization still BEING SET UP (what POST /api/organizations creates): no unit, setupCompletedAt NULL, no plan, nothing activated.
+async function createPendingOrganization(name = `Organization ${++counter}`) {
+  return ctx.prisma.organization.create({ data: { name, setupCompletedAt: null } });
 }
 
 async function createOrgUnit({ organizationId, name, parentId = null }) {
@@ -719,12 +744,10 @@ module.exports = {
   resolveRuntimeUrl,
   applicationTargets,
   sameTarget,
-  migrationNames,
-  historyNames,
-  MIGRATIONS_DIR,
-  HISTORY_DIR,
+  SCHEMA_SQL,
+  splitStatements,
+  buildSchema,
   runPrisma,
-  createStagedMigrations,
   start,
   stop,
   runtimeClient,
@@ -738,6 +761,8 @@ module.exports = {
   exec,
   failure,
   createOrganization,
+  createPendingOrganization,
+  grantModules,
   createOrgUnit,
   useDefaultOrganization,
   createUser,

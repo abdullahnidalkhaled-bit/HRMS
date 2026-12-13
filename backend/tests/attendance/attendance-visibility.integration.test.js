@@ -1,11 +1,13 @@
 // WHO SEES WHICH SESSION (Phase 5), end to end with REAL check-ins. The approved rule: a manager sees a session when the unit it was RECORDED in (the snapshot) is in the manager's CURRENT
 // subtree - their own sessions are always theirs. A transfer of the employee moves nothing: not to the new manager, not away from the old one. A session with NO snapshot (the
-// history) is never judged by where its employee is now: the temporary fallback of Phase 4 is gone and these tests keep it gone. An ADMIN and a SUPER_ADMIN read within their Organization
-// scope. Needs TEST_DATABASE_URL (see README, "Testing").
+// history) is never judged by where its employee is now: the temporary fallback of Phase 4 is gone and these tests keep it gone. An ADMIN reads all of their Organization; the SUPER_ADMIN
+// (a platform identity, Phase 10) reads none. A manager's team list is their OWN sessions plus the sessions of EMPLOYEES in their subtree - never another manager's (interpretation I1, the
+// constant MANAGER_TEAM_ATTENDANCE_ROLES of utils/permissions.js). Needs TEST_DATABASE_URL (see README, "Testing").
 const { describe, test, before, after, beforeEach } = require("node:test");
 const assert = require("node:assert/strict");
 const h = require("../support/db");
 const { seedWorld, seedOtherOrganization } = require("../support/world");
+const { ageOpenSession } = require("./attendance-support");
 
 describe("attendance visibility: the snapshot, intersected with the current subtree", () => {
   let w; // HQ > Sales (manager, employee, peer) > Team Alpha;  Ops (outsider, outsiderManager);  Empty
@@ -53,6 +55,7 @@ describe("attendance visibility: the snapshot, intersected with the current subt
 
   test("AN EMPLOYEE'S TRANSFER MOVES NOTHING: the session stays with the unit it was recorded in - for the old manager, and not for the new one - and the next session is recorded in the new unit", async () => {
     const before = await checkIn(w.employee);
+    await ageOpenSession(w.employee); // an ordinary session (a check-out within the accidental threshold would void it, and a voided session is listed nowhere)
     assert.equal((await h.req(w.employee, "post", "/api/attendance/check-out")).status, 200);
     assert.equal((await transfer(w.employee, w.units.ops)).status, 200);
     assert.ok((await listed(w.manager)).includes(before), "the old manager keeps the record of what happened in their unit");
@@ -106,14 +109,17 @@ describe("attendance visibility: the snapshot, intersected with the current subt
       assert.equal((await h.ctx.prisma.attendance.findUnique({ where: { id: history } })).orgUnitId, null, "and no transfer gave it a unit");
     });
 
-    test("the employee reads it (their own history), an ADMIN and a SUPER_ADMIN read it within their Organization, another Organization's people do not", async () => {
+    test("the employee reads it (their own history), an ADMIN reads it within their Organization, another Organization's people - and the platform identity - do not", async () => {
       const history = await unrecorded(w.employee);
       assert.ok(ids((await h.req(w.employee, "get", "/api/attendance/me?limit=100")).body.data).includes(history));
-      for (const actor of [w.admin, w.superAdmin]) assert.ok((await listed(actor)).includes(history), actor.role);
+      assert.ok((await listed(w.admin)).includes(history), "ADMIN");
       assert.ok(!(await listed(o.admin)).includes(history));
       assert.ok(!(await listed(o.manager)).includes(history));
-      assert.ok((await listed(w.superAdmin, `&organizationId=${w.organization.id}`)).includes(history));
-      assert.ok(!(await listed(w.superAdmin, `&organizationId=${o.organization.id}`)).includes(history));
+      for (const query of ["", `&organizationId=${w.organization.id}`, `&organizationId=${o.organization.id}`]) {
+        const res = await h.req(w.superAdmin, "get", `/api/attendance?limit=100${query}`);
+        assert.equal(res.status, 403, `a SUPER_ADMIN reads no attendance, whatever it asks for (${query || "no filter"})`);
+        assert.equal(res.body.data, undefined);
+      }
     });
 
     test("a MANAGER'S OWN session of the history is theirs (it is their data), whatever unit - or none - it was recorded in", async () => {
@@ -135,8 +141,27 @@ describe("attendance visibility: the snapshot, intersected with the current subt
     });
   });
 
+  describe("a manager's team list is their own sessions plus the EMPLOYEES' of their subtree (interpretation I1)", () => {
+    test("another manager's session recorded in the subtree is not listed - not for the manager above, not for the unit's own manager beside it; the owner and the ADMIN see it", async () => {
+      const ofTeamManager = await checkIn(teamManager); // a MANAGER of Team Alpha, which is under Sales (w.manager) and HQ (hqManager)
+      const ofEmployee = await checkIn(await h.createUser("EMPLOYEE", team.id));
+      const ofSalesManager = await checkIn(w.manager);
+      assert.ok((await listed(teamManager)).includes(ofTeamManager), "their own session is always theirs");
+      for (const above of [w.manager, hqManager]) {
+        const seen = await listed(above);
+        assert.ok(!seen.includes(ofTeamManager), `${above.id}: another manager's session is not part of their team's attendance`);
+        assert.ok(seen.includes(ofEmployee), "the employee of the subtree is");
+      }
+      assert.ok(!(await listed(hqManager)).includes(ofSalesManager), "nor the manager of Sales, for the manager above Sales");
+      assert.ok((await listed(w.manager)).includes(ofSalesManager), "their own");
+      const admin = await listed(w.admin);
+      assert.ok([ofTeamManager, ofEmployee, ofSalesManager].every((id) => admin.includes(id)), "an ADMIN sees every session of the Organization");
+      assert.equal((await h.req(w.manager, "get", `/api/attendance?userId=${teamManager.id}`)).body.meta.total, 0, "and filtering by that manager does not widen it");
+    });
+  });
+
   describe("Organization isolation", () => {
-    test("an ADMIN and a manager never see another Organization's sessions, naming its Organization is refused (403), and a SUPER_ADMIN reads all or one", async () => {
+    test("an ADMIN and a manager never see another Organization's sessions, naming its Organization is refused (403), and a SUPER_ADMIN reads none: not all, not one Organization's", async () => {
       const mine = await checkIn(w.employee);
       const theirs = await checkIn(o.employee);
       const theirsHistory = await unrecorded(o.employee);
@@ -146,9 +171,8 @@ describe("attendance visibility: the snapshot, intersected with the current subt
       }
       assert.equal((await h.req(w.admin, "get", `/api/attendance?organizationId=${o.organization.id}`)).status, 403);
       assert.equal((await h.req(w.manager, "get", `/api/attendance?organizationId=${o.organization.id}`)).status, 403);
-      const all = await listed(w.superAdmin);
-      assert.ok([mine, theirs, theirsHistory].every((id) => all.includes(id)));
-      assert.deepEqual((await listed(w.superAdmin, `&organizationId=${o.organization.id}`)).sort(), [theirs, theirsHistory].sort());
+      assert.equal((await h.req(w.superAdmin, "get", "/api/attendance?limit=100")).status, 403, "no unrestricted read through an empty filter");
+      assert.equal((await h.req(w.superAdmin, "get", `/api/attendance?limit=100&organizationId=${o.organization.id}`)).status, 403, "nor one Organization's, by naming it");
       assert.ok((await listed(o.admin)).includes(theirs) && !(await listed(o.admin)).includes(mine));
     });
 

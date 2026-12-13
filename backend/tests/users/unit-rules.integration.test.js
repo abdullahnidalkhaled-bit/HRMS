@@ -1,9 +1,11 @@
 // The role / organization / unit rule through the HTTP API (Phase 1). PostgreSQL enforces it with a CHECK constraint and composite
 // foreign keys (tests/database/*); the service answers with a clear 400 INVALID_ORG_UNIT first, so a client never sees a database
 // error. The existing code is reused on purpose: the frontend already shows it on the unit field. The response shapes did not
-// change for an ADMIN: a user JSON has no organization field (a SUPER_ADMIN's answers carry it, Phase 2). Since Phase 2 only a SUPER_ADMIN creates,
-// promotes or demotes an ADMIN ACCOUNT (and names its Organization), so the cases about ADMIN accounts are made by one; the rules they prove are
-// the same. Needs TEST_DATABASE_URL (see README, "Testing").
+// change for an ADMIN: a user JSON has no organization field (a SUPER_ADMIN's answers carry it, Phase 2). Since Phase 2 only a SUPER_ADMIN creates
+// an ADMIN ACCOUNT (and names its Organization), so the cases about ADMIN accounts are made by one; the rules they prove are the same.
+// PHASE 10: nobody moves a person between roles to or from ADMIN any more (the platform identity manages ADMIN accounts but never changes a role: 403; an ADMIN
+// cannot either), so "a promotion/demotion needs the unit in the same request" has no API path left: the refusals are asserted here, the CHECK that backs the
+// rule is tested in tests/database. Needs TEST_DATABASE_URL (see README, "Testing").
 const { describe, test, before, after } = require("node:test");
 const assert = require("node:assert/strict");
 const h = require("../support/db");
@@ -105,29 +107,32 @@ describe("users: an ADMIN has no unit, an ACTIVE MANAGER or EMPLOYEE has one", (
   });
 
   describe("changing a user", () => {
-    test("promoting an EMPLOYEE to ADMIN must clear the unit in the same request; both together work", async () => {
+    test("nobody promotes an EMPLOYEE to ADMIN: a SUPER_ADMIN does not even see an employee (404), an ADMIN may not grant the role (403) - with or without the unit cleared", async () => {
       const employee = (await create({ role: "EMPLOYEE", orgUnitId: sales.id })).body;
-      const bad = await patchAsSuper(employee.id, { role: "ADMIN" });
-      assert.equal(bad.status, 400);
-      assert.equal(bad.body.error.code, "INVALID_ORG_UNIT");
-      assert.equal((await row(employee.id)).role, "EMPLOYEE", "nothing was changed");
-      assert.equal((await patch(employee.id, { role: "ADMIN", orgUnitId: null })).status, 403, "an ADMIN cannot promote anyone to ADMIN");
-
-      const ok = await patchAsSuper(employee.id, { role: "ADMIN", orgUnitId: null });
-      assert.equal(ok.status, 200, JSON.stringify(ok.body));
-      assert.equal(ok.body.role, "ADMIN");
-      assert.equal(ok.body.orgUnitId, null);
+      for (const body of [{ role: "ADMIN" }, { role: "ADMIN", orgUnitId: null }]) {
+        const asSuper = await patchAsSuper(employee.id, body);
+        assert.equal(asSuper.status, 404, "an operational account does not exist for the platform identity");
+        const asAdmin = await patch(employee.id, body);
+        assert.equal(asAdmin.status, 403, "an ADMIN cannot promote anyone to ADMIN");
+      }
+      const stored = await row(employee.id);
+      assert.deepEqual([stored.role, stored.orgUnitId], ["EMPLOYEE", sales.id], "nothing was changed");
     });
 
-    test("demoting an ADMIN to MANAGER or EMPLOYEE needs a unit in the same request", async () => {
+    test("nobody demotes an ADMIN to MANAGER or EMPLOYEE (403, with or without a unit in the same request), and an ADMIN account cannot be given a unit (400 INVALID_ORG_UNIT)", async () => {
       for (const role of ["MANAGER", "EMPLOYEE"]) {
         const target = (await createAsSuper({ role: "ADMIN", organizationId: organization.id })).body;
-        const bad = await patchAsSuper(target.id, { role });
-        assert.equal(bad.status, 400, role);
-        assert.equal(bad.body.error.code, "INVALID_ORG_UNIT");
-        const ok = await patchAsSuper(target.id, { role, orgUnitId: ops.id });
-        assert.equal(ok.status, 200, JSON.stringify(ok.body));
-        assert.equal(ok.body.orgUnitId, ops.id);
+        for (const body of [{ role }, { role, orgUnitId: ops.id }]) {
+          const refused = await patchAsSuper(target.id, body);
+          assert.equal(refused.status, 403, `${role} ${JSON.stringify(body)}`);
+          assert.equal((await patch(target.id, body)).status, 403, "and an ADMIN cannot do it either");
+        }
+        const withUnit = await patchAsSuper(target.id, { orgUnitId: ops.id });
+        assert.equal(withUnit.status, 400);
+        assert.equal(withUnit.body.error.code, "INVALID_ORG_UNIT");
+        assert.match(withUnit.body.error.message, /ADMIN does not belong to an organizational unit/);
+        const stored = await row(target.id);
+        assert.deepEqual([stored.role, stored.orgUnitId], ["ADMIN", null], "nothing was changed");
       }
     });
 
@@ -204,12 +209,10 @@ describe("users: an ADMIN has no unit, an ACTIVE MANAGER or EMPLOYEE has one", (
       foreignUnit = (await h.createOrganization("Another organization", "Foreign unit")).unit;
     });
 
-    test("a unit of ANOTHER Organization is refused, and the user keeps their unit: the SUPER_ADMIN is told why, an ADMIN is told it does not exist", async () => {
+    test("a unit of ANOTHER Organization is refused, and the user keeps their unit: an ADMIN is told it does not exist (its id cannot be probed); a SUPER_ADMIN does not see the employee at all", async () => {
       const employee = (await create({ role: "EMPLOYEE", orgUnitId: sales.id })).body;
       const asSuper = await patchAsSuper(employee.id, { orgUnitId: foreignUnit.id });
-      assert.equal(asSuper.status, 400);
-      assert.equal(asSuper.body.error.code, "INVALID_ORG_UNIT");
-      assert.match(asSuper.body.error.message, /belongs to another organization/);
+      assert.equal(asSuper.status, 404, "an operational account does not exist for the platform identity");
       const asAdmin = await patch(employee.id, { orgUnitId: foreignUnit.id });
       assert.equal(asAdmin.status, 400);
       assert.equal(asAdmin.body.error.code, "INVALID_ORG_UNIT");
@@ -225,19 +228,20 @@ describe("users: an ADMIN has no unit, an ACTIVE MANAGER or EMPLOYEE has one", (
       assert.equal((await row(legacy.id)).isActive, false);
     });
 
-    test("a new user of the foreign Organization is created, by a SUPER_ADMIN, through its unit (the Organization comes from the unit); an ADMIN cannot", async () => {
-      const res = await createAsSuper({ role: "EMPLOYEE", orgUnitId: foreignUnit.id });
-      assert.equal(res.status, 201, JSON.stringify(res.body));
-      assert.notEqual((await row(res.body.id)).organizationId, organization.id);
+    test("a new user cannot be created in the foreign Organization: not by an ADMIN of this one (400 INVALID_ORG_UNIT) and not by a SUPER_ADMIN (403: it makes ADMIN accounts only)", async () => {
       const byAdmin = await create({ role: "EMPLOYEE", orgUnitId: foreignUnit.id });
       assert.equal(byAdmin.status, 400);
       assert.equal(byAdmin.body.error.code, "INVALID_ORG_UNIT");
+      const bySuper = await createAsSuper({ role: "EMPLOYEE", orgUnitId: foreignUnit.id });
+      assert.equal(bySuper.status, 403);
+      assert.equal(await h.ctx.prisma.user.count({ where: { organization: { name: "Another organization" } } }), 0, "nobody was made there");
     });
 
-    test("naming an Organization that is not the unit's is refused (SUPER_ADMIN): the unit decides, and a mismatch is a 400", async () => {
-      const res = await createAsSuper({ role: "EMPLOYEE", orgUnitId: foreignUnit.id, organizationId: organization.id });
-      assert.equal(res.status, 400);
-      assert.equal(res.body.error.code, "INVALID_ORG_UNIT");
+    test("naming another Organization than your own is refused (403 for an ADMIN, whichever unit they give): the Organization is the caller's, never the request's", async () => {
+      const res = await create({ role: "EMPLOYEE", orgUnitId: sales.id, organizationId: foreignUnit.organizationId });
+      assert.equal(res.status, 403);
+      assert.equal(res.body.error.code, "FORBIDDEN");
     });
   });
 });
+

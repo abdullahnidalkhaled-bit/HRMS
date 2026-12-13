@@ -73,13 +73,19 @@ describe("organizational units: audit, isolation, retrieval and concurrency", ()
       assert.equal((await unitRow(w.units.empty.id)).isActive, false);
     });
 
-    test("a SUPER_ADMIN's rows carry the unit's Organization, not their own (they have none) - and the actor", async () => {
-      const res = await create(w.superAdmin, { name: "Created by the platform", organizationId: o.organization.id });
+    test("another Organization's ADMIN's rows carry THEIR Organization and the actor; the platform's SUPER_ADMIN (Phase 10) cannot create, move or deactivate a unit - 403, and no unit audit row exists for it", async () => {
+      const res = await create(o.admin, { name: "Created by the other Organization's ADMIN" });
       assert.equal(res.status, 201, JSON.stringify(res.body));
-      assert.equal((await patch(w.superAdmin, res.body.id, { parentId: o.units.root.id })).status, 200);
-      assert.equal((await remove(w.superAdmin, res.body.id)).status, 204);
+      assert.equal((await patch(o.admin, res.body.id, { parentId: o.units.root.id })).status, 200);
+      assert.equal((await remove(o.admin, res.body.id)).status, 204);
       const rows = await unitAudits({ entityId: res.body.id });
-      assert.deepEqual(rows.map((r) => [r.action, r.organizationId, r.actorId]), [["ORG_UNIT_CREATED", o.organization.id, w.superAdmin.id], ["ORG_UNIT_MOVED", o.organization.id, w.superAdmin.id], ["ORG_UNIT_DEACTIVATED", o.organization.id, w.superAdmin.id]]);
+      assert.deepEqual(rows.map((r) => [r.action, r.organizationId, r.actorId]), [["ORG_UNIT_CREATED", o.organization.id, o.admin.id], ["ORG_UNIT_MOVED", o.organization.id, o.admin.id], ["ORG_UNIT_DEACTIVATED", o.organization.id, o.admin.id]]);
+
+      const before = await h.snapshot();
+      assert.equal((await create(w.superAdmin, { name: "Created by the platform" })).status, 403);
+      assert.equal((await patch(w.superAdmin, w.units.empty, { name: "Renamed by the platform" })).status, 403);
+      assert.equal((await remove(w.superAdmin, w.units.empty)).status, 403);
+      assert.equal(await h.snapshot(), before, "nothing changed, and nothing - not even a refusal - was written");
     });
 
     test("a refused request writes no unit audit row and changes nothing (a duplicate, a cycle, a missing parent, a unit that is not empty, the last unit)", async () => {
@@ -125,21 +131,25 @@ describe("organizational units: audit, isolation, retrieval and concurrency", ()
       assert.equal(await h.snapshot({ ignoreDenials: true }), before);
     });
 
-    test("a SUPER_ADMIN, who can see both, is told why: a unit cannot move under a unit of another Organization, nor a child be created in a different one (400 INVALID_HIERARCHY)", async () => {
+    test("Phase 10: the SUPER_ADMIN, who sees neither Organization's units, is refused every unit write (403) whichever Organization it names or puts a unit under - and nothing changes", async () => {
       const before = await h.snapshot({ ignoreDenials: true });
-      const moved = await patch(w.superAdmin, w.units.empty, { parentId: o.units.root.id });
-      assert.deepEqual([moved.status, moved.body.error.code], [400, "INVALID_HIERARCHY"]);
-      assert.match(moved.body.error.message, /another organization/);
-      const created = await create(w.superAdmin, { name: "Wrong place", parentId: o.units.root.id, organizationId: w.organization.id });
-      assert.deepEqual([created.status, created.body.error.code], [400, "INVALID_HIERARCHY"]);
+      for (const res of [
+        await patch(w.superAdmin, w.units.empty, { parentId: o.units.root.id }),
+        await create(w.superAdmin, { name: "Wrong place", parentId: o.units.root.id }),
+        await create(w.superAdmin, { name: "Wrong place", parentId: o.units.root.id, organizationId: w.organization.id }),
+        await patch(w.superAdmin, o.units.team, { name: "Renamed by the platform" }),
+        await remove(w.superAdmin, o.units.team),
+      ]) {
+        assert.deepEqual([res.status, res.body.error.code], [403, "FORBIDDEN"], JSON.stringify(res.body));
+      }
       assert.equal(await h.snapshot({ ignoreDenials: true }), before);
     });
 
-    test("nobody can change a unit's Organization: organizationId in a PATCH is an unknown field (400), for every role, and the unit stays where it is", async () => {
-      for (const actor of [w.admin, w.superAdmin]) {
-        const res = await patch(actor, w.units.empty, { organizationId: o.organization.id });
-        assert.equal(res.status, 400, `${actor.role}: ${JSON.stringify(res.body)}`);
-      }
+    test("nobody can change a unit's Organization: organizationId in a PATCH is an unknown field (400) for the ADMIN, and the platform identity is refused before the body is read (403); the unit stays where it is", async () => {
+      const res = await patch(w.admin, w.units.empty, { organizationId: o.organization.id });
+      assert.equal(res.status, 400, JSON.stringify(res.body));
+      assert.equal(res.body.error.code, "VALIDATION_ERROR");
+      assert.equal((await patch(w.superAdmin, w.units.empty, { organizationId: o.organization.id })).status, 403);
       assert.equal((await unitRow(w.units.empty.id)).organizationId, w.organization.id);
     });
 
@@ -153,18 +163,16 @@ describe("organizational units: audit, isolation, retrieval and concurrency", ()
       assert.equal(await h.snapshot({ ignoreDenials: true }), before);
     });
 
-    test("an ADMIN creating a root unit gets their OWN Organization; naming another is refused (403) and creates nothing", async () => {
+    test("an ADMIN creating a root unit gets their OWN Organization; the request has no organizationId (400, the own one included) and creates nothing", async () => {
       const own = await create(w.admin, { name: "A new root" });
       assert.equal(own.status, 201);
       assert.equal((await unitRow(own.body.id)).organizationId, w.organization.id);
       const before = await h.snapshot({ ignoreDenials: true });
-      assert.equal((await create(w.admin, { name: "Elsewhere", organizationId: o.organization.id })).status, 403);
+      for (const organizationId of [o.organization.id, w.organization.id]) {
+        const res = await create(w.admin, { name: "Elsewhere", organizationId });
+        assert.deepEqual([res.status, res.body.error.code], [400, "VALIDATION_ERROR"]);
+      }
       assert.equal(await h.snapshot({ ignoreDenials: true }), before);
-    });
-
-    test("a SUPER_ADMIN must name the Organization of a root unit (400), and it must exist (400)", async () => {
-      assert.equal((await create(w.superAdmin, { name: "Whose?" })).body.error.code, "INVALID_ORGANIZATION");
-      assert.equal((await create(w.superAdmin, { name: "Whose?", organizationId: "00000000-0000-4000-8000-000000000000" })).body.error.code, "INVALID_ORGANIZATION");
     });
 
     test("names are unique per Organization: the same name in two Organizations is fine, in one it is a duplicate (root names included)", async () => {
@@ -175,26 +183,26 @@ describe("organizational units: audit, isolation, retrieval and concurrency", ()
       assert.equal((await create(w.admin, { name: "Sales" })).status, 201, "'Sales' is under HQ, this one is a root: a different parent");
     });
 
-    test("the tree of an ADMIN is their Organization's; a SUPER_ADMIN's is every Organization's, or the one they ask for", async () => {
+    test("the tree of an ADMIN is their Organization's - and only that: the SUPER_ADMIN has no tree (403, never every Organization's), and no request can name an Organization (400)", async () => {
       const names = (nodes) => nodes.flatMap((n) => [n.name, ...names(n.children)]).sort();
       assert.deepEqual(names((await h.req(w.admin, "get", "/api/org-units/tree")).body), ["Empty", "HQ", "Ops", "Sales"]);
       assert.deepEqual(names((await h.req(o.admin, "get", "/api/org-units/tree")).body), ["Other HQ", "Other Team"]);
-      assert.equal(names((await h.req(w.superAdmin, "get", "/api/org-units/tree")).body).length, 6);
-      assert.deepEqual(names((await h.req(w.superAdmin, "get", `/api/org-units/tree?organizationId=${o.organization.id}`)).body), ["Other HQ", "Other Team"]);
-      assert.equal((await h.req(w.admin, "get", `/api/org-units/tree?organizationId=${o.organization.id}`)).status, 403);
+      assert.equal((await h.req(w.superAdmin, "get", "/api/org-units/tree")).status, 403);
+      assert.equal((await h.req(w.superAdmin, "get", `/api/org-units/tree?organizationId=${o.organization.id}`)).status, 403);
+      const named = await h.req(w.admin, "get", `/api/org-units/tree?organizationId=${o.organization.id}`);
+      assert.deepEqual([named.status, named.body.error.code], [400, "VALIDATION_ERROR"]);
     });
   });
 
   describe("moving a unit", () => {
-    test("a unit cannot move under its own descendant at ANY depth (400), the answer is the same for a SUPER_ADMIN, and nothing moves", async () => {
+    test("a unit cannot move under its own descendant at ANY depth (400), the platform's SUPER_ADMIN is refused before that (403), and nothing moves", async () => {
       const chain = [w.units.empty];
       for (const name of ["L1", "L2", "L3", "L4"]) chain.push((await create(w.admin, { name, parentId: chain.at(-1).id })).body);
       const before = await h.snapshot({ ignoreDenials: true });
-      for (const actor of [w.admin, w.superAdmin]) {
-        for (const descendant of chain.slice(1)) {
-          const res = await patch(actor, w.units.empty, { parentId: descendant.id });
-          assert.deepEqual([res.status, res.body.error.code], [400, "INVALID_HIERARCHY"], `${actor.role} under ${descendant.name}`);
-        }
+      for (const descendant of chain.slice(1)) {
+        const res = await patch(w.admin, w.units.empty, { parentId: descendant.id });
+        assert.deepEqual([res.status, res.body.error.code], [400, "INVALID_HIERARCHY"], `ADMIN under ${descendant.name}`);
+        assert.equal((await patch(w.superAdmin, w.units.empty, { parentId: descendant.id })).status, 403, `SUPER_ADMIN under ${descendant.name}`);
       }
       assert.equal(await h.snapshot({ ignoreDenials: true }), before);
       assert.deepEqual(await cycles(), []);
@@ -243,12 +251,14 @@ describe("organizational units: audit, isolation, retrieval and concurrency", ()
     const unitOf = (actor, unit) => h.req(actor, "get", `/api/org-units/${unit.id}`);
     const managersOf = (actor, unit, query = "") => h.req(actor, "get", `/api/org-units/${unit.id}/managers${query}`);
 
-    test("GET /:id: an ADMIN reads any unit of their Organization (with its parent and what it holds), a SUPER_ADMIN any unit anywhere", async () => {
+    test("GET /:id: an ADMIN reads any unit of their Organization (with its parent and what it holds); a SUPER_ADMIN reads no unit anywhere (403, Phase 10) and another Organization's ADMIN reads their own", async () => {
       const res = await unitOf(w.admin, w.units.sales);
       assert.equal(res.status, 200, JSON.stringify(res.body));
       assert.deepEqual([res.body.name, res.body.parent], ["Sales", { id: w.units.hq.id, name: "HQ" }]);
       assert.deepEqual(res.body._count, { children: 0, users: 3 });
-      assert.equal((await unitOf(w.superAdmin, o.units.team)).status, 200);
+      assert.equal((await unitOf(w.superAdmin, o.units.team)).status, 403);
+      assert.equal((await unitOf(w.superAdmin, w.units.sales)).status, 403);
+      assert.equal((await unitOf(o.admin, o.units.team)).status, 200);
     });
 
     test("GET /:id: a MANAGER reads their own unit and the units below it, nothing else (403, even of the same Organization); an EMPLOYEE only their own unit", async () => {
@@ -260,9 +270,10 @@ describe("organizational units: audit, isolation, retrieval and concurrency", ()
       assert.equal((await unitOf(w.employee, w.units.hq)).status, 403);
     });
 
-    test("GET /:id of a deactivated unit is 404 for everybody, as a deleted one always was", async () => {
+    test("GET /:id of a deactivated unit is 404 for everybody who may read units, as a deleted one always was (the SUPER_ADMIN may not: 403)", async () => {
       await remove(w.admin, w.units.empty);
-      for (const actor of [w.admin, w.superAdmin]) assert.equal((await unitOf(actor, w.units.empty)).status, 404);
+      assert.equal((await unitOf(w.admin, w.units.empty)).status, 404);
+      assert.equal((await unitOf(w.superAdmin, w.units.empty)).status, 403);
     });
 
     test("GET /:id/managers: an ADMIN lists the managers of a unit of their Organization, with the fields of a person and no more", async () => {
@@ -296,7 +307,7 @@ describe("organizational units: audit, isolation, retrieval and concurrency", ()
       assert.equal((await managersOf(null, w.units.sales)).status, 401);
     });
 
-    test("GET /:id/managers: another Organization's unit is 404 for an ADMIN and for a MANAGER; a SUPER_ADMIN reads any; a bad id is 400", async () => {
+    test("GET /:id/managers: another Organization's unit is 404 for an ADMIN and for a MANAGER; a SUPER_ADMIN reads none (403); the unit's own ADMIN reads it; a bad id is 400", async () => {
       const unknown = await h.req(w.admin, "get", "/api/org-units/00000000-0000-4000-8000-000000000000/managers");
       assert.equal(unknown.status, 404);
       for (const actor of [w.admin, w.manager]) {
@@ -304,7 +315,8 @@ describe("organizational units: audit, isolation, retrieval and concurrency", ()
         assert.equal(res.status, 404);
         assert.deepEqual([res.body.error.code, res.body.error.message], [unknown.body.error.code, unknown.body.error.message]);
       }
-      assert.deepEqual((await managersOf(w.superAdmin, o.units.team)).body.data.map((m) => m.id), [o.manager.id]);
+      assert.equal((await managersOf(w.superAdmin, o.units.team)).status, 403);
+      assert.deepEqual((await managersOf(o.admin, o.units.team)).body.data.map((m) => m.id), [o.manager.id]);
       assert.equal((await h.req(w.admin, "get", "/api/org-units/not-a-uuid/managers")).status, 400);
     });
 
@@ -378,7 +390,8 @@ describe("organizational units: audit, isolation, retrieval and concurrency", ()
       for (let round = 0; round < 8; round += 1) {
         const { organization, unit: first } = await h.createOrganization(`Race ${round}`, `First ${round}`);
         const second = await h.createOrgUnit({ organizationId: organization.id, name: `Second ${round}` });
-        const results = await Promise.all([remove(w.superAdmin, first), remove(w.superAdmin, second)]);
+        const owner = await h.createUser("ADMIN", null, { organizationId: organization.id });
+        const results = await Promise.all([remove(owner, first), remove(owner, second)]);
         assert.deepEqual(results.map((r) => r.status).sort(), [204, 409], `round ${round}: ${JSON.stringify(results.map((r) => r.body))}`);
         assert.equal(results.find((r) => r.status === 409).body.error.code, "LAST_ORG_UNIT");
         assert.equal(await h.ctx.prisma.orgUnit.count({ where: { organizationId: organization.id, isActive: true } }), 1, `round ${round}`);

@@ -7,9 +7,7 @@
 // Needs TEST_DATABASE_URL (see README, "Testing").
 const { describe, test, before, after } = require("node:test");
 const assert = require("node:assert/strict");
-const { spawnSync } = require("node:child_process");
 const crypto = require("node:crypto");
-const path = require("node:path");
 const h = require("../support/db");
 
 const PRIVILEGES = ["SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER"];
@@ -23,9 +21,16 @@ const MODEL = {
   OrgUnit: ["SELECT", "INSERT", "UPDATE"], // units are DEACTIVATED (an UPDATE), never deleted: no runtime operation needs DELETE. UPDATE is COLUMN-level since Phase 4 (see test 13)
   Organization: ["SELECT", "INSERT", "UPDATE"], // Phase 2: a SUPER_ADMIN renames, deactivates and re-activates Organizations (never DELETE); the unit checks need no row lock
   PasswordResetToken: ["SELECT", "INSERT", "UPDATE", "DELETE"],
-  SystemConfiguration: ["SELECT"], // the business time zone: read by the application, changed only by the migration role
+  SystemConfiguration: ["SELECT"], // the business time zone and the accidental-check-out threshold: read by the application, changed only by the owner role
   User: ["SELECT", "INSERT", "UPDATE"],
-  _prisma_migrations: [],
+  // Phase 10: subscriptions and optional modules. The catalog is read-only for the application, a plan is created and fixed, the Organization's subscription / activation / exceptions are
+  // written by a SUPER_ADMIN (UPDATE on columns only, see "the column-level UPDATE" below) and nothing here is ever deleted.
+  Module: ["SELECT"],
+  SubscriptionPlan: ["SELECT", "INSERT"],
+  PlanModule: ["SELECT", "INSERT"],
+  OrganizationSubscription: ["SELECT", "INSERT", "UPDATE"],
+  OrganizationModule: ["SELECT", "INSERT", "UPDATE"],
+  OrganizationModuleException: ["SELECT", "INSERT", "UPDATE"],
 };
 
 const PRIVILEGE_DENIED = /permission denied for (table|schema|database)|must be owner of/i;
@@ -110,8 +115,16 @@ describe("the application runs as a restricted database role", () => {
     });
 
     test("no column-level privilege adds anything, no sequence is reachable, and the role cannot create objects in the schema", async () => {
-      const [columns] = await h.sql(`SELECT count(*)::int AS n FROM information_schema.column_privileges WHERE grantee = $1 AND table_schema = current_schema() AND table_name = '_prisma_migrations'`, role);
-      assert.equal(columns.n, 0);
+      // the tables whose rows are never changed by the application have no UPDATE on ANY column (a column grant would not show as a table privilege)
+      const neverUpdated = ["AuditLog", "ManagerAssignmentHistory", "EmployeeUnitHistory", "Module", "SubscriptionPlan", "PlanModule"];
+      const [columns] = await h.sql(
+        `SELECT count(*)::int AS n FROM information_schema.column_privileges WHERE grantee = $1 AND table_schema = current_schema() AND table_name = ANY($2::text[]) AND privilege_type = 'UPDATE'`,
+        role,
+        neverUpdated,
+      );
+      assert.equal(columns.n, 0, "no UPDATE on any column of an append-only table or of the catalog");
+      const [sequences] = await h.sql(`SELECT count(*)::int AS n FROM pg_sequence q JOIN pg_class c ON c.oid = q.seqrelid WHERE c.relnamespace = current_schema()::regnamespace AND has_sequence_privilege($1, c.oid, 'USAGE, SELECT, UPDATE')`, role);
+      assert.equal(sequences.n, 0, "no sequence is reachable");
       const [schema] = await h.sql(`SELECT has_schema_privilege($1, current_schema(), 'USAGE') AS usage, has_schema_privilege($1, current_schema(), 'CREATE') AS "create"`, role);
       assert.deepEqual({ ...schema }, { usage: true, create: false });
       const [database] = await h.sql(`SELECT has_database_privilege($1, current_database(), 'CONNECT') AS connect, has_database_privilege($1, current_database(), 'CREATE') AS "create"`, role);
@@ -300,7 +313,13 @@ describe("the application runs as a restricted database role", () => {
     });
   });
 
-  describe("9. the migration metadata is invisible to the application", () => {
+  // The live database still has a Prisma migration table (inert, one row) from the history that was retired on purpose; a built test schema has none. The owner creates one here, as
+  // Prisma did, to prove that what a table of the history carried is invisible to the application role: it is not in the model, so it has no privilege at all.
+  describe("9. a Prisma migration table (the live database still has one) is invisible to the application", () => {
+    before(() =>
+      h.exec(`CREATE TABLE "_prisma_migrations" ("id" varchar(36) PRIMARY KEY, "checksum" varchar(64) NOT NULL, "finished_at" timestamptz, "migration_name" varchar(255) NOT NULL, "logs" text, "rolled_back_at" timestamptz, "started_at" timestamptz NOT NULL DEFAULT now(), "applied_steps_count" integer NOT NULL DEFAULT 0)`),
+    );
+    after(() => h.exec(`DROP TABLE "_prisma_migrations"`));
     for (const statement of [
       `SELECT * FROM "_prisma_migrations"`,
       `INSERT INTO "_prisma_migrations" ("id", "checksum", "migration_name", "started_at", "applied_steps_count") VALUES ('x', 'x', 'x', now(), 0)`,
@@ -315,7 +334,7 @@ describe("the application runs as a restricted database role", () => {
     }
   });
 
-  describe("10. the application role can neither change the schema nor run migrations", () => {
+  describe("10. the application role can neither change the schema nor build one", () => {
     for (const statement of [
       `CREATE TABLE "Evil" ("id" integer)`,
       `CREATE FUNCTION evil() RETURNS integer LANGUAGE sql AS 'SELECT 1'`,
@@ -328,6 +347,13 @@ describe("the application runs as a restricted database role", () => {
       `ALTER TABLE "Attendance" DISABLE TRIGGER "Attendance_work_date_consistency"`,
       `DROP TRIGGER "Attendance_legacy_exemption_guard" ON "Attendance"`,
       `DROP TRIGGER "OrgUnit_organization_keeps_unit_active" ON "OrgUnit"`,
+      // Phase 10
+      `DROP INDEX "Attendance_one_void_per_workdate"`,
+      `DROP TRIGGER "Attendance_void_guard" ON "Attendance"`,
+      `ALTER TABLE "Organization" DISABLE TRIGGER "Organization_setup_is_one_way"`,
+      `ALTER TABLE "OrganizationModuleException" DISABLE TRIGGER "OrganizationModuleException_guard"`,
+      `DROP FUNCTION organization_module_effective(text, text)`,
+      `ALTER TABLE "SystemConfiguration" DROP CONSTRAINT "SystemConfiguration_accidental_checkout_range"`,
     ]) {
       test(statement.slice(0, 70), async () => {
         const error = await h.failure(rt.$executeRawUnsafe(statement));
@@ -336,19 +362,11 @@ describe("the application runs as a restricted database role", () => {
       });
     }
 
-    test("`prisma migrate deploy` with the application role fails, and creates nothing", async () => {
-      const url = new URL(h.ctx.runtimeUrl);
+    test("it cannot build a database either: no schema (the structure of an installation) is created by it, and nothing is left behind", async () => {
       const schema = `denied_${crypto.randomBytes(3).toString("hex")}`;
-      url.searchParams.set("schema", schema);
-      const cli = path.join(h.ROOT, "node_modules", "prisma", "build", "index.js");
-      const result = spawnSync(process.execPath, [cli, "migrate", "deploy"], {
-        cwd: h.ROOT,
-        env: { ...process.env, DATABASE_URL: url.href, MIGRATE_DATABASE_URL: url.href },
-        encoding: "utf8",
-        timeout: 120_000,
-      });
-      assert.notEqual(result.status, 0, "the migration run was refused");
-      assert.match(`${result.stdout}\n${result.stderr}`, /denied|permission/i);
+      const error = await h.failure(rt.$executeRawUnsafe(`CREATE SCHEMA "${schema}"`));
+      assert.equal(error?.code, "42501");
+      assert.match(error.message, PRIVILEGE_DENIED);
       const [{ n }] = await h.sql(`SELECT count(*)::int AS n FROM pg_namespace WHERE nspname = $1`, schema);
       assert.equal(n, 0, "no schema was created");
     });

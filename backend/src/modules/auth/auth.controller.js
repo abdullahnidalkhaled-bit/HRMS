@@ -8,11 +8,11 @@ const login = asyncHandler(async (req, res) => {
   res.json(session);
 });
 
-// The same fields as before Phase 2: the Organization of the caller is known to the server, and not part of this answer.
-const me = (req, res) => {
-  const { id, role, orgUnitId, isActive, mustChangePassword } = req.user;
-  res.json({ user: { id, role, orgUnitId, isActive, mustChangePassword } });
-};
+// The fields of before, plus the state of the caller's Organization and the optional modules available to it (auth.service.js, describeSession). The Organization's
+// id is known to the server, and not part of this answer.
+const me = asyncHandler(async (req, res) => {
+  res.json({ user: await authService.describeSession(req.user) });
+});
 
 const logout = asyncHandler(async (req, res) => {
   await authService.logout(req.user.id);

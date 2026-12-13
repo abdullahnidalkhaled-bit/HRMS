@@ -44,11 +44,10 @@ async function withHierarchyLock(operation) {
 }
 
 // ---- the administrators' full trees are cached for a short time (PERF-1) ------------------------------
-// Only a COMPLETE tree, which only an administrator receives, is cached: one per Organization (the key is the Organization an ADMIN
-// belongs to, or the one a SUPER_ADMIN asked for, or "*" for all of them), and it is identical for every administrator who gets it, so
-// there is no per-user data to leak - and one Organization's tree can never be served for another's key. Every hierarchy change clears
-// all of them; other application instances see a change after at most ORG_TREE_CACHE_SECONDS. Managers and employees are never served
-// from this cache.
+// Only a COMPLETE tree, which only an administrator receives, is cached: one per Organization (the key is the Organization the ADMIN
+// belongs to - nobody names one), and it is identical for every administrator who gets it, so there is no per-user data to leak - and
+// one Organization's tree can never be served for another's key. Every hierarchy change clears all of them; other application instances
+// see a change after at most ORG_TREE_CACHE_SECONDS. Managers and employees are never served from this cache.
 let treeCache = new Map(); // key -> { expiresAt, tree }
 // Counts invalidations. A read that STARTED before a hierarchy change committed may finish after the cache was cleared;
 // without this counter it would put its stale tree back into the cache for the whole TTL.
@@ -96,30 +95,48 @@ async function assertNameFree(db, organizationId, parentId, name, excludeId) {
     );
 }
 
-// A child belongs to its parent's Organization. A ROOT unit belongs to the caller's: an ADMIN's own, which they cannot change by naming
-// another (403); a SUPER_ADMIN, who has none, names the Organization of a root unit (organizationId, required for them).
-async function createUnit(actor, { name, parentId, organizationId: named }) {
-  const parent = parentId ?? null;
-  const requested = permissions.resolveOrganization(actor, named);
+// Units are the business of the ADMIN of ONE Organization: the unit belongs to THEIR Organization (read from the database, never named by the request), and a
+// child to its parent's, which is the same (a parent of another Organization does not exist for them: 400, as for an unknown id).
+//
+// ONBOARDING. An Organization that is still IN SETUP (setupCompletedAt NULL) has no unit. Its ADMIN creates the first one - a ROOT unit, nothing else makes sense
+// before it exists (409 ORGANIZATION_SETUP_REQUIRES_ROOT_UNIT) - and that completes the setup, in the SAME transaction: the one-way, exactly-once switch
+// setupCompletedAt NULL -> now (a guarded UPDATE), audited as ORGANIZATION_SETUP_COMPLETED. PostgreSQL refuses to complete a setup without an active unit and to
+// undo a completed one (triggers "Organization_setup_requires_active_unit" and "Organization_setup_is_one_way"). Of two first-unit requests at the same moment the
+// hierarchy lock lets one go first; the other finds the Organization complete and is an ordinary unit creation (or the duplicate-name 409). The Organization's row is
+// locked (FOR NO KEY UPDATE) only while it is pending, so the creation of units in a working Organization never waits for, or blocks, anything about the Organization.
+async function createUnit(actor, { name, parentId }) {
+  permissions.assertOrganizationAdmin(actor);
   const scope = permissions.organizationScope(actor);
+  const parent = parentId ?? null;
   return withHierarchyLock(async (tx) => {
+    const isPending = async (lock) => {
+      const [row] = await tx.$queryRaw`SELECT "setupCompletedAt" FROM "Organization" WHERE "id" = ${scope.organizationId}${lock ? Prisma.sql` FOR NO KEY UPDATE` : Prisma.empty}`;
+      if (!row) throw new AppError(404, "NOT_FOUND", "Organization not found");
+      return row.setupCompletedAt === null;
+    };
+    let pending = await isPending(false);
+    if (pending) pending = await isPending(true); // under the row lock: what is read now is what stays true until this transaction ends
+
+    if (pending && parent) {
+      throw new AppError(409, "ORGANIZATION_SETUP_REQUIRES_ROOT_UNIT", "The first unit of an organization must be a root unit");
+    }
     const parentUnit = parent ? await assertParentExists(tx, parent, scope) : null;
-    if (parentUnit && requested && requested !== parentUnit.organizationId) {
-      throw new AppError(400, "INVALID_HIERARCHY", "The parent unit belongs to another organization");
-    }
-    const organizationId = parentUnit ? parentUnit.organizationId : requested;
-    if (!organizationId) {
-      throw new AppError(400, "INVALID_ORGANIZATION", "organizationId is required to create a root unit");
-    }
-    if (!parentUnit && !(await tx.organization.findUnique({ where: { id: organizationId }, select: { id: true } }))) {
-      throw new AppError(400, "INVALID_ORGANIZATION", "Organization does not exist");
-    }
+    const organizationId = parentUnit ? parentUnit.organizationId : scope.organizationId;
     await assertNameFree(tx, organizationId, parent, name);
     const unit = await tx.orgUnit.create({
       data: { name, parentId: parent, organizationId },
       select: UNIT_SELECT,
     });
     await audit.record(tx, { action: "ORG_UNIT_CREATED", entity: "OrgUnit", entityId: unit.id, organizationId, after: unit });
+
+    if (pending) {
+      const [completed] = await tx.$queryRaw`
+        UPDATE "Organization" SET "setupCompletedAt" = (now() AT TIME ZONE 'UTC'), "updatedAt" = (now() AT TIME ZONE 'UTC')
+         WHERE "id" = ${organizationId} AND "setupCompletedAt" IS NULL
+        RETURNING "setupCompletedAt"`;
+      if (!completed) throw new Error("the setup of the organization was completed by someone else while its row was locked"); // cannot happen: the row is ours
+      await audit.record(tx, { action: "ORGANIZATION_SETUP_COMPLETED", entity: "Organization", entityId: organizationId, organizationId, after: { setupCompletedAt: completed.setupCompletedAt } });
+    }
     return unit;
   });
 }
@@ -137,25 +154,24 @@ function nest(rows) {
 }
 
 // Each role gets its data with its own query, so nobody pays for (or receives) rows they may not see:
-//   SUPER_ADMIN every Organization's units, or the one they ask for (organizationId)
-//   ADMIN       all the units of their own Organization (cached for a few seconds)
+//   ADMIN       all the units of their own Organization (cached for a few seconds); [] while the Organization is being set up
 //   MANAGER     only their own subtree (recursive CTE)
 //   EMPLOYEE    only their own unit (one row)
-async function getTree(actor, { organizationId: named } = {}) {
-  const organizationId = permissions.resolveOrganization(actor, named); // an ADMIN naming another Organization is refused (403)
-  if (permissions.isAdministrator(actor)) {
-    const key = organizationId ?? "*";
-    const cached = treeCache.get(key);
+// The platform identity (SUPER_ADMIN) has no units to see: organizationScope refuses it (403), it never gets "everybody's" tree.
+async function getTree(actor) {
+  const { organizationId } = permissions.organizationScope(actor);
+  if (permissions.isOrganizationAdmin(actor)) {
+    const cached = treeCache.get(organizationId);
     if (cached && cached.expiresAt > Date.now()) return cached.tree;
     const generation = treeGeneration;
     const tree = nest(
       await prisma.orgUnit.findMany({
-        where: { isActive: true, ...(organizationId ? { organizationId } : {}) },
+        where: { isActive: true, organizationId },
         select: { id: true, name: true, parentId: true },
         orderBy: { name: "asc" },
       }),
     );
-    if (orgTreeCacheSeconds > 0 && generation === treeGeneration) treeCache.set(key, { expiresAt: Date.now() + orgTreeCacheSeconds * 1000, tree });
+    if (orgTreeCacheSeconds > 0 && generation === treeGeneration) treeCache.set(organizationId, { expiresAt: Date.now() + orgTreeCacheSeconds * 1000, tree });
     return tree;
   }
 
@@ -170,7 +186,7 @@ async function getTree(actor, { organizationId: named } = {}) {
   return own ? [{ ...own, children: [] }] : [];
 }
 
-// A unit of another Organization does not exist for an ADMIN (404, the answer for an unknown id); a manager or an employee is refused
+// A unit of another Organization does not exist for anybody (404, the answer for an unknown id); a manager or an employee is refused
 // (403) a unit outside their own subtree, as before.
 async function getUnit(actor, id) {
   const unit = await prisma.orgUnit.findFirst({
@@ -213,6 +229,7 @@ async function listUnitManagers(actor, id, query) {
 }
 
 async function updateUnit(actor, id, data) {
+  permissions.assertOrganizationAdmin(actor);
   const scope = permissions.organizationScope(actor);
   return withHierarchyLock(async (tx) => {
     // Everything below is read AFTER the lock was taken, through `tx`, so it cannot be stale. A unit of another Organization is not found.
@@ -288,9 +305,10 @@ async function updateUnit(actor, id, data) {
 // finds the new user (409), or the assignment finds the unit deactivated (400). Without the pair, both pass on a stale state and an
 // active user is left in a deactivated unit (measured: 119 of 120 concurrent rounds).
 async function deleteUnit(actor, id) {
-  const { organizationId: ownOrganizationId } = permissions.organizationScope(actor); // undefined for a SUPER_ADMIN: any Organization
+  permissions.assertOrganizationAdmin(actor);
+  const { organizationId: ownOrganizationId } = permissions.organizationScope(actor);
   // A unit of another Organization is not found - and not even locked: the Organization is part of the locked read.
-  const inOrganization = ownOrganizationId ? Prisma.sql` AND "organizationId" = ${ownOrganizationId}` : Prisma.empty;
+  const inOrganization = Prisma.sql` AND "organizationId" = ${ownOrganizationId}`;
   await withHierarchyLock(async (tx) => {
     const locked = await tx.$queryRaw`SELECT "id" FROM "OrgUnit" WHERE "id" = ${id} AND "isActive"${inOrganization} FOR NO KEY UPDATE`;
     if (locked.length === 0)

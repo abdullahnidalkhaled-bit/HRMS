@@ -20,7 +20,6 @@ describe("atomicity and concurrency of Organizations and accounts", () => {
 
   const newOrganization = (suffix, email = `admin-${suffix}@example.com`) => ({
     name: `Concurrent Organization ${suffix}`,
-    unitName: `HQ ${suffix}`,
     admin: { name: `Admin ${suffix}`, email, password: PASSWORD },
   });
   const count = async (table, where = "true") => (await h.sql(`SELECT count(*)::int AS n FROM "${table}" WHERE ${where}`))[0].n;
@@ -29,7 +28,7 @@ describe("atomicity and concurrency of Organizations and accounts", () => {
   describe("a failing audit write undoes the WHOLE operation (and the answer is an error, never a half-success)", () => {
     // [description, actor, method, route, body] - every one of these is audited in the same transaction as its change
     const operations = () => [
-      ["create an Organization (with its unit and ADMIN)", w.superAdmin, "post", "/api/organizations", newOrganization("atomic")],
+      ["create an Organization (in setup, with its ADMIN)", w.superAdmin, "post", "/api/organizations", newOrganization("atomic")],
       ["rename an Organization", w.superAdmin, "patch", `/api/organizations/${w.organization.id}`, { name: "Renamed" }],
       ["deactivate an Organization (and revoke every token of its people)", w.superAdmin, "patch", `/api/organizations/${w.organization.id}`, { isActive: false }],
       ["create an account", w.admin, "post", "/api/users", { name: "New Person", email: "new.person@example.com", password: PASSWORD, role: "EMPLOYEE", orgUnitId: w.units.sales.id }],
@@ -76,18 +75,20 @@ describe("atomicity and concurrency of Organizations and accounts", () => {
       assert.ok(answers.filter((a) => a.status === 409).every((a) => a.body.error.code === "CONFLICT"));
 
       assert.equal(await count("Organization"), before.organizations + 1, "one Organization");
-      assert.equal(await count("OrgUnit"), before.units + 1, "one unit");
+      assert.equal(await count("OrgUnit"), before.units, "no unit: the Organization is born in setup, its ADMIN creates the first one");
       assert.equal(await count("User"), before.users + 1, "one account");
-      assert.equal(await count("AuditLog"), before.audit + 3, "ORGANIZATION_CREATED, ORG_UNIT_CREATED, USER_CREATED - once");
-      assert.equal(await count("Organization", `NOT EXISTS (SELECT 1 FROM "OrgUnit" u WHERE u."organizationId" = "Organization"."id" AND u."isActive")`), 0, "no Organization without its unit");
+      assert.equal(await count("AuditLog"), before.audit + 2, "ORGANIZATION_CREATED, USER_CREATED - once");
+      assert.equal(await count("Organization", `"setupCompletedAt" IS NULL`), 1, "the one that was made is in setup");
+      assert.equal(await count("Organization", `"setupCompletedAt" IS NOT NULL AND NOT EXISTS (SELECT 1 FROM "OrgUnit" u WHERE u."organizationId" = "Organization"."id" AND u."isActive")`), 0, "no OPERATIONAL Organization without its unit");
       assert.equal(await count("Organization", `NOT EXISTS (SELECT 1 FROM "User" a WHERE a."organizationId" = "Organization"."id" AND a."role" = 'ADMIN' AND a."isActive")`), 0, "no Organization without its ADMIN");
     });
 
-    test("SIX different Organizations at once: all are created, each complete, and nothing deadlocks or fails", async () => {
+    test("SIX different Organizations at once: all are created, each with its ADMIN, and nothing deadlocks or fails", async () => {
       const answers = await Promise.all(Array.from({ length: 6 }, (_, n) => h.req(w.superAdmin, "post", "/api/organizations", newOrganization(n))));
       assert.deepEqual(statuses(answers), Array(6).fill(201), JSON.stringify(answers.map((a) => a.body.error)));
       for (const answer of answers) {
-        assert.equal(await count("OrgUnit", `"organizationId" = '${answer.body.id}' AND "isActive"`), 1);
+        assert.equal(await count("OrgUnit", `"organizationId" = '${answer.body.id}'`), 0, "born without a unit");
+        assert.equal(await count("Organization", `"id" = '${answer.body.id}' AND "setupCompletedAt" IS NULL`), 1, "born in setup");
         assert.equal(await count("User", `"organizationId" = '${answer.body.id}' AND "role" = 'ADMIN' AND "mustChangePassword"`), 1);
       }
       assert.equal(new Set(answers.map((a) => a.body.admin.email)).size, 6);

@@ -8,7 +8,10 @@ const h = require("../support/db");
 //
 // PHASE 2 CHANGED WHO REMOVES AN ADMINISTRATOR, not the rule. In Phase 1 an ADMIN could deactivate or demote another ADMIN; since Phase 2 only a
 // SUPER_ADMIN manages ADMIN accounts (an ADMIN is refused with 403), so the actors of these cases are SUPER_ADMINs and the rule is per
-// ORGANIZATION: the last active ADMIN of an Organization stays, whatever other Organizations have. (The same rule, enforced by PostgreSQL too, is
+// ORGANIZATION: the last active ADMIN of an Organization stays, whatever other Organizations have.
+// PHASE 10 TOOK THE LAST WAY OF "DEMOTING" AN ADMINISTRATOR AWAY: the platform identity manages ADMIN accounts (create, activate, deactivate) but never moves a person between
+// roles (403 ROLE_ELEVATION), and an ADMIN cannot touch an ADMIN at all. So an administrator is removed by DEACTIVATION only, and every race below is between deactivations;
+// that no request can demote one is asserted here as well. (The database refuses a demotion by any writer too: tests/database.) (The same rule, enforced by PostgreSQL too, is
 // tested in tests/database/last-privileged-account-protection.integration.test.js; the SUPER_ADMIN's own last-account rule in
 // tests/users/last-super-admin.integration.test.js.)
 const ADMIN_LOCK_KEY = 71_540_203;
@@ -24,7 +27,7 @@ describe("the last active administrator of an Organization (SEC-6)", () => {
   const admins = (n, organizationId) => Promise.all(Array.from({ length: n }, () => h.createUser("ADMIN", null, organizationId ? { organizationId } : {})));
   const supers = (n) => Promise.all(Array.from({ length: n }, () => h.createUser("SUPER_ADMIN")));
   const deactivate = (actor, target) => h.req(actor, "delete", `/api/users/${target.id}`);
-  // Phase 1: an ADMIN has no unit and an active EMPLOYEE has one, so a demotion names the unit in the same request.
+  // A demotion names the unit in the same request (an active EMPLOYEE has one). Since Phase 10 NOBODY may ask for it for an ADMIN: every call is a 403.
   const demote = (actor, target, unit = h.ctx.mainUnit) => h.req(actor, "patch", `/api/users/${target.id}`, { role: "EMPLOYEE", orgUnitId: unit.id });
   // A race needs an Organization of its own: a survivor of an earlier round would be "another administrator", and both removals would be legitimate.
   let organizations = 0;
@@ -81,19 +84,23 @@ describe("the last active administrator of an Organization (SEC-6)", () => {
       const refused = await deactivate(root, a);
       assert.equal(refused.status, 409, "not even the SUPER_ADMIN can remove the last administrator of an Organization");
       assert.equal(refused.body.error.code, "LAST_ADMIN");
-      assert.equal((await demote(root, a)).status, 409);
+      assert.equal((await h.req(root, "patch", `/api/users/${a.id}`, { isActive: false })).status, 409, "the same through the update");
       assert.equal(await activeAdmins([a.id, b.id]), 1);
       assert.equal((await stored(a.id)).isActive, true);
     });
 
-    test("demoting the other administrator works, and re-activating brings a second one back", async () => {
+    test("nobody can demote an administrator (a SUPER_ADMIN gets 403 ROLE_ELEVATION): the way to remove one is deactivation, and re-activating brings a second one back", async () => {
       const [a, b] = await admins(2);
       const [root] = await supers(1);
-      assert.equal((await demote(root, b)).status, 200);
-      assert.equal((await stored(b.id)).role, "EMPLOYEE");
+      const refused = await demote(root, b);
+      assert.equal(refused.status, 403);
+      assert.equal(refused.body.error.code, "FORBIDDEN");
+      assert.equal((await h.req(root, "patch", `/api/users/${b.id}`, { role: "MANAGER", orgUnitId: h.ctx.mainUnit.id })).status, 403);
+      assert.equal((await stored(b.id)).role, "ADMIN", "nothing changed");
+      assert.equal(await activeAdmins([a.id, b.id]), 2);
+      assert.equal((await deactivate(root, b)).status, 200);
       assert.equal(await activeAdmins([a.id, b.id]), 1);
-      // promoting back: an ADMIN has no unit, so the unit is cleared in the same request (Phase 1)
-      assert.equal((await h.req(root, "patch", `/api/users/${b.id}`, { role: "ADMIN", orgUnitId: null })).status, 200);
+      assert.equal((await h.req(root, "patch", `/api/users/${b.id}`, { isActive: true })).status, 200, "re-activation by the platform identity");
       assert.equal(await activeAdmins([a.id, b.id]), 2);
     });
 
@@ -106,7 +113,8 @@ describe("the last active administrator of an Organization (SEC-6)", () => {
       const refused = await deactivate(root, lone);
       assert.equal(refused.status, 409, "but the second Organization has only this one");
       assert.equal(refused.body.error.code, "LAST_ADMIN");
-      assert.equal((await demote(root, lone, other.unit)).status, 409);
+      assert.equal((await h.req(root, "patch", `/api/users/${lone.id}`, { isActive: false })).status, 409, "the same through the update");
+      assert.equal((await demote(root, lone, other.unit)).status, 403, "and a demotion is not possible for anybody");
       assert.equal(await activeAdmins([big1.id, big2.id, lone.id]), 2);
     });
 
@@ -155,13 +163,21 @@ describe("the last active administrator of an Organization (SEC-6)", () => {
     }
 
     test("both deactivate each other's counterpart", () => race("deactivate/deactivate", (a, b, s1, s2) => [deactivate(s1, b), deactivate(s2, a)]));
-    test("both demote", () => race("demote/demote", (a, b, s1, s2, unit) => [demote(s1, b, unit), demote(s2, a, unit)]));
-    test("one deactivates while the other demotes", () => race("deactivate/demote", (a, b, s1, s2, unit) => [deactivate(s1, b), demote(s2, a, unit)]));
     test("the same through PATCH isActive=false", () =>
       race("patch/patch", (a, b, s1, s2) => [
         h.req(s1, "patch", `/api/users/${b.id}`, { isActive: false }),
         h.req(s2, "patch", `/api/users/${a.id}`, { isActive: false }),
       ]));
+
+    test("nobody can demote the administrators of one Organization at once either: every request is refused (403) and both stay", async () => {
+      const { organization, unit } = await freshOrganization();
+      const [a, b] = await admins(2, organization.id);
+      const [s1, s2] = await supers(2);
+      const results = await Promise.all([demote(s1, b, unit), demote(s2, a, unit), deactivate(s1, b).then((r) => ({ ...r, deactivation: true }))]);
+      assert.deepEqual(results.slice(0, 2).map((r) => r.status), [403, 403]);
+      assert.equal(results[2].status, 200, "the deactivation is the only way, and it is allowed once");
+      assert.equal(await activeAdmins([a.id, b.id]), 1);
+    });
 
     test("a ring of three: each SUPER_ADMIN removes the next administrator", async () => {
       for (let round = 0; round < 6; round += 1) {
@@ -179,10 +195,10 @@ describe("the last active administrator of an Organization (SEC-6)", () => {
 
     test("five requests removing administrators at once: never zero, and the books balance", async () => {
       for (let round = 0; round < 5; round += 1) {
-        const { organization, unit } = await freshOrganization();
+        const { organization } = await freshOrganization();
         const group = await admins(5, organization.id);
         const roots = await supers(5);
-        const results = await Promise.all(group.map((_, i) => (i % 2 ? deactivate(roots[i], group[(i + 1) % 5]) : demote(roots[i], group[(i + 2) % 5], unit))));
+        const results = await Promise.all(group.map((_, i) => (i % 2 ? deactivate(roots[i], group[(i + 1) % 5]) : deactivate(roots[i], group[(i + 2) % 5]))));
         const remaining = await activeAdmins(group.map((u) => u.id));
         assert.ok(remaining >= 1, `round ${round}: ${results.map((r) => r.status)}`);
         assert.ok(results.every((r) => [200, 409].includes(r.status)), results.map((r) => r.status).join(","));
@@ -224,22 +240,22 @@ describe("the last active administrator of an Organization (SEC-6)", () => {
       assert.equal((await stored(b.id)).isActive, false);
     });
 
-    test("a role change waits for the lock too", async () => {
-      const [, b] = await admins(2);
-      const [root] = await supers(1);
+    test("a role change waits for the lock too (an ADMIN moving a MANAGER to EMPLOYEE: the change that COULD remove an administrator is not told apart in advance)", async () => {
+      const [a] = await admins(1);
+      const manager = await h.createUser("MANAGER");
       let pending;
       await withAdminLockHeld(async () => {
         let settled = false;
-        pending = Promise.resolve(demote(root, b)).then((res) => {
+        pending = Promise.resolve(h.req(a, "patch", `/api/users/${manager.id}`, { role: "EMPLOYEE" })).then((res) => {
           settled = true;
           return res;
         });
         await sleep(600);
         assert.equal(settled, false);
-        assert.equal((await stored(b.id)).role, "ADMIN");
+        assert.equal((await stored(manager.id)).role, "MANAGER");
       });
       assert.equal((await pending).status, 200);
-      assert.equal((await stored(b.id)).role, "EMPLOYEE");
+      assert.equal((await stored(manager.id)).role, "EMPLOYEE");
     });
 
     test("a change that cannot remove an administrator does not need the lock (a rename goes straight through)", async () => {
@@ -254,13 +270,14 @@ describe("the last active administrator of an Organization (SEC-6)", () => {
     });
 
     test("the lock is released when the request fails (no leaked lock after an error)", async () => {
-      const [, b] = await admins(2);
+      const [a, b] = await admins(2);
       const [root] = await supers(1);
       const ghost = "3f8d9c1e-5b7a-4e2f-9a6b-1c2d3e4f5a6b";
-      assert.equal((await h.req(root, "patch", `/api/users/${ghost}`, { role: "EMPLOYEE" })).status, 404);
-      assert.equal((await h.req(root, "patch", `/api/users/${b.id}`, { role: "EMPLOYEE", isActive: false, orgUnitId: ghost })).status, 400);
+      assert.equal((await h.req(root, "patch", `/api/users/${ghost}`, { isActive: false })).status, 404);
+      assert.equal((await deactivate(root, b)).status, 200);
+      assert.equal((await deactivate(root, a)).status, 409, "this one fails INSIDE the lock (the last administrator)");
       const started = Date.now();
-      assert.equal((await deactivate(root, b)).status, 200, "a later request is not blocked");
+      assert.equal((await h.req(root, "patch", `/api/users/${b.id}`, { isActive: true })).status, 200, "a later request is not blocked");
       assert.ok(Date.now() - started < 2000);
     });
   });

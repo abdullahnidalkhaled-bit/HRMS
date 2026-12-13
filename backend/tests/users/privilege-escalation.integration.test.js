@@ -61,15 +61,45 @@ describe("users: privilege escalation", () => {
       assert.equal((await h.req(w.manager, "post", "/api/users", { name: "X Y", email: "x@hr.test", password: PASSWORD })).status, 403);
     });
 
-    test("cannot modify users, not even inside their own unit tree", async () => {
+    // PHASE 10: a manager's ONE power over somebody else's account is to activate or deactivate an EMPLOYEE of their unit subtree, by PATCH with isActive as the ONLY field
+    // (the rules of that path, its concurrency and its audit: tests/managers). Everything else is exactly as it was: a 403.
+    test("cannot modify users - not a name, a role, a unit, an e-mail, a password - not even inside their own unit tree; and not a status outside it", async () => {
       const inside = JSON.stringify(await stored(w.employee));
       const outside = JSON.stringify(await stored(w.outsider));
-      for (const body of [{ role: "MANAGER" }, { name: "Renamed" }, { isActive: false }]) {
-        assert.equal((await patch(w.manager, w.employee, body)).status, 403, `inside: ${JSON.stringify(body)}`);
+      for (const body of [
+        { role: "MANAGER" },
+        { role: "EMPLOYEE", isActive: false },
+        { name: "Renamed" },
+        { name: "Renamed", isActive: false },
+        { email: "x@hr.test" },
+        { orgUnitId: w.units.ops.id },
+        { password: "Another-Passw0rd" },
+        { isActive: false, orgUnitId: w.units.ops.id },
+      ]) {
+        const res = await patch(w.manager, w.employee, body);
+        assert.equal(res.status, 403, `inside: ${JSON.stringify(body)}`);
+        assert.equal(res.body.error.code, "FORBIDDEN");
+      }
+      for (const body of [{ role: "MANAGER" }, { name: "Renamed" }, { isActive: false }, { isActive: true }]) {
         assert.equal((await patch(w.manager, w.outsider, body)).status, 403, `outside: ${JSON.stringify(body)}`);
       }
-      assert.equal(JSON.stringify(await stored(w.employee)), inside);
+      assert.equal(JSON.stringify(await stored(w.employee)), inside, "a refused request changed nothing");
       assert.equal(JSON.stringify(await stored(w.outsider)), outside);
+    });
+
+    test("the ONE exception: isActive alone, on an EMPLOYEE of their subtree - and it never reaches a manager, an administrator or themselves", async () => {
+      const res = await patch(w.manager, w.employee, { isActive: false });
+      assert.equal(res.status, 200, JSON.stringify(res.body));
+      assert.equal((await stored(w.employee)).isActive, false);
+      assert.equal((await patch(w.manager, w.employee, { isActive: true })).status, 200, "and back");
+      const others = [w.outsiderManager, w.admin, w.superAdmin];
+      for (const target of others) {
+        const before = JSON.stringify(await stored(target));
+        assert.equal((await patch(w.manager, target, { isActive: false })).status, target === w.superAdmin ? 404 : 403, `${target.role}`);
+        assert.equal(JSON.stringify(await stored(target)), before);
+      }
+      assert.equal((await patch(w.manager, w.manager, { isActive: false })).status, 403, "themselves: the same refusal as before");
+      assert.equal((await stored(w.manager)).isActive, true);
     });
 
     test("cannot read users outside their unit tree", async () => {

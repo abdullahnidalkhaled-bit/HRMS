@@ -26,10 +26,15 @@ const { describeError } = require("./safeError");
 const ALLOWED_FIELDS = {
   // transferId: the EmployeeUnitHistory row an EMPLOYEE_TRANSFERRED / EMPLOYEE_UNIT_ASSIGNED event points at (Phase 4)
   User: ["name", "email", "role", "isActive", "orgUnitId", "mustChangePassword", "passwordChanged", "sessionsRevoked", "transferId"],
-  Organization: ["name", "isActive", "sessionsRevoked"],
+  Organization: ["name", "isActive", "sessionsRevoked", "setupCompletedAt"], // setupCompletedAt: ORGANIZATION_SETUP_COMPLETED (the first unit was created)
+  // Subscriptions and modules (Phase 10). Codes, never ids of secrets; the reason of an exception is free text written by a SUPER_ADMIN.
+  SubscriptionPlan: ["code", "name", "moduleCodes"],
+  OrganizationSubscription: ["planCode"], // NULL = no plan
+  OrganizationModule: ["moduleCode", "isEnabled"],
+  OrganizationModuleException: ["moduleCode", "reason", "revokeReason"],
   ManagerAssignment: ["unitId"], // the unit a MANAGER was put into (after) and taken out of (before): ManagerAssignmentHistory has the full row
   OrgUnit: ["name", "parentId", "isActive"], // isActive: a unit is deactivated, never deleted (ORG_UNIT_DEACTIVATED)
-  Attendance: ["workDate", "checkInAt", "checkOutAt", "autoClosed", "correctedAt", "orgUnitId", "timeZoneSnapshot"], // orgUnitId: the unit the session was recorded in (the snapshot)
+  Attendance: ["workDate", "checkInAt", "checkOutAt", "autoClosed", "correctedAt", "orgUnitId", "timeZoneSnapshot", "voidedAt", "voidReason"], // orgUnitId: the unit the session was recorded in (the snapshot)
 };
 const SECRET_NAME = /pass|token|secret|hash|authorization|cookie|credential/i;
 // Two fields have "password" in their name but are only yes/no flags ("a password was changed", "the user must choose a

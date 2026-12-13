@@ -174,7 +174,7 @@ describe("authentication", () => {
     test("a role change takes effect on the very next request, with the SAME token's identity but the NEW rights", async () => {
       const w = await seedWorld();
       assert.equal((await h.req(w.manager, "get", "/api/users")).status, 200);
-      const demoted = await h.req(w.superAdmin, "patch", `/api/users/${w.manager.id}`, { role: "EMPLOYEE" });
+      const demoted = await h.req(w.admin, "patch", `/api/users/${w.manager.id}`, { role: "EMPLOYEE" }); // an ADMIN moves people between MANAGER and EMPLOYEE (the platform identity does not)
       assert.equal(demoted.status, 200, JSON.stringify(demoted.body));
       assert.equal((await h.req(w.manager, "get", "/api/users")).status, 401, "the old token ended with the role change (SEC)");
       const fresh = await h.freshToken(w.manager);

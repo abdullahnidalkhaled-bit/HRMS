@@ -6,6 +6,7 @@ const AppError = require("../../utils/AppError");
 const audit = require("../../utils/audit");
 const mailer = require("../../utils/mailer");
 const { hashPassword, needsRehash, verifyPassword } = require("../../utils/password");
+const { effectiveModuleCodes } = require("../../utils/modules");
 const { createToken } = require("../../utils/token");
 const { describeError } = require("../../utils/safeError");
 
@@ -46,6 +47,24 @@ async function login(email, password) {
   return {
     token: createToken(user),
     user: { id: user.id, name: user.name, email: user.email, role: user.role, mustChangePassword: user.mustChangePassword },
+  };
+}
+
+// GET /api/auth/me: who the caller is, as the server knows it (`user` comes from the database, loaded by middlewares/authenticate.js), and what the caller's
+// Organization allows them:
+//   organization  { setupComplete } for somebody who belongs to an Organization (false: its first unit has not been created, and nothing but that works yet), null
+//                 for the platform identity (SUPER_ADMIN), which belongs to none. The Organization's id and state are for the server's own use and are not returned
+//   modules       the codes of the OPTIONAL modules that are available to the Organization (activated and entitled: utils/modules.js), sorted; [] for the platform
+//                 identity. The core capabilities are not modules and are not listed. It is for the interface's navigation only: every operation checks it again
+async function describeSession(user) {
+  return {
+    id: user.id,
+    role: user.role,
+    orgUnitId: user.orgUnitId,
+    isActive: user.isActive,
+    mustChangePassword: user.mustChangePassword,
+    organization: user.organizationId ? { setupComplete: user.organizationSetupComplete === true } : null,
+    modules: await effectiveModuleCodes(prisma, user.organizationId),
   };
 }
 
@@ -139,4 +158,4 @@ async function resetPassword(token, newPassword) {
   });
 }
 
-module.exports = { login, logout, requestPasswordReset, resetPassword };
+module.exports = { login, describeSession, logout, requestPasswordReset, resetPassword };

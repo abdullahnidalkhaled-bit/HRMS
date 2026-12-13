@@ -28,7 +28,13 @@ const listAttendanceQuerySchema = z
     from: dateString.optional(),
     to: dateString.optional(),
     userId: z.string().uuid().optional(),
-    organizationId: z.string().uuid().optional(), // a SUPER_ADMIN narrows the list to one Organization; for anybody else it must be their own
+    organizationId: z.string().uuid().optional(), // accepted for compatibility, never believed: it must be the caller's own Organization (403 otherwise)
+    // Voided sessions (accidental check-outs) are left out of every list. Asking for them is honoured only for who may see them (utils/permissions.js,
+    // voidedAttendanceVisibility: an ADMIN, every one of the Organization; an EMPLOYEE, their own in /me); for everybody else it is ignored.
+    includeVoided: z
+      .enum(["true", "false"])
+      .transform((v) => v === "true")
+      .optional(),
   })
   .refine((q) => !q.from || !q.to || q.from <= q.to, {
     message: '"from" must not be after "to"',

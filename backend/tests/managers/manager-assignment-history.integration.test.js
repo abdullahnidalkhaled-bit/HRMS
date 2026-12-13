@@ -58,11 +58,15 @@ describe("manager assignment history", () => {
       assert.equal(await h.ctx.prisma.auditLog.count({ where: { action: "USER_ROLE_CHANGED", subjectUserId: w.employee.id } }), 1);
     });
 
-    test("an ADMIN made a manager by a SUPER_ADMIN (role MANAGER with a unit in the same request) is recorded in their Organization", async () => {
-      const res = await patch(w.superAdmin, o.admin.id, { role: "MANAGER", orgUnitId: o.units.team.id });
-      assert.equal(res.status, 200, JSON.stringify(res.body));
-      const [row] = await rows(o.admin.id);
-      assert.deepEqual([row.previousUnitId, row.newUnitId, row.organizationId, row.actorId], [null, o.units.team.id, o.organization.id, w.superAdmin.id]);
+    test("Phase 10: an ADMIN account cannot be made a manager by anybody - not by the SUPER_ADMIN (the platform never moves a person between roles), not by another ADMIN: 403, and no assignment row is written", async () => {
+      const before = await h.ctx.prisma.managerAssignmentHistory.count();
+      for (const actor of [w.superAdmin, o.secondAdmin]) {
+        const res = await patch(actor, o.admin.id, { role: "MANAGER", orgUnitId: o.units.team.id });
+        assert.equal(res.status, 403, JSON.stringify(res.body));
+      }
+      assert.equal(await h.ctx.prisma.managerAssignmentHistory.count(), before);
+      assert.equal((await h.ctx.prisma.user.findUnique({ where: { id: o.admin.id } })).role, "ADMIN");
+      assert.equal((await assignmentAudits()).length, 0);
     });
 
     test("a legacy INACTIVE manager with no unit gets none until a unit is given: then an initial assignment, and re-activating records nothing more", async () => {
@@ -130,19 +134,21 @@ describe("manager assignment history", () => {
 
   describe("the timeline is read by administrators", () => {
     async function story() {
-      // Sales -> Empty (with a reason) -> Ops (by the SUPER_ADMIN) -> back to Sales
+      // Sales -> Empty (with a reason) -> Ops (by a second ADMIN of the Organization) -> back to Sales
+      const secondAdmin = await h.createUser("ADMIN");
       assert.equal((await h.req(w.admin, "put", `/api/managers/${w.manager.id}/assignment`, { orgUnitId: w.units.empty.id, reason: "Opening the branch" })).status, 200);
-      assert.equal((await h.req(w.superAdmin, "put", `/api/managers/${w.manager.id}/assignment`, { orgUnitId: w.units.ops.id })).status, 200);
+      assert.equal((await h.req(secondAdmin, "put", `/api/managers/${w.manager.id}/assignment`, { orgUnitId: w.units.ops.id })).status, 200);
       assert.equal((await patch(w.admin, w.manager.id, { orgUnitId: w.units.sales.id })).status, 200);
+      return secondAdmin;
     }
 
     test("newest first, one entry per assignment, with the unit names, the actor and the reason; and it is the same story as the database's", async () => {
-      await story();
+      const secondAdmin = await story();
       const res = await timeline(w.admin, w.manager.id);
       assert.equal(res.status, 200, JSON.stringify(res.body));
       assert.deepEqual(res.body.meta, { page: 1, limit: 20, total: 4, totalPages: 1 });
       assert.deepEqual(res.body.data.map((r) => [r.previousUnit?.name ?? null, r.newUnit.name]), [["Ops", "Sales"], ["Empty", "Ops"], ["Sales", "Empty"], [null, "Sales"]]);
-      assert.deepEqual(res.body.data.map((r) => r.actorId), [w.admin.id, w.superAdmin.id, w.admin.id, null]);
+      assert.deepEqual(res.body.data.map((r) => r.actorId), [w.admin.id, secondAdmin.id, w.admin.id, null]);
       assert.deepEqual(res.body.data.map((r) => r.reason), [null, null, "Opening the branch", null]);
       assert.deepEqual(Object.keys(res.body.data[0]).sort(), ["actorId", "createdAt", "effectiveAt", "id", "managerId", "newUnit", "newUnitId", "previousUnit", "previousUnitId", "reason"], "an ADMIN's rows do not name the Organization");
       const effective = res.body.data.map((r) => Date.parse(r.effectiveAt));
@@ -160,10 +166,11 @@ describe("manager assignment history", () => {
       assert.equal((await timeline(w.admin, w.manager.id, "?page=0")).status, 400);
     });
 
-    test("a SUPER_ADMIN reads any manager's timeline, with the Organization; an ADMIN reads their own Organization's only (the other is a 404, the unknown id's answer)", async () => {
-      const own = await timeline(w.superAdmin, o.manager.id);
+    test("Phase 10: a SUPER_ADMIN reads NO manager's timeline (403, the unknown id included: nothing to probe); an ADMIN reads their own Organization's only (the other is a 404, the unknown id's answer)", async () => {
+      for (const target of [o.manager.id, w.manager.id, "00000000-0000-4000-8000-000000000000"]) assert.equal((await timeline(w.superAdmin, target)).status, 403, target);
+      const own = await timeline(o.admin, o.manager.id);
       assert.equal(own.status, 200);
-      assert.equal(own.body.data[0].organizationId, o.organization.id);
+      assert.ok(!("organizationId" in own.body.data[0]), "an ADMIN's rows do not name the Organization");
       const foreign = await timeline(w.admin, o.manager.id);
       assert.equal(foreign.status, 404);
       const unknown = await timeline(w.admin, "00000000-0000-4000-8000-000000000000");
@@ -227,8 +234,9 @@ describe("manager assignment history", () => {
   describe("the history cannot be changed through the API, and is not the audit trail", () => {
     test("there is no route that writes it: PUT, POST, PATCH and DELETE on /assignments, and DELETE or PATCH of a row, are not found", async () => {
       for (const [method, path] of [["put", `/api/managers/${w.manager.id}/assignments`], ["post", `/api/managers/${w.manager.id}/assignments`], ["patch", `/api/managers/${w.manager.id}/assignments`], ["delete", `/api/managers/${w.manager.id}/assignments`], ["delete", `/api/managers/${w.manager.id}`], ["get", `/api/managers/${w.manager.id}`]]) {
-        const res = await h.req(w.superAdmin, method, path, method === "get" || method === "delete" ? undefined : {});
+        const res = await h.req(w.admin, method, path, method === "get" || method === "delete" ? undefined : {});
         assert.equal(res.status, 404, `${method} ${path}`);
+        assert.equal((await h.req(w.superAdmin, method, path, method === "get" || method === "delete" ? undefined : {})).status, 403, `the platform identity is refused before any route is matched: ${method} ${path}`);
       }
       assert.equal(await h.ctx.prisma.managerAssignmentHistory.count(), 3, "the three fixtures' initial rows are all there is");
     });

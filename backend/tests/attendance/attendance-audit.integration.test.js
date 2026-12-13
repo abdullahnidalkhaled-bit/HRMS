@@ -7,8 +7,9 @@ const net = require("node:net");
 const path = require("node:path");
 const h = require("../support/db");
 const { seedWorld } = require("../support/world");
+const { ageOpenSession } = require("./attendance-support");
 
-const ATTENDANCE_ACTIONS = ["ATTENDANCE_CHECKED_IN", "ATTENDANCE_CHECKED_OUT", "ATTENDANCE_AUTO_CLOSED", "ATTENDANCE_CORRECTED"];
+const ATTENDANCE_ACTIONS = ["ATTENDANCE_CHECKED_IN", "ATTENDANCE_CHECKED_OUT", "ATTENDANCE_VOIDED", "ATTENDANCE_AUTO_CLOSED", "ATTENDANCE_CORRECTED"];
 
 describe("attendance: the audit trail", () => {
   let w;
@@ -52,8 +53,9 @@ describe("attendance: the audit trail", () => {
       assert.ok(Math.abs(row.createdAt.getTime() - Date.parse(res.body.checkInAt)) < 5_000, "the audit time is the database clock, next to the check-in");
     });
 
-    test("CHECK-OUT: the session before (open) and after (closed), by the employee", async () => {
+    test("CHECK-OUT: the session before (open) and after (closed), by the employee (an ordinary session: it lasted longer than the accidental-check-out threshold)", async () => {
       const created = (await checkIn(w.manager)).body;
+      await ageOpenSession(w.manager);
       const out = await checkOut(w.manager);
       assert.equal(out.status, 200);
       const [, closed] = await rows();
@@ -224,14 +226,17 @@ describe("attendance: the audit trail", () => {
     test("NO SECRET is in any attendance row: only allowlisted fields, no password, hash or token - whatever the operation", async () => {
       const o = await require("../support/world").seedOtherOrganization();
       await checkIn(w.employee);
-      await checkOut(w.employee);
+      await checkOut(w.employee); // within the threshold: an ACCIDENTAL check-out, voided (ATTENDANCE_VOIDED)
+      await checkIn(w.outsider);
+      await ageOpenSession(w.outsider);
+      await checkOut(w.outsider); // an ordinary check-out (ATTENDANCE_CHECKED_OUT)
       await h.seedSession(w.manager, { checkedInHoursAgo: 40 });
       await service.closeStaleSessions();
       const session = await h.seedSession(w.peer, { checkedInHoursAgo: 6, workedHours: 2 });
       await h.req(w.admin, "patch", `/api/attendance/${session.id}`, { checkOutAt: hoursAfter(session, 4), reason: "Correction with a note: not a password" });
       await h.req(o.admin, "patch", `/api/attendance/${session.id}`, { checkOutAt: hoursAfter(session, 5), reason: "Cross-Organization attempt" });
       const all = await h.ctx.prisma.auditLog.findMany({ where: { OR: [{ action: { in: ATTENDANCE_ACTIONS } }, { action: "ATTENDANCE_CORRECTION_DENIED" }] } });
-      assert.deepEqual([...new Set(all.map((r) => r.action))].sort(), ["ATTENDANCE_AUTO_CLOSED", "ATTENDANCE_CHECKED_IN", "ATTENDANCE_CHECKED_OUT", "ATTENDANCE_CORRECTED", "ATTENDANCE_CORRECTION_DENIED"], "every kind of event was exercised");
+      assert.deepEqual([...new Set(all.map((r) => r.action))].sort(), ["ATTENDANCE_AUTO_CLOSED", "ATTENDANCE_CHECKED_IN", "ATTENDANCE_CHECKED_OUT", "ATTENDANCE_CORRECTED", "ATTENDANCE_CORRECTION_DENIED", "ATTENDANCE_VOIDED"], "every kind of event was exercised");
       const allowed = new Set(require(path.join(h.ROOT, "src", "utils", "audit.js")).ALLOWED_FIELDS.Attendance);
       for (const row of all) {
         for (const side of [row.before, row.after]) for (const key of Object.keys(side ?? {})) assert.ok(allowed.has(key), `${row.action}: unexpected field ${key}`);

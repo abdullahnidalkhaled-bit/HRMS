@@ -1,12 +1,14 @@
 -- The complete permission model of the APPLICATION database role (least privilege). One statement, safe to run again.
 --
 -- WHO RUNS WHAT
---   migration role   owns the tables and runs `prisma migrate deploy` (MIGRATE_DATABASE_URL). A superuser in development.
---   application role connects as DATABASE_URL and runs every request. It owns nothing, cannot create objects, cannot run
---                    migrations and has only the privileges listed below. Default name: hr_app.
+--   owner role       owns the tables and changes the structure of the database directly, with SQL (MIGRATE_DATABASE_URL; README, "Database"). A
+--                    superuser in development. (The Prisma migrations were retired on purpose: nothing here runs `prisma migrate`.)
+--   application role connects as DATABASE_URL and runs every request. It owns nothing, cannot create objects, cannot change the
+--                    structure and has only the privileges listed below. Default name: hr_app.
 --
--- WHEN: after every `prisma migrate deploy` (a new table is invisible to the application role until this has run: that is
--- intentional, nothing depends on default privileges), as the migration role (it needs to be able to GRANT and to ALTER ROLE):
+-- WHEN: after every change to the structure that adds a table or a column the application writes (a new table is invisible to the
+-- application role until this has run: that is intentional, nothing depends on default privileges), as the owner role (it needs to be able
+-- to GRANT and to ALTER ROLE):
 --
 --   npx prisma db execute --schema prisma/schema.prisma --file prisma/db-roles.sql   # role hr_app, in the database of MIGRATE_DATABASE_URL
 --   PGOPTIONS="-c hr.app_role=my_role" psql "$MIGRATE_DATABASE_URL" -v ON_ERROR_STOP=1 -f prisma/db-roles.sql    # another name
@@ -40,7 +42,16 @@
 --                                                          trigger of "Attendance" compares every new session with. Only the
 --                                                          migration role changes it: the application role can NEVER change it.
 --   "Attendance"          SELECT, INSERT, UPDATE (columns)  attendance history is never deleted. UPDATE is COLUMN-level (Phase 5): "checkOutAt", "autoClosed" and "correctedAt" - the end
---                                                          of a session. The application role can never change whose session it is, when it started, its day, its zone or its snapshot.
+--                                                          of a session - and (accidental check-out) "voidedAt" and "voidReason", written by the check-out that voids the session (the
+--                                                          trigger "Attendance_void_guard" refuses anything that is not that, and every change to a voided session). The application
+--                                                          role can never change whose session it is, when it started, its day, its zone or its snapshot.
+--   "Module"              SELECT                           the catalog of OPTIONAL modules (today ATTENDANCE): a release adds a row, the application never does.
+--   "SubscriptionPlan"    SELECT, INSERT                   a SUPER_ADMIN creates plans; a plan is never changed or deleted.
+--   "PlanModule"          SELECT, INSERT                   the modules a plan includes, written with the plan: fixed afterwards.
+--   "OrganizationSubscription" SELECT, INSERT, UPDATE (columns)  the plan of an Organization: "planId" (and "updatedAt") change; the row is never deleted.
+--   "OrganizationModule"  SELECT, INSERT, UPDATE (columns)  whether a SUPER_ADMIN activated a module for an Organization: "isEnabled" (and "updatedAt") change.
+--   "OrganizationModuleException" SELECT, INSERT, UPDATE (columns)  a grant is a row that is never deleted; "revokedAt", "revokedById" and "revokeReason" are set once (a trigger
+--                                                          refuses every other change).
 --   "ManagerAssignmentHistory" SELECT, INSERT              APPEND-ONLY (Phase 3): the timeline of each manager's unit. PostgreSQL writes the rows (trigger
 --                                                          "User_record_manager_assignment", as the invoker, so INSERT is needed) and a guard refuses any
 --                                                          row that is not exactly that; no UPDATE, no DELETE, no TRUNCATE (a trigger refuses the first two
@@ -80,12 +91,21 @@ DECLARE
     "AuditLog":           "SELECT, INSERT",
     "ManagerAssignmentHistory": "SELECT, INSERT",
     "EmployeeUnitHistory": "SELECT, INSERT",
-    "PasswordResetToken": "SELECT, INSERT, UPDATE, DELETE"
+    "PasswordResetToken": "SELECT, INSERT, UPDATE, DELETE",
+    "Module":             "SELECT",
+    "SubscriptionPlan":   "SELECT, INSERT",
+    "PlanModule":         "SELECT, INSERT",
+    "OrganizationSubscription": "SELECT, INSERT, UPDATE",
+    "OrganizationModule": "SELECT, INSERT, UPDATE",
+    "OrganizationModuleException": "SELECT, INSERT, UPDATE"
   }';
   -- Tables whose UPDATE is granted on COLUMNS only (the model above still says UPDATE: "on some column"). Everything else about them is the model's.
   column_updates jsonb := '{
     "OrgUnit": ["name", "parentId", "isActive", "updatedAt"],
-    "Attendance": ["checkOutAt", "autoClosed", "correctedAt"]
+    "Attendance": ["checkOutAt", "autoClosed", "correctedAt", "voidedAt", "voidReason"],
+    "OrganizationSubscription": ["planId", "updatedAt"],
+    "OrganizationModule": ["isEnabled", "updatedAt"],
+    "OrganizationModuleException": ["revokedAt", "revokedById", "revokeReason"]
   }';
   app_oid    oid;
   model_row  record;
@@ -125,7 +145,7 @@ BEGIN
 
   FOR model_row IN SELECT key AS table_name, value #>> '{}' AS privileges FROM jsonb_each(model) LOOP
     IF to_regclass(format('%I.%I', target, model_row.table_name)) IS NULL THEN
-      RAISE EXCEPTION 'Table "%" does not exist in schema "%": run prisma migrate deploy first.', model_row.table_name, target;
+      RAISE EXCEPTION 'Table "%" does not exist in schema "%": apply the structure of the database first.', model_row.table_name, target;
     END IF;
     IF column_updates -> model_row.table_name IS NOT NULL THEN
       -- the table-level privileges of the model WITHOUT UPDATE, then UPDATE on the listed columns only

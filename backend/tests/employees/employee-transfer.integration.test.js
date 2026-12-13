@@ -43,23 +43,30 @@ describe("employee transfer", () => {
       assert.equal(rows[1].organizationId, w.organization.id);
     });
 
-    test("a SUPER_ADMIN transfers in ANY Organization - each employee only within their own: the answer carries the Organization", async () => {
-      const mine = await transfer(w.superAdmin, w.employee, w.units.ops);
+    test("Phase 10: a SUPER_ADMIN (a platform identity) transfers NOBODY, in any Organization: 403 and nothing changes - each Organization's own ADMIN transfers their employee, and the answer hides the Organization", async () => {
+      const before = await h.snapshot({ ignoreDenials: true });
+      for (const [employee, unit] of [[w.employee, w.units.ops], [o.employee, o.units.root], [w.employee, o.units.team]]) {
+        const res = await transfer(w.superAdmin, employee, unit);
+        assert.deepEqual([res.status, res.body.error.code], [403, "FORBIDDEN"], JSON.stringify(res.body));
+      }
+      assert.equal(await h.snapshot({ ignoreDenials: true }), before, "nothing was written but, at most, a refusal");
+
+      const mine = await transfer(w.admin, w.employee, w.units.ops);
       assert.equal(mine.status, 200, JSON.stringify(mine.body));
-      assert.equal(mine.body.transfer.organizationId, w.organization.id);
-      const theirs = await transfer(w.superAdmin, o.employee, o.units.root);
+      assert.ok(!("organizationId" in mine.body.transfer));
+      const theirs = await transfer(o.admin, o.employee, o.units.root);
       assert.equal(theirs.status, 200, JSON.stringify(theirs.body));
-      assert.equal(theirs.body.transfer.organizationId, o.organization.id);
       assert.equal(await unitOf(w.employee.id), w.units.ops.id);
       assert.equal(await unitOf(o.employee.id), o.units.root.id);
+      assert.equal((await history(o.employee.id)).at(-1).organizationId, o.organization.id, "the row belongs to the employee's own Organization");
     });
 
-    test("a SUPER_ADMIN cannot move an employee into a unit of ANOTHER Organization: 400 INVALID_ORG_UNIT, and nothing changes", async () => {
+    test("an ADMIN cannot move an employee into a unit of ANOTHER Organization: for them it does not exist (400 INVALID_ORG_UNIT), and nothing changes", async () => {
       const before = await h.snapshot({ ignoreDenials: true });
-      for (const [employee, unit] of [[w.employee, o.units.team], [o.employee, w.units.empty]]) {
-        const res = await transfer(w.superAdmin, employee, unit);
+      for (const [admin, employee, unit] of [[w.admin, w.employee, o.units.team], [o.admin, o.employee, w.units.empty]]) {
+        const res = await transfer(admin, employee, unit);
         assert.deepEqual([res.status, res.body.error.code], [400, "INVALID_ORG_UNIT"]);
-        assert.match(res.body.error.message, /belongs to another organization/);
+        assert.match(res.body.error.message, /does not exist/);
       }
       assert.equal(await h.snapshot({ ignoreDenials: true }), before);
     });
@@ -130,12 +137,15 @@ describe("employee transfer", () => {
       await refusedLeavesNothing(() => transfer(w.admin, w.employee, w.units.empty), 409, "EMPLOYEE_INACTIVE");
     });
 
-    test("somebody who is not an EMPLOYEE - a manager (they have the manager assignment), an ADMIN, a SUPER_ADMIN - is 400 NOT_AN_EMPLOYEE", async () => {
-      const anotherSuperAdmin = await h.createUser("SUPER_ADMIN");
-      for (const target of [w.manager, w.admin, anotherSuperAdmin]) {
-        const res = await refusedLeavesNothing(() => transfer(w.superAdmin, target, w.units.empty), 400, "NOT_AN_EMPLOYEE");
+    test("somebody who is not an EMPLOYEE - a manager (they have the manager assignment), an ADMIN of the Organization - is 400 NOT_AN_EMPLOYEE; a SUPER_ADMIN is no member of the Organization at all: 404, the answer for an id that was never used", async () => {
+      const secondAdmin = await h.createUser("ADMIN");
+      for (const target of [w.manager, w.admin, secondAdmin]) {
+        const res = await refusedLeavesNothing(() => transfer(w.admin, target, w.units.empty), 400, "NOT_AN_EMPLOYEE");
         assert.match(res.body.error.message, /manager assignment/);
       }
+      const unknown = await h.req(w.admin, "post", "/api/users/00000000-0000-4000-8000-000000000000/transfer", { orgUnitId: w.units.empty.id });
+      const platform = await refusedLeavesNothing(() => transfer(w.admin, w.superAdmin, w.units.empty), 404, "NOT_FOUND");
+      assert.deepEqual(platform.body.error, { ...unknown.body.error, requestId: platform.body.error.requestId }, "the same answer as for an unknown id");
     });
 
     test("an employee that does not exist: 404; a malformed id, a missing unit, a malformed unit, a short or long reason and any unknown field are 400", async () => {
@@ -168,9 +178,9 @@ describe("employee transfer", () => {
       return res;
     };
 
-    test("a MANAGER and an EMPLOYEE cannot transfer anybody - not an employee of their own unit, not themselves, not each other: 403; anonymous is 401", async () => {
-      for (const actor of [w.manager, w.employee, w.outsiderManager]) {
-        for (const target of [w.employee, w.peer, w.outsider]) await refusedLeavesNothing(() => transfer(actor, target, w.units.empty), 403);
+    test("a MANAGER, an EMPLOYEE and the platform's SUPER_ADMIN cannot transfer anybody - not an employee of their own unit, not themselves, not each other: 403; anonymous is 401", async () => {
+      for (const actor of [w.manager, w.employee, w.outsiderManager, w.superAdmin]) {
+        for (const target of [w.employee, w.peer, w.outsider, o.employee]) await refusedLeavesNothing(() => transfer(actor, target, w.units.empty), 403);
       }
       await refusedLeavesNothing(() => transfer(null, w.employee, w.units.empty), 401);
     });

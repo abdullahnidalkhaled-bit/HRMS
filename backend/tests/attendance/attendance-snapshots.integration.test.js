@@ -6,6 +6,7 @@ const assert = require("node:assert/strict");
 const path = require("node:path");
 const h = require("../support/db");
 const { seedWorld, seedOtherOrganization } = require("../support/world");
+const { ageOpenSession } = require("./attendance-support");
 
 describe("attendance: the snapshot and the rules of a new session", () => {
   let w;
@@ -169,6 +170,7 @@ describe("attendance: the snapshot and the rules of a new session", () => {
       const open = await checkIn(w.employee);
       assert.deepEqual([open.status, open.body.error.code], [409, "ALREADY_CHECKED_IN"]);
       assert.ok(open.body.error.details.checkInAt);
+      await ageOpenSession(w.employee); // an ORDINARY session: one that lasted longer than the accidental-check-out threshold (a shorter one is voided, and its day may be retried once)
       assert.equal((await checkOut(w.employee)).status, 200);
       const closed = await checkIn(w.employee);
       assert.deepEqual([closed.status, closed.body.error.code], [409, "ALREADY_RECORDED_FOR_DATE"]);
@@ -223,6 +225,7 @@ describe("attendance: the snapshot and the rules of a new session", () => {
 
     test("a check-in at the same moment as a check-out of the SAME employee never leaves two open sessions or a lost audit row", async () => {
       assert.equal((await checkIn(w.employee)).status, 201);
+      await ageOpenSession(w.employee); // an ordinary session: its check-out is not an accidental one (that race is in accidental-checkout.integration.test.js)
       const results = await Promise.all([checkOut(w.employee), checkIn(w.employee), checkOut(w.employee), checkIn(w.employee)]);
       assert.ok(results.every((r) => [200, 201, 409].includes(r.status)), JSON.stringify(results.map((r) => r.status)));
       const rows = await sessions(w.employee);

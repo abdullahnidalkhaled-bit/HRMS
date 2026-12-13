@@ -11,8 +11,8 @@ const { toPrisma, buildMeta } = require("../../utils/pagination");
 // service says who did it and why, audits the row, and decides everything the database cannot know: who may, and what is a valid assignment.
 //
 // The rules, in the order they are checked:
-//   authorization  a SUPER_ADMIN in any Organization, an ADMIN in their own (the manager of another Organization does not exist for them: 404, audited as a
-//                  refusal), nobody else, nobody for themselves                                          (utils/permissions.js, assertCanAssignManager)
+//   authorization  an ADMIN, in their own Organization (the manager of another Organization does not exist for them: 404, audited as a refusal), nobody else
+//                  - the platform identity included - and nobody for themselves                          (utils/permissions.js, assertCanAssignManager)
 //   the manager    must be a MANAGER (400 NOT_A_MANAGER) and active (409 MANAGER_INACTIVE). An inactive manager is brought back, with a unit, by the ordinary
 //                  re-activation (PATCH /api/users/:id { isActive: true, orgUnitId }), which is recorded in the history the same way
 //   the unit       must exist, be ACTIVE and be of the manager's Organization (400 INVALID_ORG_UNIT; for an ADMIN another Organization's unit does not exist)
@@ -37,7 +37,7 @@ async function assignManager(actor, managerId, { orgUnitId, reason }) {
   const denied = { action: "MANAGER_ASSIGN_DENIED", entityId: managerId, subjectUserId: managerId };
   await audit.guarded(actor, denied, () => permissions.assertCanAssignManager(actor, target));
   assertAssignable(target);
-  // another Organization's unit does not exist for an ADMIN (and the attempt is audited); a SUPER_ADMIN is told why
+  // another Organization's unit does not exist for an ADMIN (and the attempt is audited)
   const unit = await audit.guarded(actor, denied, async () => unitForAccount(actor, await loadOrgUnit(orgUnitId), target.organizationId));
 
   return prisma.$transaction(async (tx) => {
@@ -63,6 +63,7 @@ async function assignManager(actor, managerId, { orgUnitId, reason }) {
 // The timeline of one manager, newest first. It stays when the manager is deactivated or demoted (a user who never was a manager has an empty one). A manager
 // of another Organization does not exist for an ADMIN (404, the answer for an unknown id).
 async function listAssignments(actor, managerId, query) {
+  permissions.assertOrganizationAdmin(actor);
   const target = await prisma.user.findUnique({ where: { id: managerId }, select: { id: true, organizationId: true } });
   if (!target) throw new AppError(404, "NOT_FOUND", "User not found");
   permissions.assertSameOrganization(actor, target.organizationId, "User not found");

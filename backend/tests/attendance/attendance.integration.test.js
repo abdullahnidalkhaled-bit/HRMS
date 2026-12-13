@@ -2,6 +2,7 @@ const { after, before, beforeEach, describe, test } = require("node:test");
 const assert = require("node:assert/strict");
 const h = require("../support/db");
 const { seedWorld } = require("../support/world");
+const { ageOpenSession } = require("./attendance-support");
 
 // The everyday attendance flow, concurrency, and who can see whose records.
 // (Forgotten check-outs: recovery.integration.test.js. Admin corrections: correction.integration.test.js.)
@@ -24,13 +25,16 @@ describe("attendance: check-in / check-out", () => {
       assert.equal(inRes.body.checkOutAt, null);
       assert.equal(inRes.body.autoClosed, false);
 
+      await ageOpenSession(ada, 11); // just beyond the 10-second accidental-check-out threshold: an ORDINARY session (a shorter one is voided: accidental-checkout.integration.test.js)
       const outRes = await checkOut(ada);
       assert.equal(outRes.status, 200);
       assert.equal(outRes.body.id, inRes.body.id, "the same session was closed");
+      assert.equal(outRes.body.voided, false, "an ordinary session");
 
       const [row] = await h.rows(ada.id);
       assert.ok(row.checkOutAt >= row.checkInAt);
-      assert.ok(row.checkInAt.getTime() >= startedAt - 1000);
+      assert.equal(row.voidedAt, null);
+      assert.ok(row.checkInAt.getTime() >= startedAt - 12_000);
       assert.equal(row.autoClosed, false);
       assert.equal(row.correctedAt, null);
       assert.equal(row.workDate.toISOString().slice(0, 10), row.checkInAt.toISOString().slice(0, 10), "work date = UTC day of the check-in");
@@ -42,6 +46,7 @@ describe("attendance: check-in / check-out", () => {
     test("after checking out the employee can NOT check in again the same work date (one session per work date)", async () => {
       const ada = await h.createUser();
       await checkIn(ada);
+      await ageOpenSession(ada); // an ordinary session (a check-out within 10 s is accidental: voided, and the day may be retried once)
       await checkOut(ada);
       assert.equal((await checkIn(ada)).status, 409);
       assert.equal((await h.rows(ada.id)).length, 1);

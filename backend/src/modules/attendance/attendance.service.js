@@ -4,6 +4,7 @@ const AppError = require("../../utils/AppError");
 const audit = require("../../utils/audit");
 const { getVisibleUnitIds } = require("../../utils/orgTree");
 const permissions = require("../../utils/permissions");
+const { ATTENDANCE, isModuleEffective } = require("../../utils/modules");
 const { toPrisma, buildMeta } = require("../../utils/pagination");
 const { isStaleAt, autoCheckOutAt, policy } = require("./attendance.rules");
 
@@ -32,6 +33,15 @@ const ATTENDANCE_SELECT = {
 //   clock_timestamp() = the real time of the call
 const NOW = Prisma.sql`(now() AT TIME ZONE 'UTC')`;
 const COLUMNS = Prisma.sql`"id", "userId", "organizationId", "workDate", "checkInAt", "checkOutAt", "autoClosed", "correctedAt", "orgUnitId", "timeZoneSnapshot"`;
+// What a check-out reads back: the same, and whether this very check-out VOIDED the session.
+const CHECK_OUT_COLUMNS = Prisma.sql`${COLUMNS}, "voidedAt", "voidReason"`;
+
+// THE ACCIDENTAL CHECK-OUT. A session that its own employee closes within "SystemConfiguration"."accidentalCheckoutSeconds" (inclusive, to the millisecond: 10.000 s is voided,
+// 10.001 s is not) is VOIDED by that very check-out: the row stays as an audit record, and every ordinary list and calculation leaves it out. The decision is taken INSIDE the
+// check-out statement (a failed statement would abort the transaction, so there is no "try to void, fall back"); PostgreSQL repeats the rules whoever writes (trigger
+// "Attendance_void_guard": only the check-out of an open session, only when short, immutable afterwards) and allows at most one voided session per user and work date (partial
+// unique index "Attendance_one_void_per_workdate": one retry; a second short session is an ordinary closed one, and a third check-in is refused like any other second session).
+const ACCIDENTAL_CHECK_OUT = "ACCIDENTAL_CHECK_OUT";
 
 // The rules for a session that was left open (BIZ-1): see attendance.rules.js (stale = open at least 16 h, inclusive; closed at check-in + 8 h).
 const IS_STALE = isStaleAt(NOW);
@@ -56,9 +66,18 @@ const view = (row) => ({
   correctedAt: iso(row.correctedAt),
   orgUnitId: row.orgUnitId,
   timeZoneSnapshot: row.timeZoneSnapshot,
+  ...(row.voidedAt ? { voidedAt: iso(row.voidedAt), voidReason: row.voidReason } : {}), // only a voided session has them: the other audit rows are as they were
 });
 // What the API answers: the session without the Organization (an ADMIN's answers never name it; a member does not need it).
 const present = ({ organizationId: _organization, ...visible }) => visible;
+
+// The answer to a check-out: the session, and whether this check-out VOIDED it (it was accidental: the employee may check in again). Who may be told WHEN and WHY is the
+// policy's (voidedAttendanceVisibility): an employee is, a manager is not (interpretation I2) - a manager learns only that the check-out did not count.
+function presentCheckOut(actor, row) {
+  const { voidedAt, voidReason, ...session } = present(row);
+  const voided = voidedAt != null;
+  return { ...session, voided, ...(voided && permissions.voidedAttendanceVisibility(actor) ? { voidedAt, voidReason } : {}) };
+}
 
 // The database's wall clock, as a UTC Date.
 async function databaseClock(db) {
@@ -139,9 +158,10 @@ async function insertSession(tx, scope) {
 async function explainRefusal(tx, userId) {
   const [open] = await tx.$queryRaw`SELECT "checkInAt" FROM "Attendance" WHERE "userId" = ${userId} AND "checkOutAt" IS NULL`;
   if (open) return alreadyCheckedIn({ checkInAt: open.checkInAt });
+  // A VOIDED session does not count: it is the accidental check-out that the retry exists for.
   const [recorded] = await tx.$queryRaw`
     SELECT a."workDate" FROM "Attendance" a JOIN "SystemConfiguration" c ON c."id" = 1
-     WHERE a."userId" = ${userId} AND NOT a."legacyMultiSessionExempt" AND a."workDate" = "hr_work_date"(${NOW}, c."businessTimeZone") LIMIT 1`;
+     WHERE a."userId" = ${userId} AND NOT a."legacyMultiSessionExempt" AND a."voidedAt" IS NULL AND a."workDate" = "hr_work_date"(${NOW}, c."businessTimeZone") LIMIT 1`;
   if (recorded) return alreadyRecorded({ workDate: dateOnly(recorded.workDate) });
   return new AppError(409, "CONFLICT", "The check-in conflicted with a concurrent request, please retry", { retryable: true });
 }
@@ -155,6 +175,11 @@ async function checkIn(actor) {
     permissions.assertCanRecordAttendance(actor);
     return prisma.$transaction(async (tx) => {
       const scope = await lockedScope(tx, actor.id);
+      // The route already asked; the module is asked AGAIN here, inside the transaction (a module switched off meanwhile is seen by this statement), and the database asks a
+      // third time for the new session itself (trigger "Attendance_new_session_module_enabled").
+      if (!(await isModuleEffective(tx, scope.organizationId, ATTENDANCE))) {
+        throw permissions.deny(403, "MODULE_NOT_AVAILABLE", "This module is not available to your organization", "MODULE_NOT_AVAILABLE");
+      }
       let row = await insertSession(tx, scope);
       if (!row) {
         const closed = await closeForgotten(tx, actor.id);
@@ -190,17 +215,52 @@ async function checkOut(actor) {
   return audit.guarded(actor, denied, async () => {
     permissions.assertCanRecordAttendance(actor);
     return prisma.$transaction(async (tx) => {
+      // The open session is locked and judged in ONE statement, and closed by the next: a second check-out of the same session waits for the lock, finds it closed and
+      // changes nothing (NOT_CHECKED_IN). "void" is true only for a check-out that is NOT the system's closure of a forgotten session, of a session that is not an exempt legacy
+      // one, within the threshold (the value the row will hold, rounded as the column holds it: milliseconds), and only while the employee has no voided session for this
+      // work date yet - the first accidental session of a day is the one that is voided, never a second.
       const rows = await tx.$queryRaw`
-        UPDATE "Attendance"
-           SET "checkOutAt" = CASE WHEN ${IS_STALE} THEN ${AUTO_CHECK_OUT} ELSE GREATEST("checkInAt", ${NOW}) END,
-               "autoClosed" = (${IS_STALE})
-         WHERE "userId" = ${actor.id} AND "checkOutAt" IS NULL
-        RETURNING ${COLUMNS}`;
+        WITH target AS (
+          SELECT a."id" AS "attendanceId",
+                 (CASE WHEN ${IS_STALE} THEN ${AUTO_CHECK_OUT} ELSE GREATEST(a."checkInAt", ${NOW}) END) AS "closeAt",
+                 (${IS_STALE}) AS "stale",
+                 (    NOT (${IS_STALE})
+                  AND NOT a."legacyMultiSessionExempt"
+                  AND ((GREATEST(a."checkInAt", ${NOW}))::timestamp(3) - a."checkInAt")
+                        <= make_interval(secs => (SELECT c."accidentalCheckoutSeconds" FROM "SystemConfiguration" c WHERE c."id" = 1))
+                  AND NOT EXISTS (SELECT 1 FROM "Attendance" v WHERE v."userId" = a."userId" AND v."workDate" = a."workDate" AND v."voidedAt" IS NOT NULL)
+                 ) AS "void"
+            FROM "Attendance" a
+           WHERE a."userId" = ${actor.id} AND a."checkOutAt" IS NULL
+             FOR UPDATE
+        )
+        UPDATE "Attendance" s
+           SET "checkOutAt" = t."closeAt",
+               "autoClosed" = t."stale",
+               "voidedAt" = CASE WHEN t."void" THEN ${NOW} END,
+               "voidReason" = CASE WHEN t."void" THEN ${ACCIDENTAL_CHECK_OUT} END
+          FROM target t
+         WHERE s."id" = t."attendanceId"
+        RETURNING ${CHECK_OUT_COLUMNS}`;
       if (rows.length === 0) throw notCheckedIn();
       const row = rows[0];
       const at = await databaseClock(tx);
       if (row.autoClosed) {
         await audit.record(tx, autoClosedEvent(row, "found at the employee's check-out", at));
+      } else if (row.voidedAt) {
+        // an accidental check-out: ONE event, the void - the session is kept, as the record of what happened
+        await audit.record(tx, {
+          action: "ATTENDANCE_VOIDED",
+          entity: "Attendance",
+          entityId: row.id,
+          organizationId: row.organizationId,
+          actorId: actor.id,
+          subjectUserId: row.userId,
+          before: { ...view(row), checkOutAt: null, voidedAt: undefined, voidReason: undefined },
+          after: view(row),
+          reason: row.voidReason,
+          at,
+        });
       } else {
         await audit.record(tx, {
           action: "ATTENDANCE_CHECKED_OUT",
@@ -214,12 +274,13 @@ async function checkOut(actor) {
           at,
         });
       }
-      return present(row);
+      return presentCheckOut(actor, row);
     });
   });
 }
 
 const invalidInterval = (message, details) => new AppError(400, "INVALID_ATTENDANCE_INTERVAL", message, details);
+const voidedSession = () => new AppError(409, "ATTENDANCE_VOIDED", "A voided attendance session cannot be corrected");
 
 // ---- correction ---------------------------------------------------------------------------------------
 // SUPER_ADMIN (any Organization) and ADMIN (their own) correct the check-out of a session - which is also how an administrator closes a session that is still open. A session of
@@ -229,16 +290,18 @@ const invalidInterval = (message, details) => new AppError(400, "INVALID_ATTENDA
 // The update and its audit record are one transaction: either both exist or neither does. The update is a compare-and-swap on the values that were read, so two admins (or an admin
 // and the employee, or the cleanup job) changing the same record cannot overwrite each other unnoticed: the one that lost gets 409 and has to look at the record again.
 async function correctAttendance(actor, id, { checkOutAt, reason }) {
-  const target = await prisma.attendance.findUnique({ where: { id }, select: { userId: true, organizationId: true } });
+  const target = await prisma.attendance.findUnique({ where: { id }, select: { userId: true, organizationId: true, voidedAt: true } });
   if (!target) throw new AppError(404, "NOT_FOUND", "Attendance record not found");
   const denied = { action: "ATTENDANCE_CORRECTION_DENIED", entity: "Attendance", entityId: id, subjectUserId: target.userId };
   await audit.guarded(actor, denied, () => permissions.assertCanCorrectAttendance(actor, target));
+  if (target.voidedAt) throw voidedSession();
 
   return prisma.$transaction(async (tx) => {
     const now = await databaseClock(tx);
-    const current = await tx.attendance.findUnique({ where: { id }, select: { ...ATTENDANCE_SELECT, organizationId: true } });
+    const current = await tx.attendance.findUnique({ where: { id }, select: { ...ATTENDANCE_SELECT, organizationId: true, voidedAt: true, voidReason: true } });
     if (!current) throw new AppError(404, "NOT_FOUND", "Attendance record not found");
     permissions.assertCanCorrectAttendance(actor, current); // the decision again, on the row this transaction reads
+    if (current.voidedAt) throw voidedSession(); // a voided session is the record of an accidental check-out: it never changes (PostgreSQL refuses it as well)
 
     if (checkOutAt < current.checkInAt) {
       throw invalidInterval("checkOutAt cannot be earlier than the check-in", {
@@ -248,9 +311,9 @@ async function correctAttendance(actor, id, { checkOutAt, reason }) {
     if (checkOutAt > now) {
       throw invalidInterval("checkOutAt cannot be in the future");
     }
-    // Sessions of one employee must not overlap: stay at or before the next check-in.
+    // Sessions of one employee must not overlap: stay at or before the next check-in. (A voided session is not a session: it is left out of every calculation.)
     const next = await tx.attendance.findFirst({
-      where: { userId: current.userId, checkInAt: { gt: current.checkInAt } },
+      where: { userId: current.userId, checkInAt: { gt: current.checkInAt }, voidedAt: null },
       orderBy: { checkInAt: "asc" },
       select: { checkInAt: true },
     });
@@ -354,12 +417,13 @@ function dateCondition({ from, to }) {
   return Object.keys(workDate).length ? { workDate } : {};
 }
 
-// The page and its total do not need to come from one snapshot: two independent reads, in parallel.
-async function findPage(where, query, include) {
+// The page and its total do not need to come from one snapshot: two independent reads, in parallel. `withVoided` says that the rows being read may be voided ones and
+// that the answer therefore carries voidedAt and voidReason (only then: an ordinary list never has them).
+async function findPage(where, query, include, withVoided = false) {
   const [data, total] = await Promise.all([
     prisma.attendance.findMany({
       where,
-      select: { ...ATTENDANCE_SELECT, ...include },
+      select: { ...ATTENDANCE_SELECT, ...(withVoided ? { voidedAt: true, voidReason: true } : {}), ...include },
       orderBy: { checkInAt: "desc" },
       ...toPrisma(query),
     }),
@@ -368,31 +432,46 @@ async function findPage(where, query, include) {
   return { data, meta: buildMeta(query, total) };
 }
 
-function listMine(actor, query) {
-  return findPage({ userId: actor.id, ...dateCondition(query) }, query);
+// A VOIDED session is excluded - from the rows, from the count, from every total - unless the caller may see voided sessions AND asked for them (`includeVoided`). Who may is the
+// policy's (permissions.voidedAttendanceVisibility); for everybody else the parameter is simply ignored: no error, no voided row, nothing that tells them one exists.
+const showsVoided = (actor, query, scope) => query.includeVoided === true && permissions.voidedAttendanceVisibility(actor) === scope;
+const voidedCondition = (included) => (included ? {} : { voidedAt: null });
+
+// Your own attendance: a MANAGER or an EMPLOYEE (the route says so; an ADMIN or a SUPER_ADMIN has none). An EMPLOYEE may ask for their own voided sessions.
+async function listMine(actor, query) {
+  if (!permissions.MEMBER_ROLES.includes(actor?.role)) {
+    throw permissions.deny(403, "FORBIDDEN", "You are not allowed to view attendance", "NOT_A_MEMBER");
+  }
+  const withVoided = showsVoided(actor, query, "own");
+  return findPage({ userId: actor.id, ...voidedCondition(withVoided), ...dateCondition(query) }, query, undefined, withVoided);
 }
 
-// SUPER_ADMIN: everyone (or one Organization). ADMIN: everyone of their own Organization. MANAGER: their own sessions + the sessions recorded in the units of their CURRENT subtree.
-// The Organization that decides is the one the session was RECORDED in.
+// ADMIN: everyone of their own Organization (the voided sessions too, when asked). MANAGER: their own sessions + the sessions of the EMPLOYEES recorded in the units of their CURRENT
+// subtree (MANAGER_TEAM_ATTENDANCE_ROLES, interpretation I1), never a voided one. The Organization that decides is the one the session was RECORDED in. A SUPER_ADMIN has no
+// access to any Organization's attendance: permissions.organizationScope refuses it (403), so no query is ever built for it.
 async function listTeam(actor, query) {
+  permissions.assertCanListTeamAttendance(actor);
   const conditions = [dateCondition(query)];
 
-  const organizationId = permissions.resolveOrganization(actor, query.organizationId); // naming another Organization is refused (403)
-  if (organizationId) conditions.push({ organizationId });
+  conditions.push(permissions.organizationScope(actor)); // the caller's own Organization, from the database user
+  if (query.organizationId) permissions.resolveOrganization(actor, query.organizationId); // naming another Organization is refused (403)
 
-  if (actor.role === "MANAGER") {
+  if (actor.role === permissions.MANAGER) {
     // THE APPROVED RULE (Phase 5): a manager sees a session when the unit it was RECORDED in (the snapshot, never altered) is in the manager's CURRENT subtree. So a manager keeps no
     // access to a unit they were once assigned to and left, and an employee's transfer neither moves their past to the new manager nor takes it from the old one. A session
     // with NO unit snapshot (every row of the history: the unit was never recorded) is NOT visible to a manager - it is never judged by where its employee is now; that fallback of
-    // Phase 4 is gone. An ADMIN or a SUPER_ADMIN reads it, within their scope. A manager's OWN sessions are always theirs (GET /api/attendance/me says the same).
+    // Phase 4 is gone. An ADMIN reads it, within their Organization. A manager's OWN sessions are always theirs (GET /api/attendance/me says the same); the sessions of the
+    // OTHER managers of the subtree are not part of "the employees in my scope" (I1).
     const visible = await getVisibleUnitIds(actor);
-    conditions.push({ OR: [{ userId: actor.id }, { orgUnitId: { in: visible } }] });
+    conditions.push({
+      OR: [{ userId: actor.id }, { orgUnitId: { in: visible }, user: { role: { in: permissions.MANAGER_TEAM_ATTENDANCE_ROLES } } }],
+    });
   }
   if (query.userId) conditions.push({ userId: query.userId });
 
-  return findPage({ AND: conditions }, query, {
-    user: { select: { id: true, name: true, orgUnitId: true } },
-  });
+  const withVoided = showsVoided(actor, query, "organization");
+  conditions.push(voidedCondition(withVoided));
+  return findPage({ AND: conditions }, query, { user: { select: { id: true, name: true, orgUnitId: true } } }, withVoided);
 }
 
 module.exports = {

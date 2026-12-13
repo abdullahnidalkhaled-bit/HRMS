@@ -5,16 +5,12 @@ const parentId = z.string().uuid().nullable();
 
 const idParams = z.object({ id: z.string().uuid() });
 
-// organizationId matters for a SUPER_ADMIN creating a ROOT unit (they have no Organization of their own: they name it). For an ADMIN it
-// must be their own Organization or absent; it is checked against the caller's own, never trusted. A child unit takes its parent's.
-const organizationId = z.string().uuid();
+// Units belong to the Organization of the ADMIN who creates them, read from the database: the request has no organizationId (a field that names one is
+// refused, strictly), because there is no Organization for anybody to name. A child unit takes its parent's, a root unit the caller's.
+const createUnitSchema = z.object({ name, parentId: parentId.optional() }).strict();
 
-const createUnitSchema = z
-  .object({ name, parentId: parentId.optional(), organizationId: organizationId.optional() })
-  .strict();
-
-// GET /api/org-units/tree?organizationId=: a SUPER_ADMIN narrows the tree to one Organization; anybody else may only name their own.
-const treeQuerySchema = z.object({ organizationId: organizationId.optional() });
+// GET /api/org-units/tree takes no parameter: everybody sees the units of their own Organization (an ADMIN all of them, a MANAGER their subtree, an EMPLOYEE their unit).
+const treeQuerySchema = z.object({}).strict();
 
 const updateUnitSchema = z
   .object({ name, parentId })

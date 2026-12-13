@@ -240,8 +240,8 @@ describe("attendance snapshot integrity (database)", () => {
     });
   });
 
-  describe("the application role may end a session and nothing else", () => {
-    test("UPDATE is column-level: checkOutAt, autoClosed and correctedAt - and no other column, whatever the statement (42501)", async () => {
+  describe("the application role may end a session (or void it, at check-out) and nothing else", () => {
+    test("UPDATE is column-level: checkOutAt, autoClosed and correctedAt (the end of a session) and voidedAt and voidReason (its voiding at check-out) - and no other column, whatever the statement (42501)", async () => {
       const w = await world();
       await insert(rt, mine(w, w.employee, { closed: false }));
       const [{ id: sessionId }] = await h.sql(`SELECT "id" FROM "Attendance" WHERE "userId" = $1`, w.employee.id);
@@ -249,7 +249,7 @@ describe("attendance snapshot integrity (database)", () => {
         `SELECT a.attname AS name FROM pg_attribute a WHERE a.attrelid = '"Attendance"'::regclass AND a.attnum > 0 AND NOT a.attisdropped AND has_column_privilege($1, '"Attendance"', a.attname, 'UPDATE') ORDER BY 1`,
         h.ctx.runtimeRole,
       );
-      assert.deepEqual(updatable.map((c) => c.name), ["autoClosed", "checkOutAt", "correctedAt"]);
+      assert.deepEqual(updatable.map((c) => c.name), ["autoClosed", "checkOutAt", "correctedAt", "voidReason", "voidedAt"]);
       assert.equal((await h.sql(`SELECT has_table_privilege($1, '"Attendance"', 'UPDATE') AS whole`, h.ctx.runtimeRole))[0].whole, false);
       assert.equal(await h.failure(rt.$executeRawUnsafe(`UPDATE "Attendance" SET "checkOutAt" = "checkInAt" + interval '1 hour', "autoClosed" = false, "correctedAt" = now() WHERE "id" = $1`, sessionId)), null);
       for (const change of [`"userId" = '${w.manager.id}'`, `"organizationId" = "organizationId"`, `"orgUnitId" = NULL`, `"workDate" = "workDate"`, `"checkInAt" = "checkInAt"`, `"timeZoneSnapshot" = 'UTC'`, `"createdAt" = now()`, `"legacyMultiSessionExempt" = false`, `"id" = 'x'`]) {

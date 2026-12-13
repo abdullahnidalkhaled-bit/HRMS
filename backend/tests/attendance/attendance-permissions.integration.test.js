@@ -69,12 +69,22 @@ describe("attendance permissions", () => {
       assert.equal((await h.req(null, "post", "/api/attendance/check-out")).status, 401);
     });
 
+    // Since Phase 10 nobody can turn a person into an ADMIN, or an ADMIN into a member, through the API (the platform identity manages ADMIN accounts, an ADMIN manages MANAGER and
+    // EMPLOYEE accounts, and a role change crosses that line). What this test is about - the role is read from the DATABASE on every request, so a change of it takes effect at once, whatever
+    // made it - is proved with the change made by the owner role, and, through the API, with the change an ADMIN can still make (MANAGER <-> EMPLOYEE).
     test("a role change takes effect: a promoted ADMIN stops being able to check in, a demoted one starts", async () => {
-      assert.equal((await h.req(w.superAdmin, "patch", `/api/users/${w.employee.id}`, { role: "ADMIN", orgUnitId: null })).status, 200);
+      await h.exec(`UPDATE "User" SET "role" = 'ADMIN', "orgUnitId" = NULL WHERE "id" = $1`, w.employee.id);
       assert.equal((await h.call(await h.freshToken(w.employee), "post", "/api/attendance/check-in")).status, 403, "now an ADMIN");
       const second = await h.createUser("ADMIN");
-      assert.equal((await h.req(w.superAdmin, "patch", `/api/users/${second.id}`, { role: "EMPLOYEE", orgUnitId: w.units.sales.id })).status, 200);
+      await h.exec(`UPDATE "User" SET "role" = 'EMPLOYEE', "orgUnitId" = $2 WHERE "id" = $1`, second.id, w.units.sales.id);
       assert.equal((await h.call(await h.freshToken(second), "post", "/api/attendance/check-in")).status, 201, "now an EMPLOYEE");
+    });
+
+    test("an ADMIN changing a MANAGER into an EMPLOYEE (the role change the API still allows) takes effect at once: both keep checking in, and nobody gets to administrate", async () => {
+      assert.equal((await h.req(w.admin, "patch", `/api/users/${w.manager.id}`, { role: "EMPLOYEE" })).status, 200);
+      assert.equal((await h.call(await h.freshToken(w.manager), "post", "/api/attendance/check-in")).status, 201, "now an EMPLOYEE, still a member");
+      assert.equal((await h.req(w.admin, "patch", `/api/users/${w.employee.id}`, { role: "ADMIN" })).status, 403, "granting the ADMIN role is not an ADMIN's to do");
+      assert.equal((await h.req(w.superAdmin, "patch", `/api/users/${w.employee.id}`, { role: "ADMIN" })).status, 404, "nor the platform's: an operational account does not exist for it");
     });
 
     test("an administrator who works somewhere has a MANAGER or EMPLOYEE account for it: that account checks in, the administrative one never does", async () => {
@@ -85,14 +95,15 @@ describe("attendance permissions", () => {
   });
 
   describe("everything else about attendance is as before", () => {
-    test("an ADMIN or SUPER_ADMIN still READS their own attendance list (it is empty) and the team's; a MANAGER and an EMPLOYEE their own", async () => {
-      for (const who of ["superAdmin", "admin", "manager", "employee"]) {
+    test("GET /api/attendance/me: a MANAGER and an EMPLOYEE read their own; an ADMIN and a SUPER_ADMIN have no attendance of their own (403). GET /api/attendance: ADMIN and MANAGER; never the SUPER_ADMIN or an EMPLOYEE", async () => {
+      for (const who of ["manager", "employee"]) {
         const res = await h.req(w[who], "get", "/api/attendance/me");
         assert.equal(res.status, 200, who);
         assert.equal(res.body.data.length, 0);
       }
+      for (const who of ["superAdmin", "admin"]) assert.equal((await h.req(w[who], "get", "/api/attendance/me")).status, 403, who);
       assert.equal((await h.req(w.admin, "get", "/api/attendance")).status, 200);
-      assert.equal((await h.req(w.superAdmin, "get", "/api/attendance")).status, 200);
+      assert.equal((await h.req(w.superAdmin, "get", "/api/attendance")).status, 403);
       assert.equal((await h.req(w.manager, "get", "/api/attendance")).status, 200);
       assert.equal((await h.req(w.employee, "get", "/api/attendance")).status, 403);
     });

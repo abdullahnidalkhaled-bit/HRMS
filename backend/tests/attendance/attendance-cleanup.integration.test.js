@@ -205,7 +205,7 @@ describe("attendance: forgotten check-outs and the cleanup job", () => {
   });
 
   describe("an Organization's deactivation PRESERVES its sessions", () => {
-    test("deactivating an Organization does not close, delete or modify its open sessions; the cleanup job still handles the stale ones; a SUPER_ADMIN still reads and corrects them", async () => {
+    test("deactivating an Organization does not close, delete or modify its open sessions; the cleanup job still handles the stale ones; the platform identity cannot read or correct them - the Organization's own ADMIN can, once it is active again", async () => {
       assert.equal((await h.req(o.employee, "post", "/api/attendance/check-in")).status, 201);
       const stale = await h.seedSession(o.manager, { checkedInHoursAgo: 40 });
       const before = await fingerprint();
@@ -214,16 +214,24 @@ describe("attendance: forgotten check-outs and the cleanup job", () => {
       assert.equal(await prisma().auditLog.count({ where: { action: "ATTENDANCE_AUTO_CLOSED" } }), 0);
 
       const listed = await h.req(w.superAdmin, "get", `/api/attendance?organizationId=${o.organization.id}&limit=100`);
-      assert.equal(listed.status, 200);
-      assert.equal(listed.body.data.length, 2, "history review: the SUPER_ADMIN sees them");
+      assert.equal(listed.status, 403, "a SUPER_ADMIN has no access to the attendance of any Organization");
+      assert.equal(await prisma().attendance.count({ where: { organizationId: o.organization.id } }), 2, "the sessions are all still there");
 
       await service.closeStaleSessions();
       assert.equal((await prisma().attendance.findUnique({ where: { id: stale.id } })).autoClosed, true, "the cleanup closed the stale one");
       const open = (await sessions(o.employee))[0];
       assert.equal(open.checkOutAt, null, "and left the young open one open");
 
-      const corrected = await h.req(w.superAdmin, "patch", `/api/attendance/${stale.id}`, { checkOutAt: new Date(stale.checkInAt.getTime() + 6 * h.HOUR).toISOString(), reason: "Reviewed after the Organization was deactivated" });
-      assert.equal(corrected.status, 200, JSON.stringify(corrected.body));
+      const correction = { checkOutAt: new Date(stale.checkInAt.getTime() + 6 * h.HOUR).toISOString(), reason: "Reviewed after the Organization was deactivated" };
+      assert.equal((await h.req(w.superAdmin, "patch", `/api/attendance/${stale.id}`, correction)).status, 403, "nor can it correct them");
+      assert.equal((await h.req(o.admin, "patch", `/api/attendance/${stale.id}`, correction)).status, 401, "the Organization's own ADMIN is locked out while it is deactivated");
+
+      assert.equal((await h.req(w.superAdmin, "patch", `/api/organizations/${o.organization.id}`, { isActive: true })).status, 200);
+      const admin = await h.freshToken(o.admin);
+      const reviewed = await h.call(admin, "get", "/api/attendance?limit=100");
+      assert.equal(reviewed.status, 200);
+      assert.equal(reviewed.body.data.length, 2, "history review: the Organization's ADMIN sees its sessions again");
+      assert.equal((await h.call(admin, "patch", `/api/attendance/${stale.id}`, correction)).status, 200, "and corrects them");
     });
 
     test("nobody of a deactivated Organization can do anything: its ADMIN, its manager and its employees are 401 - for new sessions, closing, listing and corrections", async () => {

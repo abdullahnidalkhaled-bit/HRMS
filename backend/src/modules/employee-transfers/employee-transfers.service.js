@@ -11,8 +11,8 @@ const { toPrisma, buildMeta } = require("../../utils/pagination");
 // who did it and why, audits the row, and decides everything the database cannot know: who may, and what is a valid transfer.
 //
 // The rules, in the order they are checked:
-//   authorization  a SUPER_ADMIN in any Organization, an ADMIN in their own (the employee of another Organization does not exist for them: 404, audited as a refusal),
-//                  nobody else - a MANAGER or an EMPLOYEE never gets here (the route refuses them)                     (utils/permissions.js, assertCanTransferEmployee)
+//   authorization  an ADMIN, in their own Organization (the employee of another Organization does not exist for them: 404, audited as a refusal),
+//                  nobody else - a SUPER_ADMIN, a MANAGER or an EMPLOYEE never gets here (the route refuses them)      (utils/permissions.js, assertCanTransferEmployee)
 //   the employee   must be an EMPLOYEE (400 NOT_AN_EMPLOYEE: a manager's unit is changed by a manager assignment) and active (409 EMPLOYEE_INACTIVE)
 //   the unit       must exist, be ACTIVE and be of the employee's Organization (400 INVALID_ORG_UNIT; for an ADMIN another Organization's unit does not exist). The
 //                  Organization of the employee itself can never change: the request has no field for it, and the unit decides nothing about it
@@ -39,7 +39,7 @@ async function transferEmployee(actor, userId, { orgUnitId, reason }) {
   const denied = { action: "EMPLOYEE_TRANSFER_DENIED", entity: "User", entityId: userId, subjectUserId: userId };
   await audit.guarded(actor, denied, () => permissions.assertCanTransferEmployee(actor, target));
   assertTransferable(target);
-  // another Organization's unit does not exist for an ADMIN (and the attempt is audited); a SUPER_ADMIN is told why
+  // another Organization's unit does not exist for an ADMIN (and the attempt is audited)
   const unit = await audit.guarded(actor, denied, async () => unitForAccount(actor, await loadOrgUnit(orgUnitId), target.organizationId));
 
   return prisma.$transaction(async (tx) => {
@@ -66,7 +66,7 @@ async function transferEmployee(actor, userId, { orgUnitId, reason }) {
 // another Organization does not exist for an ADMIN (404, the answer for an unknown id); somebody who is not an administrator is refused before anything about the
 // target is looked up, so ids cannot be probed through the difference between "unknown" and "not yours".
 async function listTransfers(actor, userId, query) {
-  if (!permissions.isAdministrator(actor)) permissions.assertCanReadTransfers(actor, { id: userId });
+  if (!permissions.isOrganizationAdmin(actor)) permissions.assertCanReadTransfers(actor, { id: userId });
   const target = await prisma.user.findUnique({ where: { id: userId }, select: { id: true, organizationId: true } });
   if (!target) throw new AppError(404, "NOT_FOUND", "User not found");
   permissions.assertCanReadTransfers(actor, target);

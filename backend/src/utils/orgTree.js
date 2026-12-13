@@ -1,5 +1,6 @@
 const prisma = require("../config/db");
 const requestContext = require("./requestContext");
+const permissions = require("./permissions");
 
 // Returns the unit id plus the ids of all its descendants (recursive CTE).
 // UNION (not UNION ALL) also guarantees termination if bad data ever had a cycle.
@@ -29,12 +30,14 @@ async function getSubtreeRows(rootId, db = prisma) {
 }
 
 // Which org units the actor may see:
-//   SUPER_ADMIN, ADMIN -> null (no restriction BY UNIT). NOT "everything": an ADMIN is confined to their own Organization by
-//                         utils/permissions.js (organizationScope), which every query that uses this answer applies as well.
+//   SUPER_ADMIN -> none: a platform identity has no units (organizationScope refuses it: 403). It never gets null.
+//   ADMIN    -> null (no restriction BY UNIT). NOT "everything": an ADMIN is confined to their own Organization by
+//               utils/permissions.js (organizationScope), which every query that uses this answer applies as well.
 //   MANAGER  -> own unit and all descendants
 //   EMPLOYEE -> own unit only
 async function computeVisibleUnitIds(actor) {
-  if (actor.role === "SUPER_ADMIN" || actor.role === "ADMIN") return null;
+  permissions.organizationScope(actor); // throws for the platform identity (and for anybody without an Organization)
+  if (actor.role === "ADMIN") return null;
   if (!actor.orgUnitId) return [];
   if (actor.role === "MANAGER") return getSubtreeIds(actor.orgUnitId);
   return [actor.orgUnitId];

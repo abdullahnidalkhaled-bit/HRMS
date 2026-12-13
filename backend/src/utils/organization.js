@@ -1,10 +1,12 @@
 const prisma = require("../config/db");
 
 // FOR THE SEED ONLY. The Organization of an operation is the Organization of the caller (utils/permissions.js, organizationScope), and
-// a SUPER_ADMIN creates further Organizations (POST /api/organizations); the Phase 1 rule "an installation has exactly one" is gone
-// from the API. What stays is the first-run seed of a legacy single-Organization installation (prisma/seed.js).
+// a SUPER_ADMIN creates further Organizations (POST /api/organizations, which are born IN SETUP and without a unit: their ADMIN creates the
+// first one); the Phase 1 rule "an installation has exactly one" is gone from the API. What stays is the first-run seed of a legacy
+// single-Organization installation (prisma/seed.js), which is born OPERATIONAL, with its unit.
 const DEFAULT_ORGANIZATION_NAME = "Default Organization";
-// Every Organization must contain a unit (a database rule), so creating one always creates its first unit as well.
+// An OPERATIONAL Organization (setupCompletedAt, which the database sets to "now" when a writer does not mention it) must contain a unit (a database rule),
+// so the seed creates the first unit together with it.
 const DEFAULT_UNIT_NAME = "Main Unit";
 
 // For the seed: the installation's Organization, created together with its first unit (one transaction, as the database
@@ -17,6 +19,15 @@ async function ensureInstallationOrganization(client = prisma) {
   return client.$transaction(async (tx) => {
     const organization = await tx.organization.create({ data: { name: DEFAULT_ORGANIZATION_NAME }, select: { id: true } });
     await tx.orgUnit.create({ data: { name: DEFAULT_UNIT_NAME, organizationId: organization.id } });
+    // Like every Organization that existed before subscriptions: the plan LEGACY_FULL, with its optional modules ACTIVATED (a SUPER_ADMIN decides this for the
+    // Organizations created through the API; the seed is the first-run installation, which has to work out of the box).
+    const plan = await tx.subscriptionPlan.findUnique({ where: { code: "LEGACY_FULL" }, select: { id: true } });
+    if (plan) {
+      await tx.organizationSubscription.create({ data: { organizationId: organization.id, planId: plan.id } });
+      for (const module of await tx.module.findMany({ select: { id: true } })) {
+        await tx.organizationModule.create({ data: { organizationId: organization.id, moduleId: module.id, isEnabled: true } });
+      }
+    }
     return organization.id;
   });
 }

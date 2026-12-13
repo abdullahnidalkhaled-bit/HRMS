@@ -9,6 +9,7 @@
 const { describe, test, before, after } = require("node:test");
 const assert = require("node:assert/strict");
 const h = require("../support/db");
+const { ageOpenSession } = require("./attendance-support");
 
 describe("attendance: one session per work date", () => {
   let employee;
@@ -42,7 +43,10 @@ describe("attendance: one session per work date", () => {
     assert.ok(res.body.error.details.checkInAt, "the details still say when the open session started");
   });
 
+  // A session that lasted less than SystemConfiguration."accidentalCheckoutSeconds" (10 s) is an accidental one and is VOIDED (Phase 10, accidental-checkout.integration.test.js); the
+  // rule of this file - one session per work date, also after a check-out - is about an ORDINARY session, so the open one is made a minute old first.
   test("check-out works as before", async () => {
+    await ageOpenSession(employee);
     const res = await checkOut(employee);
     assert.equal(res.status, 200);
     assert.notEqual(res.body.checkOutAt, null);

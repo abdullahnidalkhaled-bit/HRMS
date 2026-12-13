@@ -1,5 +1,5 @@
-// ORGANIZATIONS (Phase 2): a SUPER_ADMIN creates, views, renames, deactivates and re-activates Organizations. An Organization is born complete (its first
-// unit, named by the SUPER_ADMIN, and its first ADMIN, in ONE transaction), is never deleted, and loses its people's access - and nothing else - when it is
+// ORGANIZATIONS (Phase 2, Phase 10): a SUPER_ADMIN creates, views, renames, deactivates and re-activates Organizations. An Organization is born IN SETUP (its first ADMIN, in ONE
+// transaction, and NO unit: the ADMIN creates the first one, which completes the setup - tests/organizations/onboarding), is never deleted, and loses its people's access - and nothing else - when it is
 // deactivated. Needs TEST_DATABASE_URL (see README, "Testing"). Access control of these routes: tests/authorization.
 const { describe, test, before, after, beforeEach } = require("node:test");
 const assert = require("node:assert/strict");
@@ -18,7 +18,6 @@ describe("organizations", () => {
 
   const body = (overrides = {}) => ({
     name: "Globex Corporation",
-    unitName: "Globex Headquarters",
     admin: { name: "Globex Admin", email: "admin@globex.test", password: "Globex-pass-1" },
     ...overrides,
   });
@@ -26,26 +25,28 @@ describe("organizations", () => {
   const login = (email, password) => h.req(null, "post", "/api/auth/login", { email, password });
 
   describe("creating", () => {
-    test("one request makes the Organization, its first unit and its first ADMIN; the ADMIN has no unit and must change the password", async () => {
+    test("one request makes the Organization (in setup) and its first ADMIN - and NO unit; the ADMIN has no unit and must change the password", async () => {
       const res = await create();
       assert.equal(res.status, 201, JSON.stringify(res.body));
-      assert.deepEqual(Object.keys(res.body).sort(), ["admin", "createdAt", "id", "isActive", "name", "unit", "updatedAt"]);
+      assert.deepEqual(Object.keys(res.body).sort(), ["admin", "createdAt", "id", "isActive", "name", "setupComplete", "setupCompletedAt", "updatedAt"]);
       assert.equal(res.body.name, "Globex Corporation");
       assert.equal(res.body.isActive, true);
-      assert.equal(res.body.unit.name, "Globex Headquarters");
+      assert.equal(res.body.setupComplete, false);
+      assert.equal(res.body.setupCompletedAt, null);
       assert.equal(res.body.admin.role, "ADMIN");
       assert.equal(res.body.admin.mustChangePassword, true);
       assert.ok(!JSON.stringify(res.body).includes("Globex-pass-1"), "the password is never echoed");
       assert.ok(!JSON.stringify(res.body).includes("passwordHash"));
 
-      const units = await h.ctx.prisma.orgUnit.findMany({ where: { organizationId: res.body.id } });
-      assert.deepEqual(units.map((u) => [u.name, u.isActive, u.parentId]), [["Globex Headquarters", true, null]]);
+      assert.deepEqual(await h.ctx.prisma.orgUnit.findMany({ where: { organizationId: res.body.id } }), [], "the platform never makes a unit: not even a placeholder");
+      const row = await h.ctx.prisma.organization.findUnique({ where: { id: res.body.id } });
+      assert.equal(row.setupCompletedAt, null);
       const admin = await h.ctx.prisma.user.findUnique({ where: { email: "admin@globex.test" } });
       assert.deepEqual([admin.role, admin.organizationId, admin.orgUnitId, admin.isActive], ["ADMIN", res.body.id, null, true]);
       assert.match(admin.passwordHash, /^scrypt\$/);
     });
 
-    test("the new ADMIN can log in, is confined to the new Organization, and sees its unit - and none of the first Organization's", async () => {
+    test("the new ADMIN can log in, changes the password, creates the first unit - and is then confined to the new Organization, seeing its unit and none of the first Organization's", async () => {
       const created = (await create()).body;
       const session = await login("admin@globex.test", "Globex-pass-1");
       assert.equal(session.status, 200);
@@ -54,6 +55,13 @@ describe("organizations", () => {
       const changed = await h.call(token, "patch", `/api/users/${created.admin.id}`, { password: "Chosen-pass-2", currentPassword: "Globex-pass-1" });
       assert.equal(changed.status, 200);
       const fresh = (await login("admin@globex.test", "Chosen-pass-2")).body.token;
+      assert.deepEqual((await h.call(fresh, "get", "/api/org-units/tree")).body, [], "no unit yet");
+      const gated = await h.call(fresh, "get", "/api/users");
+      assert.equal(gated.status, 403);
+      assert.equal(gated.body.error.code, "ORGANIZATION_SETUP_REQUIRED", "until the first unit exists");
+
+      const unit = await h.call(fresh, "post", "/api/org-units", { name: "Globex Headquarters" });
+      assert.equal(unit.status, 201, JSON.stringify(unit.body));
       const tree = await h.call(fresh, "get", "/api/org-units/tree");
       assert.deepEqual(tree.body.map((n) => n.name), ["Globex Headquarters"]);
       assert.equal((await h.call(fresh, "get", `/api/org-units/${w.units.hq.id}`)).status, 404);
@@ -69,9 +77,9 @@ describe("organizations", () => {
       assert.deepEqual([await h.ctx.prisma.organization.count(), await h.ctx.prisma.orgUnit.count(), await h.ctx.prisma.user.count(), await h.ctx.prisma.auditLog.count()], before);
     });
 
-    test("the request is validated: a missing unit name or administrator, a weak password, an unknown or privileged field are refused (400)", async () => {
+    test("the request is validated: a unit name (there is no unit to name) or a missing administrator, a weak password, an unknown or privileged field are refused (400)", async () => {
       for (const bad of [
-        { unitName: undefined },
+        { unitName: "Globex Headquarters" },
         { admin: undefined },
         { name: "x" },
         { admin: { name: "Globex Admin", email: "not-an-email", password: "Globex-pass-1" } },
@@ -87,23 +95,23 @@ describe("organizations", () => {
       assert.equal(await h.ctx.prisma.organization.count(), 1, "only the world's own");
     });
 
-    test("an Organization with a placeholder is never made: the unit is the one the SUPER_ADMIN named, and it is the only one", async () => {
+    test("an Organization with a placeholder unit is never made: it has NO unit until its ADMIN creates one", async () => {
       const res = (await create()).body;
-      assert.deepEqual((await h.ctx.prisma.orgUnit.findMany({ where: { organizationId: res.id } })).map((u) => u.name), ["Globex Headquarters"]);
+      assert.deepEqual((await h.ctx.prisma.orgUnit.findMany({ where: { organizationId: res.id } })).map((u) => u.name), []);
     });
 
-    test("the new Organization appears at once in a SUPER_ADMIN's tree of everything (the cache is cleared)", async () => {
-      const before = await h.req(w.superAdmin, "get", "/api/org-units/tree");
-      assert.ok(!JSON.stringify(before.body).includes("Globex"));
-      await create();
-      const after = await h.req(w.superAdmin, "get", "/api/org-units/tree");
-      assert.ok(JSON.stringify(after.body).includes("Globex Headquarters"));
+    test("a SUPER_ADMIN has no tree of units, of one Organization or of all: units are the business of an Organization's ADMIN (403), and the parameter that used to name an Organization is gone", async () => {
+      assert.equal((await h.req(w.superAdmin, "get", "/api/org-units/tree")).status, 403);
+      const created = (await create()).body;
+      assert.equal((await h.req(w.superAdmin, "get", "/api/org-units/tree")).status, 403);
+      assert.equal((await h.req(w.superAdmin, "get", `/api/org-units/tree?organizationId=${created.id}`)).status, 403, "refused as a role before the query is even read");
+      assert.equal((await h.req(w.admin, "get", `/api/org-units/tree?organizationId=${created.id}`)).status, 400, "an ADMIN cannot name an Organization either: the parameter is gone");
     });
 
-    test("it is audited: the Organization, its unit and its administrator, each with the actor and the Organization (and no password)", async () => {
+    test("it is audited: the Organization and its administrator, each with the actor and the Organization (and no password) - no unit event: no unit was made", async () => {
       const res = (await create()).body;
       const rows = await h.ctx.prisma.auditLog.findMany({ where: { organizationId: res.id }, orderBy: { createdAt: "asc" } });
-      assert.deepEqual(rows.map((r) => r.action).sort(), ["ORGANIZATION_CREATED", "ORG_UNIT_CREATED", "USER_CREATED"]);
+      assert.deepEqual(rows.map((r) => r.action).sort(), ["ORGANIZATION_CREATED", "USER_CREATED"]);
       assert.ok(rows.every((r) => r.actorId === w.superAdmin.id));
       const user = rows.find((r) => r.action === "USER_CREATED");
       assert.equal(user.after.role, "ADMIN");
@@ -114,11 +122,15 @@ describe("organizations", () => {
   describe("viewing", () => {
     test("lists and reads Organizations: paginated, newest first, filtered by state and by name", async () => {
       await create();
-      await create({ name: "Initech", unitName: "Initech HQ", admin: { name: "Initech Admin", email: "admin@initech.test", password: "Initech-pass-1" } });
+      await create({ name: "Initech", admin: { name: "Initech Admin", email: "admin@initech.test", password: "Initech-pass-1" } });
       const all = await h.req(w.superAdmin, "get", "/api/organizations");
       assert.equal(all.status, 200);
       assert.equal(all.body.meta.total, 3);
-      assert.deepEqual(Object.keys(all.body.data[0]).sort(), ["createdAt", "id", "isActive", "name", "updatedAt"]);
+      assert.deepEqual(Object.keys(all.body.data[0]).sort(), ["createdAt", "id", "isActive", "name", "setupComplete", "setupCompletedAt", "updatedAt"]);
+      const inSetup = await h.req(w.superAdmin, "get", "/api/organizations?setupComplete=false");
+      assert.deepEqual(inSetup.body.data.map((x) => x.name).sort(), ["Globex Corporation", "Initech"], "the two made through the API are still in setup");
+      const complete = await h.req(w.superAdmin, "get", "/api/organizations?setupComplete=true");
+      assert.deepEqual(complete.body.data.map((x) => x.name), ["Default Organization"]);
       const search = await h.req(w.superAdmin, "get", "/api/organizations?search=globex");
       assert.deepEqual(search.body.data.map((x) => x.name), ["Globex Corporation"]);
       const paged = await h.req(w.superAdmin, "get", "/api/organizations?limit=2&page=2");

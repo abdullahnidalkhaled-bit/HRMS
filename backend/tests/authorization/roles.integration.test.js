@@ -1,4 +1,4 @@
-// ROLE AUTHORIZATION (Phase 2): what each of the four roles may do to accounts, and every way a caller might try to grant themselves - or someone else - more
+// ROLE AUTHORIZATION (Phase 2, Phase 10: the SUPER_ADMIN manages ADMIN accounts only; a MANAGER may activate / deactivate the EMPLOYEES of their subtree and nothing else): what each of the four roles may do to accounts, and every way a caller might try to grant themselves - or someone else - more
 // than they are allowed: request-body fields, URL parameters, headers, the role of the target, mass assignment, self-modification. The decision is made by
 // the server from the database (utils/permissions.js); nothing the client says about who it is or where it acts is believed. Needs TEST_DATABASE_URL.
 const { describe, test, before, after, beforeEach } = require("node:test");
@@ -29,9 +29,11 @@ describe("role authorization", () => {
     // [actor, role of the new account, extra body, expected status]
     const CASES = [
       ["superAdmin", "ADMIN", (w) => ({ organizationId: w.organization.id }), 201],
-      ["superAdmin", "MANAGER", (w) => ({ orgUnitId: w.units.sales.id }), 201],
-      ["superAdmin", "EMPLOYEE", (w) => ({ orgUnitId: w.units.sales.id }), 201],
+      // the platform identity creates the people who ADMINISTER an Organization, never the people who work in it
+      ["superAdmin", "MANAGER", (w) => ({ orgUnitId: w.units.sales.id }), 403],
+      ["superAdmin", "EMPLOYEE", (w) => ({ orgUnitId: w.units.sales.id }), 403],
       ["superAdmin", "SUPER_ADMIN", () => ({}), 403],
+      ["superAdmin", "EMPLOYEE", (w) => ({ orgUnitId: w.units.sales.id, organizationId: w.organization.id }), 403],
       ["admin", "ADMIN", (w) => ({ organizationId: w.organization.id }), 403],
       ["admin", "SUPER_ADMIN", () => ({}), 403],
       ["admin", "MANAGER", (w) => ({ orgUnitId: w.units.sales.id }), 201],
@@ -108,15 +110,115 @@ describe("role authorization", () => {
       assert.equal((await patch(w.superAdmin, o.admin.id, { isActive: true })).status, 200);
     });
 
-    test("a MANAGER and an EMPLOYEE change nothing about anyone else: no rename, no password, no role, no unit, no deactivation", async () => {
-      for (const actor of [w.manager, w.employee]) {
-        for (const body of [{ name: "Renamed Person" }, { password: "Reset-pass-9" }, { role: "EMPLOYEE" }, { orgUnitId: w.units.ops.id }, { isActive: false }]) {
-          const res = await patch(actor, w.peer.id, body);
-          assert.equal(res.status, 403, `${actor.role} ${JSON.stringify(Object.keys(body))}`);
-        }
-        assert.equal((await h.req(actor, "delete", `/api/users/${w.peer.id}`)).status, 403);
+    test("an EMPLOYEE changes nothing about anyone else: no rename, no password, no role, no unit, no deactivation", async () => {
+      for (const body of [{ name: "Renamed Person" }, { password: "Reset-pass-9" }, { role: "EMPLOYEE" }, { orgUnitId: w.units.ops.id }, { isActive: false }]) {
+        const res = await patch(w.employee, w.peer.id, body);
+        assert.equal(res.status, 403, JSON.stringify(Object.keys(body)));
       }
+      assert.equal((await h.req(w.employee, "delete", `/api/users/${w.peer.id}`)).status, 403);
       assert.equal((await stored(w.peer.id)).isActive, true);
+    });
+
+    test("a MANAGER changes nothing about anyone else EXCEPT the status of the employees of their subtree: no rename, no password, no role, no unit - and never a DELETE", async () => {
+      for (const body of [{ name: "Renamed Person" }, { password: "Reset-pass-9" }, { role: "EMPLOYEE" }, { orgUnitId: w.units.ops.id }, { email: email() }, { isActive: false, name: "Mixed" }, { isActive: false, orgUnitId: w.units.ops.id }]) {
+        const snapshot = await h.snapshot({ ignoreDenials: true });
+        const res = await patch(w.manager, w.peer.id, body);
+        assert.equal(res.status, 403, JSON.stringify(Object.keys(body)));
+        assert.equal(await h.snapshot({ ignoreDenials: true }), snapshot, "a refused request changes nothing");
+      }
+      assert.equal((await h.req(w.manager, "delete", `/api/users/${w.peer.id}`)).status, 403, "deactivation is PATCH { isActive } only: DELETE stays an administrator's");
+      assert.equal((await stored(w.peer.id)).isActive, true);
+    });
+
+    describe("the one thing a MANAGER may do to somebody else: activate or deactivate an EMPLOYEE of their unit subtree (PATCH { isActive } and nothing else)", () => {
+      const denial = async (rule) => h.ctx.prisma.auditLog.findMany({ where: { action: "USER_UPDATE_DENIED", reason: rule } });
+
+      test("an employee of the subtree is deactivated and re-activated: 200, one audit row each by the manager, the sessions of a deactivated employee end", async () => {
+        const off = await patch(w.manager, w.peer.id, { isActive: false });
+        assert.equal(off.status, 200, JSON.stringify(off.body));
+        assert.equal(off.body.isActive, false);
+        assert.equal((await h.req(w.peer, "get", "/api/auth/me")).status, 401, "the deactivated employee's token ended");
+        const on = await patch(w.manager, w.peer.id, { isActive: true });
+        assert.equal(on.status, 200);
+        assert.equal((await stored(w.peer.id)).isActive, true);
+        const rows = await h.ctx.prisma.auditLog.findMany({ where: { subjectUserId: w.peer.id, action: { in: ["USER_DEACTIVATED", "USER_ACTIVATED"] } }, orderBy: { createdAt: "asc" } });
+        assert.deepEqual(rows.map((r) => [r.action, r.actorId, r.organizationId]), [["USER_DEACTIVATED", w.manager.id, w.organization.id], ["USER_ACTIVATED", w.manager.id, w.organization.id]]);
+      });
+
+      test("an employee OUTSIDE the subtree (another unit of the same Organization): 403, audited as OUTSIDE_MANAGEMENT_SCOPE, nothing changes", async () => {
+        const snapshot = await h.snapshot({ ignoreDenials: true });
+        const res = await patch(w.manager, w.outsider.id, { isActive: false });
+        assert.equal(res.status, 403);
+        assert.equal(res.body.error.code, "FORBIDDEN");
+        assert.equal(await h.snapshot({ ignoreDenials: true }), snapshot);
+        const rows = await denial("OUTSIDE_MANAGEMENT_SCOPE");
+        assert.equal(rows.length, 1);
+        assert.deepEqual([rows[0].actorId, rows[0].subjectUserId, rows[0].organizationId], [w.manager.id, w.outsider.id, w.organization.id]);
+      });
+
+      test("the unit ABOVE theirs is not theirs either: a manager of Sales cannot touch an employee placed in HQ (the parent) - no access to a parent merely because it contains their unit", async () => {
+        const inParent = await h.createUser("EMPLOYEE", w.units.hq.id);
+        assert.equal((await patch(w.manager, inParent.id, { isActive: false })).status, 403);
+        assert.equal((await stored(inParent.id)).isActive, true);
+      });
+
+      test("a sibling branch is not theirs: a manager of a child unit cannot touch an employee of its sibling", async () => {
+        const a = await h.createOrgUnit({ organizationId: w.organization.id, name: "Branch A", parentId: w.units.hq.id });
+        const b = await h.createOrgUnit({ organizationId: w.organization.id, name: "Branch B", parentId: w.units.hq.id });
+        const managerA = await h.createUser("MANAGER", a.id);
+        const employeeB = await h.createUser("EMPLOYEE", b.id);
+        assert.equal((await patch(managerA, employeeB.id, { isActive: false })).status, 403);
+        assert.equal((await stored(employeeB.id)).isActive, true);
+      });
+
+      test("another MANAGER, an ADMIN, a SUPER_ADMIN or themselves is never theirs to change: 403 / 404, audited with the rule, nothing changes", async () => {
+        const cases = [
+          [w.outsiderManager, 403, "NOT_A_MANAGEABLE_ROLE"],
+          [w.admin, 403, "NOT_A_MANAGEABLE_ROLE"],
+          [w.superAdmin, 404, "CROSS_ORGANIZATION"], // no Organization: it does not exist for a manager (404, as for an unknown id)
+          [w.manager, 403, "PRIVILEGE_ESCALATION"], // the self rules apply as before: a non-administrator changes only their own name and password (their own status is not theirs: 403, never audited as a decision about somebody else)
+        ];
+        for (const [target, status, rule] of cases) {
+          const snapshot = await h.snapshot({ ignoreDenials: true });
+          const res = await patch(w.manager, target.id, { isActive: false });
+          assert.equal(res.status, status, `${target.role}: ${JSON.stringify(res.body)}`);
+          assert.equal(await h.snapshot({ ignoreDenials: true }), snapshot);
+          if (target.id !== w.manager.id) assert.ok((await denial(rule)).some((r) => r.subjectUserId === target.id), `${target.role}: audited as ${rule}`);
+        }
+      });
+
+      test("another Organization does not exist for a manager: 404, and the answer is the one for an unknown id", async () => {
+        const real = await patch(w.manager, o.employee.id, { isActive: false });
+        const never = await patch(w.manager, UNKNOWN_ID, { isActive: false });
+        assert.deepEqual([real.status, real.body.error.code, real.body.error.message], [never.status, never.body.error.code, never.body.error.message]);
+        assert.equal((await stored(o.employee.id)).isActive, true);
+      });
+
+      test("an employee whose UNIT is inactive cannot be activated or deactivated by the manager: 400 INVALID_ORG_UNIT, audited as UNIT_INACTIVE", async () => {
+        const sub = await h.createOrgUnit({ organizationId: w.organization.id, name: "Sub unit", parentId: w.units.sales.id });
+        const inSub = await h.createUser("EMPLOYEE", sub.id);
+        await h.exec(`UPDATE "OrgUnit" SET "isActive" = false WHERE id = '${sub.id}'`); // the unit was deactivated around a (data-wise) active employee
+        for (const isActive of [false, true]) {
+          const res = await patch(w.manager, inSub.id, { isActive });
+          assert.equal(res.status, 400, JSON.stringify(res.body));
+          assert.equal(res.body.error.code, "INVALID_ORG_UNIT");
+        }
+        assert.ok((await denial("UNIT_INACTIVE")).length >= 1);
+        assert.equal((await stored(inSub.id)).isActive, true);
+      });
+
+      test("an EMPLOYEE can never do it, and an ADMIN's wider power is still bounded by the Organization", async () => {
+        assert.equal((await patch(w.employee, w.peer.id, { isActive: false })).status, 403);
+        assert.equal((await patch(w.admin, o.employee.id, { isActive: false })).status, 404);
+        assert.equal((await stored(w.peer.id)).isActive, true);
+      });
+
+      test("the right follows the manager's CURRENT unit: after the manager is moved out of Sales, their former employees are no longer theirs", async () => {
+        assert.equal((await h.req(w.admin, "put", `/api/managers/${w.manager.id}/assignment`, { orgUnitId: w.units.empty.id, reason: "Moved away from Sales" })).status, 200);
+        const res = await patch({ token: await h.freshToken(w.manager) }, w.peer.id, { isActive: false });
+        assert.equal(res.status, 403);
+        assert.equal((await stored(w.peer.id)).isActive, true);
+      });
     });
 
     test("a MANAGER cannot TRANSFER anyone: not into another unit, not out of their own", async () => {
@@ -130,7 +232,7 @@ describe("role authorization", () => {
   describe("ROLE changes", () => {
     test("nobody is ever granted SUPER_ADMIN through the API, and no SUPER_ADMIN loses the role through it: 403", async () => {
       assert.equal((await patch(w.superAdmin, w.admin.id, { role: "SUPER_ADMIN" })).status, 403);
-      assert.equal((await patch(w.superAdmin, w.employee.id, { role: "SUPER_ADMIN", orgUnitId: null })).status, 403);
+      assert.equal((await patch(w.superAdmin, w.employee.id, { role: "SUPER_ADMIN", orgUnitId: null })).status, 404, "an employee does not exist for the platform identity");
       const second = await h.createUser("SUPER_ADMIN");
       assert.equal((await patch(w.superAdmin, second.id, { role: "ADMIN" })).status, 403);
       assert.equal((await patch(w.admin, w.employee.id, { role: "SUPER_ADMIN", orgUnitId: null })).status, 403);
@@ -138,12 +240,17 @@ describe("role authorization", () => {
       assert.equal((await stored(second.id)).role, "SUPER_ADMIN");
     });
 
-    test("an ADMIN cannot grant ADMIN (elevation) or take it away: only MANAGER <-> EMPLOYEE is theirs; a SUPER_ADMIN can", async () => {
+    test("an ADMIN cannot grant ADMIN (elevation) or take it away: only MANAGER <-> EMPLOYEE is theirs; the platform identity creates ADMIN accounts but moves nobody between roles", async () => {
       const elevated = await patch(w.admin, w.employee.id, { role: "ADMIN", orgUnitId: null });
       assert.equal(elevated.status, 403);
       assert.equal((await stored(w.employee.id)).role, "EMPLOYEE");
-      assert.equal((await patch(w.superAdmin, w.employee.id, { role: "ADMIN", orgUnitId: null })).status, 200, "the SUPER_ADMIN may");
-      assert.equal((await stored(w.employee.id)).role, "ADMIN");
+      assert.equal((await patch(w.admin, w.manager.id, { role: "ADMIN", orgUnitId: null })).status, 403);
+      assert.equal((await patch(w.superAdmin, w.employee.id, { role: "ADMIN", orgUnitId: null })).status, 404, "an employee is not the platform's to promote (it does not exist for it)");
+      assert.equal((await stored(w.employee.id)).role, "EMPLOYEE");
+      const demoted = await patch(w.superAdmin, o.secondAdmin.id, { role: "MANAGER", orgUnitId: o.units.team.id });
+      assert.equal(demoted.status, 403, "nor does it demote an ADMIN: the Organization's administrators are created and deactivated, not re-roled");
+      assert.equal(demoted.body.error.code, "FORBIDDEN");
+      assert.equal((await stored(o.secondAdmin.id)).role, "ADMIN");
     });
 
     test("a role change revokes the old token and applies at once: a promoted MANAGER can read the team, a demoted one cannot", async () => {
@@ -196,11 +303,15 @@ describe("role authorization", () => {
       }
     });
 
-    test("an Organization can NEVER be changed through an account update: not even by a SUPER_ADMIN", async () => {
+    test("an Organization can NEVER be changed through an account update: not even by a SUPER_ADMIN, and an ADMIN cannot move a user into another Organization's unit", async () => {
       const before = await stored(w.employee.id);
       assert.equal((await patch(w.superAdmin, w.employee.id, { organizationId: o.organization.id })).status, 400);
-      assert.equal((await patch(w.superAdmin, w.employee.id, { orgUnitId: o.units.team.id })).status, 400, "moving a user into a unit of another Organization is refused too");
+      assert.equal((await patch(w.superAdmin, w.employee.id, { orgUnitId: o.units.team.id })).status, 404, "an employee does not exist for the platform identity");
+      const byAdmin = await patch(w.admin, w.employee.id, { orgUnitId: o.units.team.id });
+      assert.equal(byAdmin.status, 400, "moving a user into a unit of another Organization is refused too");
+      assert.equal(byAdmin.body.error.code, "INVALID_ORG_UNIT");
       assert.equal((await stored(w.employee.id)).organizationId, before.organizationId);
+      assert.equal((await stored(w.employee.id)).orgUnitId, before.orgUnitId);
     });
 
     test("creation takes no privilege field either: isActive, passwordHash, id, an unknown role are refused", async () => {

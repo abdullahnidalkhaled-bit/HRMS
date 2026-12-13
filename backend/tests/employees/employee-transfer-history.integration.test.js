@@ -52,13 +52,17 @@ describe("employee unit history", () => {
       assert.equal((await audits("USER_CREATED")).filter((a) => a.entityId === res.body.id).length, 1);
     });
 
-    test("creating a MANAGER, an ADMIN or an EMPLOYEE in another Organization records exactly what belongs to it: no employee row for the first two, the Organization's own for the last", async () => {
+    test("creating a MANAGER, an ADMIN or an EMPLOYEE (the last in another Organization, by its own ADMIN) records exactly what belongs to it: no employee row for the first two, the Organization's own for the last; the platform's SUPER_ADMIN creates no employee", async () => {
       const before = await h.ctx.prisma.employeeUnitHistory.count();
       const manager = await create(w.admin, { role: "MANAGER", orgUnitId: w.units.ops.id });
       const admin = await create(w.superAdmin, { role: "ADMIN", organizationId: w.organization.id });
       assert.equal(await h.ctx.prisma.employeeUnitHistory.count(), before);
       assert.equal((await rows(manager.body.id)).length + (await rows(admin.body.id)).length, 0);
-      const foreign = await create(w.superAdmin, { role: "EMPLOYEE", orgUnitId: o.units.team.id });
+      // Phase 10: the platform identity creates no employee (403, nothing written); the other Organization's own ADMIN does
+      const refused = await create(w.superAdmin, { role: "EMPLOYEE", orgUnitId: o.units.team.id });
+      assert.equal(refused.status, 403, JSON.stringify(refused.body));
+      const foreign = await create(o.admin, { role: "EMPLOYEE", orgUnitId: o.units.team.id });
+      assert.equal(foreign.status, 201, JSON.stringify(foreign.body));
       assert.equal((await rows(foreign.body.id))[0].organizationId, o.organization.id);
     });
 
@@ -140,19 +144,21 @@ describe("employee unit history", () => {
 
   describe("the timeline is read", () => {
     async function story() {
-      // Sales -> Empty (with a reason) -> Ops (by the SUPER_ADMIN) -> back to Sales (through the ordinary update)
+      // Sales -> Empty (with a reason) -> Ops (by a second ADMIN of the Organization) -> back to Sales (through the ordinary update)
+      const secondAdmin = await h.createUser("ADMIN");
       assert.equal((await transfer(w.admin, w.employee, w.units.empty, { reason: "Opening the branch" })).status, 200);
-      assert.equal((await transfer(w.superAdmin, w.employee, w.units.ops)).status, 200);
+      assert.equal((await transfer(secondAdmin, w.employee, w.units.ops)).status, 200);
       assert.equal((await patch(w.admin, w.employee.id, { orgUnitId: w.units.sales.id })).status, 200);
+      return secondAdmin;
     }
 
     test("newest first, one entry per placement, with the unit names, the actor and the reason; and it is the same story as the database's", async () => {
-      await story();
+      const secondAdmin = await story();
       const res = await timeline(w.admin, w.employee.id);
       assert.equal(res.status, 200, JSON.stringify(res.body));
       assert.deepEqual(res.body.meta, { page: 1, limit: 20, total: 4, totalPages: 1 });
       assert.deepEqual(res.body.data.map((r) => [r.fromUnit?.name ?? null, r.toUnit.name]), [["Ops", "Sales"], ["Empty", "Ops"], ["Sales", "Empty"], [null, "Sales"]]);
-      assert.deepEqual(res.body.data.map((r) => r.actorId), [w.admin.id, w.superAdmin.id, w.admin.id, null]);
+      assert.deepEqual(res.body.data.map((r) => r.actorId), [w.admin.id, secondAdmin.id, w.admin.id, null]);
       assert.deepEqual(res.body.data.map((r) => r.reason), [null, null, "Opening the branch", null]);
       assert.deepEqual(Object.keys(res.body.data[0]).sort(), ["actorId", "createdAt", "effectiveAt", "fromUnit", "fromUnitId", "id", "reason", "toUnit", "toUnitId", "userId"], "an ADMIN's rows do not name the Organization");
       const effective = res.body.data.map((r) => Date.parse(r.effectiveAt));
@@ -170,10 +176,12 @@ describe("employee unit history", () => {
       assert.equal((await timeline(w.admin, w.employee.id, "?page=0")).status, 400);
     });
 
-    test("a SUPER_ADMIN reads any employee's timeline, with the Organization", async () => {
-      const res = await timeline(w.superAdmin, o.employee.id);
+    test("Phase 10: a SUPER_ADMIN (platform identity) reads NO employee's timeline - 403 whichever id, the unknown one included, so nothing can be probed; each Organization's ADMIN reads their own, and the rows do not name the Organization", async () => {
+      for (const target of [o.employee.id, w.employee.id, "00000000-0000-4000-8000-000000000000"]) assert.equal((await timeline(w.superAdmin, target)).status, 403, target);
+      const res = await timeline(o.admin, o.employee.id);
       assert.equal(res.status, 200);
-      assert.equal(res.body.data[0].organizationId, o.organization.id);
+      assert.equal(res.body.data.length, 1);
+      assert.ok(!("organizationId" in res.body.data[0]));
     });
 
     test("an ADMIN reads their own Organization's timelines; another Organization's employee is a 404 - the answer for an id that was never used", async () => {
@@ -234,7 +242,7 @@ describe("employee unit history", () => {
     test("there is no route that writes it: POST, PUT, PATCH and DELETE on /transfers are not found, and so is the singular path with a GET", async () => {
       const before = JSON.stringify(await h.ctx.prisma.employeeUnitHistory.findMany({ orderBy: { id: "asc" } }));
       for (const [method, path] of [["post", `/api/users/${w.employee.id}/transfers`], ["put", `/api/users/${w.employee.id}/transfers`], ["patch", `/api/users/${w.employee.id}/transfers`], ["delete", `/api/users/${w.employee.id}/transfers`], ["get", `/api/users/${w.employee.id}/transfer`]]) {
-        const res = await h.req(w.superAdmin, method, path, method === "get" || method === "delete" ? undefined : {});
+        const res = await h.req(w.admin, method, path, method === "get" || method === "delete" ? undefined : {});
         assert.equal(res.status, 404, `${method} ${path}`);
       }
       assert.equal(JSON.stringify(await h.ctx.prisma.employeeUnitHistory.findMany({ orderBy: { id: "asc" } })), before, "not a row was written, changed or removed");

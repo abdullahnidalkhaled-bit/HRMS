@@ -51,10 +51,10 @@ async function auditNewAssignment(tx, managerId, previousLatestId) {
 }
 
 // A row as the API shows it. The unit names are the CURRENT names (a unit can be renamed, or deactivated, after the assignment: its id is what is historical).
-// To an ADMIN the Organization stays hidden, as everywhere in this API; a SUPER_ADMIN is told.
-function presentAssignment(actor, row) {
-  const { organizationId, ...visible } = row;
-  return actor.role === "SUPER_ADMIN" ? { ...visible, organizationId } : visible;
+// The Organization stays hidden, as everywhere in this API: whoever reads this is the ADMIN of it, and it is known to them.
+function presentAssignment(_actor, row) {
+  const { organizationId: _organization, ...visible } = row;
+  return visible;
 }
 
 module.exports = { ASSIGNMENT_SELECT, setAssignmentContext, latestAssignment, auditNewAssignment, presentAssignment };

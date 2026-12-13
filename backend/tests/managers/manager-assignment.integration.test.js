@@ -42,12 +42,19 @@ describe("manager assignment", () => {
       assert.equal(rows[1].organizationId, w.organization.id);
     });
 
-    test("a SUPER_ADMIN assigns across Organizations: the answer carries the Organization", async () => {
+    test("Phase 10: a SUPER_ADMIN (platform identity) assigns NO manager, in any Organization: 403, nothing changes - the other Organization's own ADMIN assigns theirs, and the answer hides the Organization", async () => {
       const second = await h.createUser("MANAGER", o.units.root.id, { organizationId: o.organization.id });
-      const res = await assign(w.superAdmin, second, o.units.team);
+      const before = await h.snapshot({ ignoreDenials: true });
+      for (const [manager, unit] of [[second, o.units.team], [w.manager, w.units.empty], [second, w.units.empty]]) {
+        const refused = await assign(w.superAdmin, manager, unit);
+        assert.deepEqual([refused.status, refused.body.error.code], [403, "FORBIDDEN"], JSON.stringify(refused.body));
+      }
+      assert.equal(await h.snapshot({ ignoreDenials: true }), before);
+      const res = await assign(o.admin, second, o.units.team);
       assert.equal(res.status, 200, JSON.stringify(res.body));
-      assert.equal(res.body.assignment.organizationId, o.organization.id);
+      assert.ok(!("organizationId" in res.body.assignment));
       assert.equal(await unitOf(second.id), o.units.team.id);
+      assert.equal((await history(second.id)).at(-1).organizationId, o.organization.id);
     });
 
     test("SEVERAL managers can be assigned to one unit: each has their own timeline, and the unit lists them all", async () => {
@@ -101,18 +108,22 @@ describe("manager assignment", () => {
       await refusedLeavesNothing(() => assign(w.admin, w.manager, { id: "00000000-0000-4000-8000-000000000000" }), 400, "INVALID_ORG_UNIT");
     });
 
-    test("a unit of ANOTHER Organization: for an ADMIN it does not exist, for a SUPER_ADMIN it 'belongs to another organization' - the manager does not move", async () => {
-      const asAdmin = await refusedLeavesNothing(() => assign(w.admin, w.manager, o.units.team), 400, "INVALID_ORG_UNIT");
-      assert.match(asAdmin.body.error.message, /does not exist/);
-      const asSuper = await refusedLeavesNothing(() => assign(w.superAdmin, w.manager, o.units.team), 400, "INVALID_ORG_UNIT");
-      assert.match(asSuper.body.error.message, /belongs to another organization/);
+    test("a unit of ANOTHER Organization does not exist for an ADMIN - the manager does not move (and, in Phase 10, the SUPER_ADMIN is refused before any unit is looked at: 403)", async () => {
+      for (const [admin, manager, unit] of [[w.admin, w.manager, o.units.team], [o.admin, o.manager, w.units.empty]]) {
+        const res = await refusedLeavesNothing(() => assign(admin, manager, unit), 400, "INVALID_ORG_UNIT");
+        assert.match(res.body.error.message, /does not exist/);
+      }
+      await refusedLeavesNothing(() => assign(w.superAdmin, w.manager, o.units.team), 403, "FORBIDDEN");
     });
 
-    test("somebody who is not a MANAGER - an EMPLOYEE, an ADMIN, a SUPER_ADMIN - is 400 NOT_A_MANAGER", async () => {
-      const anotherSuperAdmin = await h.createUser("SUPER_ADMIN"); // not the actor: assigning oneself is refused by its own rule, first
-      for (const target of [w.employee, w.admin, anotherSuperAdmin]) {
-        await refusedLeavesNothing(() => assign(w.superAdmin, target, w.units.sales), 400, "NOT_A_MANAGER");
+    test("somebody who is not a MANAGER - an EMPLOYEE, another ADMIN of the Organization - is 400 NOT_A_MANAGER; a SUPER_ADMIN is no member of the Organization: 404, the answer for an id that was never used", async () => {
+      const secondAdmin = await h.createUser("ADMIN"); // not the actor: assigning oneself is refused by its own rule, first
+      for (const target of [w.employee, secondAdmin]) {
+        await refusedLeavesNothing(() => assign(w.admin, target, w.units.sales), 400, "NOT_A_MANAGER");
       }
+      const unknown = await h.req(w.admin, "put", "/api/managers/00000000-0000-4000-8000-000000000000/assignment", { orgUnitId: w.units.sales.id });
+      const platform = await refusedLeavesNothing(() => assign(w.admin, w.superAdmin, w.units.sales), 404, "NOT_FOUND");
+      assert.equal(platform.body.error.message, unknown.body.error.message);
     });
 
     test("an INACTIVE manager is 409 MANAGER_INACTIVE - they are brought back through the ordinary re-activation, which is recorded the same way", async () => {
@@ -147,9 +158,9 @@ describe("manager assignment", () => {
       return res;
     };
 
-    test("a MANAGER and an EMPLOYEE cannot assign anybody - not another manager, not themselves, not an employee: 403, and anonymous is 401", async () => {
-      for (const actor of [w.manager, w.employee, w.outsiderManager]) {
-        for (const target of [w.manager, w.outsiderManager, w.employee]) await refusedLeavesNothing(() => assign(actor, target, w.units.empty), 403);
+    test("a MANAGER, an EMPLOYEE and the platform's SUPER_ADMIN cannot assign anybody - not another manager, not themselves, not an employee: 403, and anonymous is 401", async () => {
+      for (const actor of [w.manager, w.employee, w.outsiderManager, w.superAdmin]) {
+        for (const target of [w.manager, w.outsiderManager, w.employee, o.manager]) await refusedLeavesNothing(() => assign(actor, target, w.units.empty), 403);
       }
       await refusedLeavesNothing(() => assign(null, w.manager, w.units.empty), 401);
     });

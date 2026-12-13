@@ -1,5 +1,6 @@
-// WHAT A MANAGER SEES (Phase 3). Visibility follows the CURRENT hierarchy and the manager's CURRENT assignment, read from the database on every request: the people of the
-// manager's unit subtree (managers included), nothing of a sibling branch, nothing of another Organization; a reassignment or a unit move changes it at once, with the same
+// WHAT A MANAGER SEES (Phase 3; Phase 10 added the account information of every other manager of the Organization - tests/managers/manager-visibility-phase10). Visibility follows
+// the CURRENT hierarchy and the manager's CURRENT assignment, read from the database on every request: the people of the
+// manager's unit subtree (managers included), nothing of a sibling branch's employees, nothing of another Organization; a reassignment or a unit move changes it at once, with the same
 // token and no cache in the way. Historical ATTENDANCE is the manager's current subtree intersected with the unit recorded on the session: a manager keeps no access to a unit
 // they left, and a session does not follow the employee who moved. Needs TEST_DATABASE_URL (see README, "Testing").
 const { describe, test, before, after, beforeEach } = require("node:test");
@@ -38,29 +39,39 @@ describe("manager visibility", () => {
   const assign = (manager, unit) => h.req(w.admin, "put", `/api/managers/${manager.id}/assignment`, { orgUnitId: unit.id });
   const sessionsOf = async (actor) => ids(await h.req(actor, "get", "/api/attendance?limit=100"));
   const sameSet = (a, b) => assert.deepEqual([...a].sort(), [...b].sort());
+  // Phase 10 (interpretation I6): a manager also lists every MANAGER of the Organization, wherever they work - as account information only (see manager-visibility-phase10)
+  const everyManager = () => [w.manager, w.outsiderManager, salesManager2, teamManager, hqManager].map((m) => m.id);
+  const withEveryManager = (list) => [...new Set([...list, ...everyManager()])];
 
   describe("the people of the subtree", () => {
     test("a manager sees their own unit - the employees AND the other managers - and every descendant unit, and themselves", async () => {
-      sameSet(await usersOf(w.manager), [w.manager.id, salesManager2.id, w.employee.id, w.peer.id, teamManager.id, teamEmployee.id]);
+      sameSet(await usersOf(w.manager), withEveryManager([w.manager.id, salesManager2.id, w.employee.id, w.peer.id, teamManager.id, teamEmployee.id]));
       for (const seen of [w.employee, salesManager2, teamManager, teamEmployee]) assert.equal((await h.req(w.manager, "get", `/api/users/${seen.id}`)).status, 200, seen.role);
     });
 
-    test("a manager of the LEAF unit sees that unit only: not their parent's people, not the sibling branch", async () => {
-      sameSet(await usersOf(teamManager), [teamManager.id, teamEmployee.id]);
-      assert.equal((await h.req(teamManager, "get", `/api/users/${w.manager.id}`)).status, 403, "the manager of the parent unit");
-      assert.equal((await h.req(teamManager, "get", `/api/users/${w.employee.id}`)).status, 403);
+    test("a manager of the LEAF unit sees that unit's people only - not their parent's employees, not the sibling branch's - plus the account information of the other managers (Phase 10)", async () => {
+      sameSet(await usersOf(teamManager), withEveryManager([teamManager.id, teamEmployee.id]));
+      const parentManager = await h.req(teamManager, "get", `/api/users/${w.manager.id}`);
+      assert.equal(parentManager.status, 200, "the manager of the parent unit: account information (Phase 10), not their unit");
+      assert.deepEqual(Object.keys(parentManager.body).sort(), ["email", "id", "isActive", "name", "role"]);
+      assert.equal((await h.req(teamManager, "get", `/api/users/${w.employee.id}`)).status, 403, "an employee of the parent unit");
+      assert.equal((await h.req(teamManager, "get", `/api/users/${w.outsider.id}`)).status, 403, "an employee of the sibling branch");
     });
 
     test("a manager of the ROOT unit sees the whole branch below it, managers of the child units included", async () => {
-      sameSet(await usersOf(hqManager), [hqManager.id, w.manager.id, salesManager2.id, w.employee.id, w.peer.id, teamManager.id, teamEmployee.id]);
+      sameSet(await usersOf(hqManager), withEveryManager([hqManager.id, w.manager.id, salesManager2.id, w.employee.id, w.peer.id, teamManager.id, teamEmployee.id]));
     });
 
-    test("a manager sees NOTHING of a sibling branch (403 by id, absent from the list) and nothing of another Organization (404, absent)", async () => {
+    test("a manager sees NOTHING of a sibling branch's employees or of the administrators (403 by id, absent from the list), only the other managers' account information, and nothing of another Organization (404, absent)", async () => {
       const mine = await usersOf(w.manager);
-      for (const outside of [w.outsider, w.outsiderManager, w.admin]) {
+      for (const outside of [w.outsider, w.admin]) {
         assert.ok(!mine.includes(outside.id));
         assert.equal((await h.req(w.manager, "get", `/api/users/${outside.id}`)).status, 403, outside.role);
       }
+      assert.ok(mine.includes(w.outsiderManager.id), "a manager of the sibling branch is in the list: as account information (Phase 10)");
+      const limited = await h.req(w.manager, "get", `/api/users/${w.outsiderManager.id}`);
+      assert.equal(limited.status, 200);
+      assert.deepEqual(Object.keys(limited.body).sort(), ["email", "id", "isActive", "name", "role"], "and never where they work");
       for (const foreign of [o.manager, o.employee, o.admin]) {
         assert.ok(!mine.includes(foreign.id));
         assert.equal((await h.req(w.manager, "get", `/api/users/${foreign.id}`)).status, 404, `${foreign.role} of another Organization`);
@@ -103,7 +114,7 @@ describe("manager visibility", () => {
       assert.equal((await assign(w.manager, w.units.ops)).status, 200);
 
       assert.equal(w.manager.token, token, "the same token: nothing was reissued");
-      sameSet(await usersOf(w.manager), [w.manager.id, w.outsider.id, w.outsiderManager.id]);
+      sameSet(await usersOf(w.manager), withEveryManager([w.manager.id, w.outsider.id, w.outsiderManager.id]));
       assert.equal((await h.req(w.manager, "get", `/api/users/${w.employee.id}`)).status, 403, "the former colleague is outside now");
       assert.equal((await h.req(w.manager, "get", `/api/users/${w.outsider.id}`)).status, 200, "and the new ones inside");
       assert.deepEqual(await treeNames(w.manager), ["Ops"]);
@@ -113,13 +124,13 @@ describe("manager visibility", () => {
 
     test("the managers who stayed see no change, and the employees of the old unit are seen by the manager who is still there", async () => {
       await assign(w.manager, w.units.ops);
-      sameSet(await usersOf(salesManager2), [salesManager2.id, w.employee.id, w.peer.id, teamManager.id, teamEmployee.id]);
-      sameSet(await usersOf(w.outsiderManager), [w.outsiderManager.id, w.outsider.id, w.manager.id]);
+      sameSet(await usersOf(salesManager2), withEveryManager([salesManager2.id, w.employee.id, w.peer.id, teamManager.id, teamEmployee.id]));
+      sameSet(await usersOf(w.outsiderManager), withEveryManager([w.outsiderManager.id, w.outsider.id, w.manager.id]));
     });
 
     test("through the ordinary user update, too, and for a promoted employee: the first request after the change already sees the new scope", async () => {
       assert.equal((await h.req(w.admin, "patch", `/api/users/${w.manager.id}`, { orgUnitId: w.units.empty.id })).status, 200);
-      sameSet(await usersOf(w.manager), [w.manager.id]);
+      sameSet(await usersOf(w.manager), withEveryManager([w.manager.id]));
       assert.equal((await h.req(w.admin, "patch", `/api/users/${w.peer.id}`, { role: "MANAGER" })).status, 200);
       assert.equal((await h.req(w.peer, "get", "/api/users")).status, 401, "the old token ended with the role change");
       const fresh = await h.freshToken(w.peer);
@@ -132,7 +143,7 @@ describe("manager visibility", () => {
       assert.equal((await h.req(w.manager, "get", "/api/users")).status, 401);
       assert.equal(JSON.stringify(await h.ctx.prisma.user.findUnique({ where: { id: w.employee.id } })), employeeBefore);
       assert.equal((await h.req(w.admin, "patch", `/api/users/${w.manager.id}`, { isActive: true, orgUnitId: w.units.ops.id })).status, 200);
-      sameSet(ids(await h.call(await h.freshToken(w.manager), "get", "/api/users?limit=100")), [w.manager.id, w.outsider.id, w.outsiderManager.id]);
+      sameSet(ids(await h.call(await h.freshToken(w.manager), "get", "/api/users?limit=100")), withEveryManager([w.manager.id, w.outsider.id, w.outsiderManager.id]));
     });
 
     test("the administrators' CACHED tree follows a hierarchy change at once, and a manager reassignment never needs it", async () => {
@@ -210,7 +221,8 @@ describe("manager visibility", () => {
       for (const manager of [w.manager, hqManager, w.outsiderManager, salesManager2]) assert.ok(!(await sessionsOf(manager)).includes(legacy), `${manager.id}: not visible`);
       await h.req(w.admin, "patch", `/api/users/${w.employee.id}`, { orgUnitId: w.units.ops.id });
       for (const manager of [w.manager, hqManager, w.outsiderManager, salesManager2]) assert.ok(!(await sessionsOf(manager)).includes(legacy), `${manager.id}: still not visible after the employee moved`);
-      for (const actor of [w.admin, w.superAdmin]) assert.ok((await sessionsOf(actor)).includes(legacy), "an ADMIN and a SUPER_ADMIN read it, within their scope");
+      assert.ok((await sessionsOf(w.admin)).includes(legacy), "an ADMIN reads it, within their Organization");
+      assert.equal((await h.req(w.superAdmin, "get", "/api/attendance?limit=100")).status, 403, "a SUPER_ADMIN (platform identity) reads no attendance at all");
     });
 
     test("A MANAGER KEEPS NO ACCESS TO A UNIT THEY LEFT: reassigned from Sales to Ops, they stop seeing Sales' sessions and start seeing Ops'", async () => {
@@ -245,14 +257,13 @@ describe("manager visibility", () => {
       assert.equal(JSON.stringify(await h.ctx.prisma.attendance.findMany({ orderBy: { id: "asc" } })), before);
     });
 
-    test("an ADMIN and a SUPER_ADMIN are not subject to it: they see their whole scope, whatever the snapshot", async () => {
+    test("an ADMIN is not subject to it: they see their whole Organization, whatever the snapshot; a SUPER_ADMIN sees none of it (403) and another Organization's ADMIN sees none of these", async () => {
       const a = await session(w.employee, salesUnit());
       const b = await session(w.outsider, opsUnit());
       const c = await session(w.peer, null);
-      for (const actor of [w.admin, w.superAdmin]) {
-        const seen = await sessionsOf(actor);
-        for (const id of [a, b, c]) assert.ok(seen.includes(id));
-      }
+      const seen = await sessionsOf(w.admin);
+      for (const id of [a, b, c]) assert.ok(seen.includes(id));
+      assert.equal((await h.req(w.superAdmin, "get", "/api/attendance?limit=100")).status, 403);
       assert.ok(!(await sessionsOf(o.admin)).includes(a), "another Organization's ADMIN sees none of them");
     });
 

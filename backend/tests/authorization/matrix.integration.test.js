@@ -4,7 +4,8 @@ const h = require("../support/db");
 const { seedWorld } = require("../support/world");
 
 // ONE table for the whole API: every route x every kind of caller (anonymous, EMPLOYEE, MANAGER, ADMIN, SUPER_ADMIN) with
-// the status it must answer. Each case starts from a fresh database and calls the real route over HTTP.
+// the status it must answer. Phase 10: the SUPER_ADMIN is a PLATFORM identity - it has no access to the operational data of any Organization (units, employees,
+// managers, assignments, transfers, attendance): 403 on every operational route, and 404 for an operational ACCOUNT, which does not exist for the platform. Each case starts from a fresh database and calls the real route over HTTP.
 // A refused request (401/403/...) must also leave the database exactly as it was - except that a refused PRIVILEGED operation is written to
 // the audit trail (Phase 2): the rows that record a refusal (*_DENIED) are the one thing a refusal may add, and at most one per request.
 //
@@ -12,7 +13,10 @@ const { seedWorld } = require("../support/world");
 //   prepare       extra data the case needs
 //   expect        status per caller;  verify  what a permitted call must have done
 const ok = (status) => ({ anonymous: 401, employee: status, manager: status, admin: status, superAdmin: status });
-const adminOnly = (status) => ({ anonymous: 401, employee: 403, manager: 403, admin: status, superAdmin: status });
+// an operational resource of an Organization: only its ADMIN (the platform identity is refused by the route: 403)
+const adminOnly = (status) => ({ anonymous: 401, employee: 403, manager: 403, admin: status, superAdmin: 403 });
+// the account of a MANAGER or EMPLOYEE: the platform identity manages ADMIN accounts only, so an operational account does not exist for it (404, as for an unknown id)
+const adminOnlyAccount = (status) => ({ anonymous: 401, employee: 403, manager: 403, admin: status, superAdmin: 404 });
 // Phase 2: attendance is recorded by the people who work in a unit; an ADMIN and a SUPER_ADMIN do not check in or out
 const membersOnly = (status) => ({ anonymous: 401, employee: status, manager: status, admin: 403, superAdmin: 403 });
 
@@ -35,16 +39,16 @@ const MATRIX = [
       assert.equal(created.orgUnitId, w.units.sales.id);
     },
   },
-  { route: "GET /api/users", method: "get", path: () => "/api/users", expect: { anonymous: 401, employee: 403, manager: 200, admin: 200, superAdmin: 200 } },
-  { route: "GET /api/users/:id (a colleague)", method: "get", path: (w) => `/api/users/${w.peer.id}`, expect: { anonymous: 401, employee: 403, manager: 200, admin: 200, superAdmin: 200 } },
+  { route: "GET /api/users", method: "get", path: () => "/api/users", expect: { anonymous: 401, employee: 403, manager: 200, admin: 200, superAdmin: 200 } }, // a SUPER_ADMIN's list holds ADMIN accounts only (tested below)
+  { route: "GET /api/users/:id (a colleague)", method: "get", path: (w) => `/api/users/${w.peer.id}`, expect: { anonymous: 401, employee: 403, manager: 200, admin: 200, superAdmin: 404 } },
   { route: "GET /api/users/:id (themselves)", method: "get", path: (w, actor) => `/api/users/${(actor ?? w.employee).id}`, expect: ok(200) },
-  { route: "GET /api/users/:id (outside the manager's unit)", method: "get", path: (w) => `/api/users/${w.outsider.id}`, expect: { anonymous: 401, employee: 403, manager: 403, admin: 200, superAdmin: 200 } },
+  { route: "GET /api/users/:id (outside the manager's unit)", method: "get", path: (w) => `/api/users/${w.outsider.id}`, expect: { anonymous: 401, employee: 403, manager: 403, admin: 200, superAdmin: 404 } },
   {
     route: "PATCH /api/users/:id (a colleague)",
     method: "patch",
     path: (w) => `/api/users/${w.peer.id}`,
     body: () => ({ name: "Renamed By Test" }),
-    expect: adminOnly(200),
+    expect: adminOnlyAccount(200),
     verify: async (w) => assert.equal((await h.ctx.prisma.user.findUnique({ where: { id: w.peer.id } })).name, "Renamed By Test"),
   },
   {
@@ -58,7 +62,7 @@ const MATRIX = [
     route: "DELETE /api/users/:id (deactivate)",
     method: "delete",
     path: (w) => `/api/users/${w.peer.id}`,
-    expect: adminOnly(200),
+    expect: adminOnlyAccount(200),
     verify: async (w) => assert.equal((await h.ctx.prisma.user.findUnique({ where: { id: w.peer.id } })).isActive, false),
   },
 
@@ -67,14 +71,14 @@ const MATRIX = [
     route: "POST /api/org-units",
     method: "post",
     path: () => "/api/org-units",
-    // a SUPER_ADMIN has no Organization of their own: for a root unit they name it (an ADMIN's is their own)
-    body: (w, actor) => ({ name: "Brand New Unit", ...(actor?.role === "SUPER_ADMIN" ? { organizationId: w.organization.id } : {}) }),
+    // the Organization of a unit is the caller's own: there is no field to name another one (and the platform identity has none)
+    body: () => ({ name: "Brand New Unit" }),
     expect: adminOnly(201),
     verify: async () => assert.ok(await h.ctx.prisma.orgUnit.findFirst({ where: { name: "Brand New Unit" } })),
   },
-  { route: "GET /api/org-units/tree", method: "get", path: () => "/api/org-units/tree", expect: ok(200) },
-  { route: "GET /api/org-units/:id (own unit)", method: "get", path: (w) => `/api/org-units/${w.units.sales.id}`, expect: ok(200) },
-  { route: "GET /api/org-units/:id (another unit)", method: "get", path: (w) => `/api/org-units/${w.units.ops.id}`, expect: { anonymous: 401, employee: 403, manager: 403, admin: 200, superAdmin: 200 } },
+  { route: "GET /api/org-units/tree", method: "get", path: () => "/api/org-units/tree", expect: { anonymous: 401, employee: 200, manager: 200, admin: 200, superAdmin: 403 } },
+  { route: "GET /api/org-units/:id (own unit)", method: "get", path: (w) => `/api/org-units/${w.units.sales.id}`, expect: { anonymous: 401, employee: 200, manager: 200, admin: 200, superAdmin: 403 } },
+  { route: "GET /api/org-units/:id (another unit)", method: "get", path: (w) => `/api/org-units/${w.units.ops.id}`, expect: { anonymous: 401, employee: 403, manager: 403, admin: 200, superAdmin: 403 } },
   {
     route: "PATCH /api/org-units/:id",
     method: "patch",
@@ -102,13 +106,13 @@ const MATRIX = [
     method: "get",
     path: (w) => `/api/org-units/${w.units.sales.id}/managers`,
     // an EMPLOYEE has no business with the list of managers (the route refuses them), a MANAGER reads their unit's
-    expect: { anonymous: 401, employee: 403, manager: 200, admin: 200, superAdmin: 200 },
+    expect: { anonymous: 401, employee: 403, manager: 200, admin: 200, superAdmin: 403 },
   },
   {
     route: "GET /api/org-units/:id/managers (a unit outside the manager's subtree)",
     method: "get",
     path: (w) => `/api/org-units/${w.units.ops.id}/managers`,
-    expect: { anonymous: 401, employee: 403, manager: 403, admin: 200, superAdmin: 200 },
+    expect: { anonymous: 401, employee: 403, manager: 403, admin: 200, superAdmin: 403 },
   },
   {
     route: "PUT /api/managers/:id/assignment",
@@ -128,8 +132,8 @@ const MATRIX = [
     method: "put",
     path: (w, actor) => `/api/managers/${(actor ?? w.manager).id}/assignment`,
     body: (w) => ({ orgUnitId: w.units.empty.id }),
-    // a MANAGER or an EMPLOYEE never gets past the route (403); an administrator who names themselves is let in and refused by the policy: nobody assigns themselves (400)
-    expect: { anonymous: 401, employee: 403, manager: 403, admin: 400, superAdmin: 400 },
+    // a MANAGER, an EMPLOYEE and the platform identity never get past the route (403); the ADMIN who names themselves is let in and refused by the policy: nobody assigns themselves (400)
+    expect: { anonymous: 401, employee: 403, manager: 403, admin: 400, superAdmin: 403 },
   },
   {
     route: "GET /api/managers/:id/assignments",
@@ -162,8 +166,8 @@ const MATRIX = [
     route: "GET /api/users/:id/transfers (their own)",
     method: "get",
     path: (w, actor) => `/api/users/${(actor ?? w.employee).id}/transfers`,
-    // an EMPLOYEE reads their own; a MANAGER has no access to any transfer history, their own included (no policy grants it)
-    expect: { anonymous: 401, employee: 200, manager: 403, admin: 200, superAdmin: 200 },
+    // an EMPLOYEE reads their own; a MANAGER has no access to any transfer history, their own included (no policy grants it); neither has the platform identity
+    expect: { anonymous: 401, employee: 200, manager: 403, admin: 200, superAdmin: 403 },
   },
 
   // ---- attendance -----------------------------------------------------------------------------------------
@@ -183,8 +187,9 @@ const MATRIX = [
     expect: membersOnly(200),
     verify: async (w, res, actor) => assert.ok((await h.rows(actor.id))[0].checkOutAt),
   },
-  { route: "GET /api/attendance/me", method: "get", path: () => "/api/attendance/me", expect: ok(200) },
-  { route: "GET /api/attendance (team records)", method: "get", path: () => "/api/attendance", expect: { anonymous: 401, employee: 403, manager: 200, admin: 200, superAdmin: 200 } },
+  // Phase 10: "my attendance" exists for the people who record it - an ADMIN and a SUPER_ADMIN have none (403, not an empty list)
+  { route: "GET /api/attendance/me", method: "get", path: () => "/api/attendance/me", expect: membersOnly(200) },
+  { route: "GET /api/attendance (team records)", method: "get", path: () => "/api/attendance", expect: { anonymous: 401, employee: 403, manager: 200, admin: 200, superAdmin: 403 } },
   {
     route: "PATCH /api/attendance/:id (admin correction)",
     method: "patch",
@@ -253,13 +258,16 @@ describe("authorization matrix: every route x anonymous / EMPLOYEE / MANAGER / A
   });
 
   describe("Phase 2: a SUPER_ADMIN is system-level, and administrators do not check in", () => {
-    test("GET /api/auth/me tells a SUPER_ADMIN apart: no unit, and no Organization in the answer", async () => {
+    test("GET /api/auth/me tells a SUPER_ADMIN apart: no unit, no Organization (null), no modules - and never an Organization id", async () => {
       const w = await seedWorld();
       const res = await h.req(w.superAdmin, "get", "/api/auth/me");
       assert.equal(res.status, 200);
-      assert.deepEqual(Object.keys(res.body.user).sort(), ["id", "isActive", "mustChangePassword", "orgUnitId", "role"], "the shape did not change");
+      assert.deepEqual(Object.keys(res.body.user).sort(), ["id", "isActive", "modules", "mustChangePassword", "orgUnitId", "organization", "role"], "the shape: the old fields plus organization and modules");
       assert.equal(res.body.user.role, "SUPER_ADMIN");
       assert.equal(res.body.user.orgUnitId, null);
+      assert.equal(res.body.user.organization, null);
+      assert.deepEqual(res.body.user.modules, []);
+      assert.ok(!("organizationId" in res.body.user));
     });
 
     test("an ADMIN and a SUPER_ADMIN who send the check-in anyway are refused (403) and nothing is recorded", async () => {
@@ -274,15 +282,30 @@ describe("authorization matrix: every route x anonymous / EMPLOYEE / MANAGER / A
   });
 
   describe("what each role is allowed to SEE", () => {
-    test("a MANAGER lists only their own unit tree, an ADMIN lists everybody", async () => {
+    test("a MANAGER lists their own unit tree and the other MANAGERS of the Organization (account information only), an ADMIN lists everybody", async () => {
       const w = await seedWorld();
       const emails = (res) => res.body.data.map((u) => u.email).sort();
 
       const asManager = await h.req(w.manager, "get", "/api/users?limit=100");
-      assert.deepEqual(emails(asManager), [w.manager.email, w.employee.email, w.peer.email].sort());
+      assert.deepEqual(emails(asManager), [w.manager.email, w.employee.email, w.peer.email, w.outsiderManager.email].sort(), "the subtree, and the other manager - never the employee of another unit");
+      const other = asManager.body.data.find((u) => u.id === w.outsiderManager.id);
+      assert.deepEqual(Object.keys(other).sort(), ["email", "id", "isActive", "name", "role"], "of a manager outside their unit a manager sees the account information, never the unit");
 
       const asAdmin = await h.req(w.admin, "get", "/api/users?limit=100");
       assert.equal(asAdmin.body.meta.total, 6);
+    });
+
+    test("a SUPER_ADMIN's user list holds ADMIN accounts only - never a MANAGER or an EMPLOYEE, whatever it asks for", async () => {
+      const w = await seedWorld();
+      const asPlatform = await h.req(w.superAdmin, "get", "/api/users?limit=100");
+      assert.equal(asPlatform.status, 200);
+      assert.deepEqual(asPlatform.body.data.map((u) => u.role), ["ADMIN"]);
+      for (const query of ["role=EMPLOYEE", "role=MANAGER", `orgUnitId=${w.units.sales.id}`, "search=Employee"]) {
+        const res = await h.req(w.superAdmin, "get", `/api/users?limit=100&${query}`);
+        assert.equal(res.status, 200, query);
+        assert.ok(res.body.data.every((u) => u.role === "ADMIN"), `${query}: only ADMIN accounts`);
+        assert.equal(res.body.data.some((u) => [w.employee.id, w.peer.id, w.manager.id, w.outsider.id].includes(u.id)), false, query);
+      }
     });
 
     test("the org tree shows an EMPLOYEE only their unit, a MANAGER their unit tree, an ADMIN everything", async () => {

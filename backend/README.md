@@ -11,7 +11,7 @@ a hierarchy of organizational units, and attendance tracking.
 |---|---|---|
 | Node.js | 22 or newer (`engines` in `package.json`; development was done on 26) | the app |
 | npm | the one that comes with Node | `npm ci` installs exactly what `package-lock.json` says |
-| PostgreSQL | 19 (the development database, and the version every migration and test of Phase 1 was verified with: 19.0). PostgreSQL 18 was named here before and is **not** tested: no Docker, CI or deployment file declares it any more, so it is not a supported target | the database |
+| PostgreSQL | 19 (the development database, and the version the database changes and the tests were verified with: 19.0; use the version 19 client tools `psql`, `pg_dump`, `pg_restore` for it). PostgreSQL 18 is **not** tested: no Docker, CI or deployment file declares it, so it is not a supported target. A machine can have both servers running (18 on 5432, 19 on 5433): check the port in the URL | the database |
 
 ## Installation
 
@@ -27,21 +27,29 @@ whether it is required). The required ones are:
 | Variable | What to put |
 |---|---|
 | `DATABASE_URL` | the connection the **running app** uses (a `postgresql://` URL): the **restricted application role** (`hr_app`), see [Database roles](#database-roles) |
-| `MIGRATE_DATABASE_URL` | the connection used **only by `prisma migrate` and the grants script**: the database owner (e.g. `postgres`), because migrations create and alter tables. The running app never uses it. The two URLs must use two different roles in any real deployment |
+| `MIGRATE_DATABASE_URL` | the connection of the **database owner** (e.g. `postgres`), used **only** to change the database (the SQL of a schema change, `prisma/schema.sql`, the grants script) and by `prisma generate` / `prisma validate` tooling. The name is historical: there are no Prisma migrations any more (see [Database](#database)). The running app never uses it. The two URLs must use two different roles in any real deployment |
 | `JWT_SECRET` | at least 32 random characters: `node -e "console.log(require('crypto').randomBytes(48).toString('hex'))"` |
 
 A missing or invalid required value stops the server at startup with a message that names it.
 
 **Create the database.**
 
+A **new, empty** database is built from the structure snapshot `prisma/schema.sql` (there is no migration history: see [Database](#database)). The existing database
+`hrms-system-db` is already built and is changed directly by the owner, never rebuilt.
+
 ```bash
 createdb -U postgres hrms-system-db                             # once, as the PostgreSQL superuser (in SQL the hyphens need quotes: CREATE DATABASE "hrms-system-db")
-# once: the application role (see "Database roles" below), then, after EVERY migrate deploy:
-npx prisma migrate deploy                                       # the tables, indexes and constraints (as MIGRATE_DATABASE_URL)
-npx prisma db execute --schema prisma/schema.prisma --file prisma/db-roles.sql   # the privileges of the application role (as MIGRATE_DATABASE_URL)
+# once: the application role (see "Database roles" below), then, as the owner role (MIGRATE_DATABASE_URL):
+PGOPTIONS="-c check_function_bodies=off" psql "$MIGRATE_DATABASE_URL" -v ON_ERROR_STOP=1 -f prisma/schema.sql   # tables, indexes, constraints, functions, triggers, reference rows
+psql "$MIGRATE_DATABASE_URL" -v ON_ERROR_STOP=1 -f prisma/db-roles.sql  # the privileges of the application role: after EVERY change that adds a table or a column privilege
+npx prisma generate                                             # the Prisma client (also run by npm install)
 node prisma/seed.js                                             # LEGACY single-Organization installs only: the first ADMIN, from SEED_ADMIN_EMAIL / SEED_ADMIN_PASSWORD
 npm run bootstrap:super-admin                                   # a NEW installation: the first SUPER_ADMIN, once (see "SUPER_ADMIN bootstrap")
 ```
+
+(`psql` reads the URL as given; if your shell does not export `MIGRATE_DATABASE_URL`, paste the owner URL. `prisma/schema.sql` creates the objects in the schema of the connection, normally `public`.
+`check_function_bodies=off` is needed because the dump defines the SQL function `organization_module_effective` before the tables it reads, exactly as any `pg_dump` restore does: without it the file stops at
+that function with `relation "Module" does not exist`. In PowerShell: `$env:PGOPTIONS = "-c check_function_bodies=off"`. Checked on PostgreSQL 19: 15 tables, 29 functions, 26 triggers.)
 
 ### Database roles
 
@@ -49,8 +57,8 @@ Two roles with two different jobs, never one role for both:
 
 | Role | Purpose | Owns | Privileges |
 |---|---|---|---|
-| **migration role** (`MIGRATE_DATABASE_URL`, e.g. `postgres`) | runs `prisma migrate deploy` and `prisma/db-roles.sql` | the tables, functions and triggers | everything it needs for DDL; not used by the running app |
-| **application role** (`DATABASE_URL`, `hr_app`) | runs every request, the seed and the cleanup job | **nothing** | only the table privileges below; no DDL, no `_prisma_migrations`, not a superuser, no `CREATEDB` / `CREATEROLE` / `REPLICATION` / `BYPASSRLS` |
+| **owner role** (`MIGRATE_DATABASE_URL`, e.g. `postgres`) | changes the database (the SQL of a schema change, `prisma/schema.sql`) and runs `prisma/db-roles.sql` | the tables, functions and triggers | everything it needs for DDL; not used by the running app |
+| **application role** (`DATABASE_URL`, `hr_app`) | runs every request, the seed and the cleanup job | **nothing** | only the table privileges below; no DDL, not a superuser, no `CREATEDB` / `CREATEROLE` / `REPLICATION` / `BYPASSRLS` |
 
 The application role is created **once** by an administrator, with a password that is never written in a file:
 
@@ -61,28 +69,34 @@ CREATE ROLE hr_app LOGIN PASSWORD '<a long random password>' NOSUPERUSER NOCREAT
 `prisma/db-roles.sql` then gives it exactly the privileges of this model, takes away everything else (also what default privileges or an
 earlier setup left behind), and **verifies** the effective result before it finishes (it fails, changing nothing, if the role is
 powerful, owns objects, or has any privilege that is not listed). It is safe to run again, and it must be run again after every
-migration that adds a table: nothing depends on `ALTER DEFAULT PRIVILEGES`, so a new table is invisible to the application until the
+change that adds a table or a column privilege: nothing depends on `ALTER DEFAULT PRIVILEGES`, so a new table is invisible to the application until the
 model says otherwise. For another role name: `PGOPTIONS="-c hr.app_role=my_role" psql "$MIGRATE_DATABASE_URL" -v ON_ERROR_STOP=1 -f prisma/db-roles.sql`.
+Since Phase 10 it also covers the six subscription and module tables (below).
 
 | Table | Privileges of the application role | Why |
 |---|---|---|
 | `User` | SELECT, INSERT, UPDATE | users are deactivated, never deleted |
 | `OrgUnit` | SELECT, INSERT, UPDATE **on four columns** | units are **deactivated, never deleted**: `DELETE /api/org-units/:id` is an UPDATE of `isActive`. **No DELETE** (withdrawn by the final correction): no runtime operation deletes a unit. **UPDATE is column-level since Phase 4**: `name`, `parentId`, `isActive`, `updatedAt` (rename, move, deactivate) - the application role can never change a unit's `organizationId`, `id` or `createdAt` (42501), see "A unit never changes Organization" |
 | `EmployeeUnitHistory` | **SELECT, INSERT only** | Phase 4, the employee unit history: append-only exactly like `AuditLog` and `ManagerAssignmentHistory` (privilege rule **and** trigger `EmployeeUnitHistory_append_only`, both SQLSTATE `42501`). The rows are written by a trigger of `"User"` that runs **as the invoker**, which is why the application role needs INSERT |
-| `Organization` | SELECT, INSERT, UPDATE | INSERT: `POST /api/organizations` and the first-run seed. UPDATE (Phase 2): a SUPER_ADMIN renames, deactivates and re-activates Organizations. The unit and administrator triggers need none of it (they take one advisory lock and only read). **Never DELETE**: an Organization is deactivated |
-| `SystemConfiguration` | SELECT | the business time zone: read by the attendance service, compared with every new session by the database; **changed only by the migration role** |
-| `Attendance` | SELECT, INSERT, UPDATE | attendance history is never deleted |
+| `Organization` | SELECT, INSERT, UPDATE | INSERT: `POST /api/organizations` and the first-run seed. UPDATE (Phase 2): a SUPER_ADMIN renames, deactivates and re-activates Organizations; since Phase 10 also the one-way completion of the setup (`setupCompletedAt`, by the first unit). The unit and administrator triggers need none of it (they take one advisory lock and only read). **Never DELETE**: an Organization is deactivated |
+| `SystemConfiguration` | SELECT | the business time zone, the snapshot cutover and (Phase 10) the accidental check-out threshold: read by the attendance service, compared with every new session by the database; **changed only by the owner role** |
+| `Attendance` | SELECT, INSERT, UPDATE **on five columns** | attendance history is never deleted. UPDATE is column-level: `checkOutAt`, `autoClosed`, `correctedAt` and, since Phase 10, `voidedAt`, `voidReason` (written only by the check-out that voids an accidental session). **No DELETE**: a voided session is an audit record |
+| `Module` | **SELECT only** | Phase 10: the catalog of optional modules (today `ATTENDANCE`). A release adds a row; the application never does |
+| `SubscriptionPlan`, `PlanModule` | **SELECT, INSERT only** | Phase 10: a SUPER_ADMIN creates a plan together with its modules; a plan is **fixed** afterwards (no UPDATE, no DELETE) |
+| `OrganizationSubscription` | SELECT, INSERT, UPDATE **on two columns** | Phase 10: the plan of an Organization (`planId`, `updatedAt`); the row is never deleted (`planId` NULL = no plan) |
+| `OrganizationModule` | SELECT, INSERT, UPDATE **on two columns** | Phase 10: whether a SUPER_ADMIN activated a module for an Organization (`isEnabled`, `updatedAt`) |
+| `OrganizationModuleException` | SELECT, INSERT, UPDATE **on three columns** | Phase 10: a grant is a row that is **never deleted**; only `revokedAt`, `revokedById`, `revokeReason` are set, once (trigger `OrganizationModuleException_guard`) |
 | `AuditLog` | **SELECT, INSERT only** | append-only: **no UPDATE, no DELETE, no TRUNCATE**. The trigger `AuditLog_append_only` refuses them for everybody as well; privilege rule and trigger are two independent layers |
 | `ManagerAssignmentHistory` | **SELECT, INSERT only** | Phase 3, the manager assignment history: append-only exactly like `AuditLog` (privilege rule **and** trigger `ManagerAssignmentHistory_append_only`, both SQLSTATE `42501`). The rows are written by a trigger of `"User"` that runs **as the invoker**, which is why the application role needs INSERT |
 | `PasswordResetToken` | SELECT, INSERT, UPDATE, DELETE | created, marked used, cleaned up |
-| `_prisma_migrations` and anything else | nothing | the app never reads or writes the migration history |
+| anything else (also `_prisma_migrations`, if a restored dump still has that table) | nothing | the app never reads or writes it |
 
 Role timeouts, set for this database only (`ALTER ROLE … IN DATABASE`, so they never follow the role elsewhere): `statement_timeout`
 5 s (the cleanup job works in batches of 500 because of it; also Prisma's own transaction limit), `lock_timeout` 3 s (a lock wait is
 normally milliseconds; a longer one means a stuck holder and failing fast is better), `idle_in_transaction_session_timeout` 10 s
 (Prisma's limit is 5 s). They guard against accidents: a session can still `SET` its own value, so they are not a security boundary.
-The migration role has no timeout. The migration `runtime_role_privileges` additionally fixes `Organization`, `AuditLog` and
-`_prisma_migrations` for `hr_app` during a plain `migrate deploy`.
+The owner role has no timeout. Verified on the live database after Phase 10: `hr_app` has **no DELETE on any table except `PasswordResetToken`**, owns nothing, cannot create objects in the schema,
+and UPDATE only on the columns listed above (`prisma/db-roles.sql` checks every column of every table).
 
 The seed applies the same rules as creating a user through the API: the e-mail is trimmed and lower-cased and the
 password must meet the password policy (8 to 128 characters, at least one letter and one digit); a weak or
@@ -99,6 +113,9 @@ Then use the [Postman collection](#postman) to try the API.
 ## Postman
 
 Files: `postman/hr-system.postman_collection.json` (143 requests, each with tests) and `postman/hr-system.postman_environment.json`.
+
+> **Not updated for Phase 10.** The collection still reflects the Phase 5 rules: requests that act as a SUPER_ADMIN on units, employees or attendance, that create an Organization with `unitName`, or that expect an
+> Organization to be usable right after creation (it is in setup until its ADMIN creates the first unit) now fail by design. Treat it as a record of the earlier API until it is revised.
 
 Phase 5 added folder **9. Attendance rules, snapshots and corrections** and brought three requests of folder **4. Attendance** up to date with the approved rule *one session per work date*: the request that
 expected a second session on the same day now expects `409 ALREADY_RECORDED_FOR_DATE`, "My records" expects the one session (with its unit and zone), and the administrator's correction closes an open
@@ -125,15 +142,18 @@ run again and again: every run uses its own names and e-mail addresses. From a t
 ## Project structure
 
 ```
-prisma/            schema, migrations (the single baseline, then whatever follows it), migration-history (the 29 it replaced, archived), seed
-postman/           Postman collection and environment
+prisma/            schema.prisma (the model, kept equal to the database), schema.sql (pg_dump snapshot of the database structure), db-roles.sql (the privileges of
+                   the application role), seed.js, bootstrap-super-admin.js. NO migrations: they were retired on purpose (see "Database")
+docs/              PHASE-7-RELEASE-REPORT, PHASE-8-DATABASE-INITIALIZATION, PHASE-10-AUTHORIZATION-AND-DATABASE (reference of the Phase 10 changes),
+                   PHASE-10-APPLIED-CHANGES.sql, PHASE-10-APPLIED-CHANGES-2-VOID-INSERT-GUARD.sql (the records of the SQL applied to hrms-system-db: documentation, not a migration; each refuses a database that already has the change)
+postman/           Postman collection and environment (not updated for Phase 10)
 src/
   config/          env validation, Prisma client
-  middlewares/     authenticate, authorize, validate, errorHandler
-  modules/         auth | users | org-units | organizations | manager-assignments | attendance
+  middlewares/     authenticate (incl. the password-change and onboarding gates), authorize, requireModule, validate, errorHandler
+  modules/         auth | users | org-units | organizations | manager-assignments | employee-transfers | attendance | subscriptions
                    each: routes -> controller -> service (+ zod schemas)
-  jobs/            housekeeping (close forgotten attendance sessions)
-  utils/           password hashing, token, AppError, org tree helpers, pagination
+  jobs/            housekeeping (close forgotten attendance sessions; not gated by modules)
+  utils/           permissions (THE authorization policy), modules (is an optional module available), audit, password hashing, token, AppError, org tree helpers, pagination
 ```
 
 Prisma is only called from services. Controllers only translate HTTP.
@@ -150,7 +170,10 @@ Prisma is only called from services. Controllers only translate HTTP.
 - **Authorization:** four roles (`SUPER_ADMIN`, `ADMIN`, `MANAGER`, `EMPLOYEE`). A route says WHICH ROLES may call it
   (`authorize(...roles)`); the rules about WHAT a role may do to WHOM and in WHICH ORGANIZATION live in one place,
   `src/utils/permissions.js`, and are applied by the services. Nothing the client says about who it is, or which Organization it acts in, is
-  believed: both come from the database on every request. See [Roles, Organizations and account management](#roles-organizations-and-account-management-phase-2).
+  believed: both come from the database on every request. The layers are `Router -> authenticate / authorize / requireModule -> Controller -> Service -> permissions.js -> Database`
+  (the controllers decide nothing and never touch the database; PostgreSQL repeats the rules that must hold for every writer). Since Phase 10 the SUPER_ADMIN is a **platform identity** with no
+  access to any Organization's operational data. See [Roles, Organizations and account management](#roles-organizations-and-account-management-phase-2) and
+  [docs/PHASE-10-AUTHORIZATION-AND-DATABASE.md](docs/PHASE-10-AUTHORIZATION-AND-DATABASE.md).
 - **Login:** one generic error for wrong email or wrong password, a dummy hash is verified for unknown emails
   to keep response time similar, and login is rate limited in three layers (see [Rate limiting](#rate-limiting)).
 
@@ -209,14 +232,14 @@ require("./utils/mailer").setTransport(async ({ to, subject, text }) => {
 });
 ```
 
-**Administrator-set passwords.** When an ADMIN changes another user's password, that user's tokens are revoked and
+**Administrator-set passwords.** When an administrator (an ADMIN for a MANAGER or EMPLOYEE, a SUPER_ADMIN for an ADMIN) changes another user's password, that user's tokens are revoked and
 `mustChangePassword` becomes true: after logging in, every endpoint except `GET /api/auth/me`, `POST /api/auth/logout`
 and `PATCH /api/users/<own id>` (where they set their own password) answers 403 `PASSWORD_CHANGE_REQUIRED` until they
-choose their own password. A password a user chooses themselves (or sets through a reset link) is final.
+choose their own password. A password a user chooses themselves (or sets through a reset link) is final. The password is **chosen by the administrator who sets it**:
+the system does not generate a one-time temporary password (an open decision, see [docs/PHASE-10-AUTHORIZATION-AND-DATABASE.md](docs/PHASE-10-AUTHORIZATION-AND-DATABASE.md#open-decisions)).
 
-**Last administrator.** The system refuses (409 `LAST_ADMIN`) to deactivate or demote the last active ADMIN. The count and the change
-happen under a PostgreSQL advisory lock, so two administrators removing each other at the same moment cannot leave the
-system without one.
+**Last administrator.** The system refuses (409 `LAST_ADMIN`) to deactivate or demote the last active ADMIN of an Organization. The count and the change
+happen under a PostgreSQL advisory lock, so two removals at the same moment cannot leave the Organization without one (since Phase 10 only a SUPER_ADMIN removes an ADMIN).
 
 ### Audit log
 
@@ -227,32 +250,45 @@ actor, the affected user, the **Organization** it is about (NULL for what is in 
 system), the entity, the action, `before`/`after` (only allow-listed fields; passwords, hashes and tokens are never stored), a reason where
 one is required, and the `requestId` of the HTTP request (the `x-request-id` response header and the log lines carry the same id). Since
 Phase 2 a **refused** privileged account operation is a row too (see [Audit, Phase 2](#audit-phase-2)).
-The table is append-only: a database trigger refuses `UPDATE` and `DELETE` on it. Since Phase 5 the attendance events (check-in, check-out, automatic closure, correction and the refusals of the policy) are rows too, and every row written by a request records the `ipAddress` of its connection: see [Audit, Phase 5](#audit-phase-5).
+The table is append-only: a database trigger refuses `UPDATE` and `DELETE` on it. Since Phase 5 the attendance events (check-in, check-out, automatic closure, correction and the refusals of the policy) are rows too, and every row written by a request records the `ipAddress` of its connection: see [Audit, Phase 5](#audit-phase-5). Phase 10 adds `ORGANIZATION_SETUP_COMPLETED`, `ATTENDANCE_VOIDED`, the subscription and
+module events (`ORGANIZATION_SUBSCRIPTION_ASSIGNED` / `_CHANGED`, `ORGANIZATION_MODULE_ENABLED` / `_DISABLED`, `MODULE_EXCEPTION_GRANTED` / `_REVOKED`, `SUBSCRIPTION_PLAN_CREATED`) and the manager's
+`USER_ACTIVATED` / `USER_DEACTIVATED`: see [docs/PHASE-10-AUTHORIZATION-AND-DATABASE.md](docs/PHASE-10-AUTHORIZATION-AND-DATABASE.md#audit).
 
 ## Roles, Organizations and account management (Phase 2)
 
 ### Roles and permissions
 
+> **Superseded in Phase 10.** The table below is the permission matrix in force. The Phase 2 matrix gave the SUPER_ADMIN power over every Organization's units, people and attendance; that is
+> withdrawn: the SUPER_ADMIN is a **platform identity** (no Organization, no unit, not an employee). The full reference, with the routes and the reasons, is
+> [docs/PHASE-10-AUTHORIZATION-AND-DATABASE.md](docs/PHASE-10-AUTHORIZATION-AND-DATABASE.md).
+
 | | SUPER_ADMIN | ADMIN | MANAGER | EMPLOYEE |
 |---|---|---|---|---|
 | belongs to | no Organization, no unit | one Organization, no unit | one Organization, one unit | one Organization, one unit |
-| Organizations: create, view, rename, deactivate, re-activate (`/api/organizations`) | **yes** | no (not even their own) | no | no |
+| Organizations: create, view, rename, deactivate, re-activate (`/api/organizations`) | **yes** (a new one is born *in setup*, with no unit) | no (not even their own) | no | no |
+| subscription plans, an Organization's plan, optional modules and exceptions (`/api/subscription-plans`, `/api/organizations/:id/subscription`, `/modules`) | **yes** | no | no | no |
 | create an ADMIN account | **yes** (names the Organization) | **no** (403) | no | no |
-| create a MANAGER / EMPLOYEE account | yes, anywhere | yes, in their Organization | no | no |
+| create a MANAGER / EMPLOYEE account | **no** | yes, in their Organization | no | no |
 | create a SUPER_ADMIN | **nobody**: the bootstrap script only | no | no | no |
-| change / deactivate / re-activate an ADMIN | **yes** | **no** (403, or 404 for another Organization's) | no | no |
-| change / deactivate a MANAGER or EMPLOYEE | yes, anywhere | yes, in their Organization | no | no |
-| change roles | yes (not to or from SUPER_ADMIN) | MANAGER <-> EMPLOYEE only | no | no |
-| transfer an EMPLOYEE to another unit of the same Organization (`POST /api/users/:id/transfer`, or a user update) | yes, in any Organization | yes, in their own | no | no |
-| read an employee's transfer history (`GET /api/users/:id/transfers`) | yes, any | their Organization's | **no** | their **own** only |
-| units: create, rename, move, deactivate | any Organization (a root unit names it) | their Organization | no | no |
-| read users | all (or one Organization) | their Organization | their unit subtree | themselves |
-| read the unit tree | all (or one Organization) | their Organization | their subtree | their unit |
-| read team attendance | all (or one Organization) | their Organization | their subtree | no |
-| correct attendance | yes, anywhere | their Organization | no | no |
+| change / deactivate / re-activate an ADMIN (also the last-ADMIN protection) | **yes**, any Organization | **no** (403) | no | no |
+| change / deactivate a MANAGER or EMPLOYEE | **no** (404: it does not exist for the platform) | yes, in their Organization | **an EMPLOYEE of their unit subtree, `isActive` only** | no |
+| change roles | no | MANAGER <-> EMPLOYEE only | no | no |
+| transfer an EMPLOYEE to another unit (`POST /api/users/:id/transfer`, or a user update) | **no** | yes, in their own Organization | no | no |
+| assign a MANAGER to a unit (`PUT /api/managers/:id/assignment`) | **no** | yes, in their own Organization | no | no |
+| read a transfer or assignment history | **no** | their Organization's | **no** | their **own** transfer history only |
+| units: create, rename, move, deactivate | **no** (403) | their Organization (the first root unit completes the onboarding) | no | no |
+| read users | the **ADMIN accounts** only | their Organization | themselves, their unit subtree, and the account information (`id, name, email, role, isActive`) of every other MANAGER of the Organization | themselves |
+| read the unit tree | **no** (403) | their Organization | their subtree | their unit |
+| read team attendance (`GET /api/attendance`) | **no** (403) | their Organization (voided ones with `includeVoided=true`) | their own sessions + the sessions of the **EMPLOYEES** recorded in their current subtree | no |
+| read own attendance (`GET /api/attendance/me`) | **no** (403) | **no** (403) | yes (never voided ones) | yes (their own voided ones with `includeVoided=true`) |
+| correct attendance | **no** | their Organization | no | no |
 | check in / check out | **no** (403) | **no** (403) | yes | yes |
 | change own name / password | yes | yes | yes | yes |
 | change own role, status, unit or Organization | **never** (400/403) | **never** | **never** | **never** |
+
+Two things the table cannot say in a cell. `organizationScope(SUPER_ADMIN)` **throws** a 403: there is no filter that could mean "everything", so a query for the platform identity cannot be built by
+mistake. And optional modules apply on top: while the Organization is being set up, or when the `ATTENDANCE` module is not available to it, the routes of the table answer 403 (see
+[Onboarding](#onboarding-phase-10) and [Subscriptions and optional modules](#subscriptions-and-optional-modules-phase-10)).
 
 The role / Organization / unit rule of every account is enforced by PostgreSQL (`User_role_organization_unit_check`):
 SUPER_ADMIN has neither, ADMIN an Organization and no unit, MANAGER and EMPLOYEE both (a legacy INACTIVE one without a unit is
@@ -261,14 +297,15 @@ tolerated, and cannot be re-activated without one; no placeholder unit is ever c
 ### Organization isolation
 
 `organizationId` comes from the database, never from the request: `authenticate` loads the caller's role, Organization and unit on every
-request. Every query is scoped by `permissions.organizationScope(actor)`. A SUPER_ADMIN is the only role with no scope.
+request. Every operational query is scoped by `permissions.organizationScope(actor)`. Since Phase 10 **nobody** has an unrestricted scope: for a SUPER_ADMIN the function throws
+`403`, so the platform identity can never read an Organization's units, people or attendance through an empty filter.
 
-- **Another Organization's resource does not exist** for anybody but a SUPER_ADMIN: the answer is the **404** of an id that was never used
+- **Another Organization's resource does not exist** for everybody: the answer is the **404** of an id that was never used
   (users, units, attendance), so ids cannot be probed. A resource of the caller's own Organization that is outside their unit subtree is a
   **403**, as it was in Phase 1. A role that may not call an endpoint at all is a 403 from the route.
 - A request that **names** an Organization (`organizationId` in a body or a query) is checked against the caller's own: a different one is
-  **403**; naming one's own is harmless. Only a SUPER_ADMIN's naming means something (the Organization of a new ADMIN or of a root unit,
-  or the Organization to list).
+  **403**; naming one's own is harmless. The only place where a SUPER_ADMIN names an Organization is the URL or body of a **platform** operation: the Organization of a new ADMIN
+  (`POST /api/users`), `/api/organizations/:id/...`. A SUPER_ADMIN's `organizationId` filter on the user list narrows the ADMIN accounts it sees.
 - **No account changes Organization**, through any endpoint: `organizationId` is not a field of an update (400 as an unknown field, together
   with any valid field sent next to it). A unit of another Organization is refused as "does not exist" for an ADMIN and with its reason
   for a SUPER_ADMIN.
@@ -282,20 +319,25 @@ treated as not found by `authenticate` (the same 401) and refused at login (`INV
 revokes their sessions at once, nothing else of theirs is touched, and re-activating it brings them back (they log in again). An account
 whose password was chosen by someone else (every ADMIN created by a SUPER_ADMIN, every password reset by an administrator, the bootstrap
 SUPER_ADMIN) has `mustChangePassword`: until it is replaced the caller can only read `/api/auth/me`, log out, and change their own
-password (`403 PASSWORD_CHANGE_REQUIRED` for everything else). `GET /api/auth/me` returns the same fields as before; the Organization is not
-among them.
+password (`403 PASSWORD_CHANGE_REQUIRED` for everything else). `GET /api/auth/me` returns the same fields as before; the Organization **id** is not
+among them. Since Phase 10 `user` also carries `organization: { setupComplete }` (`null` for a SUPER_ADMIN) and `modules` (the codes of the optional modules available to the
+Organization, `[]` for a SUPER_ADMIN), for the interface's navigation only: every operation checks them again on the server.
 
 ### Account management
 
 - **Create** (`POST /api/users`): the policy decides who may create the role (above), then the Organization (an ADMIN's own; a SUPER_ADMIN names
-  it for an ADMIN account, and for a MANAGER or EMPLOYEE it is the Organization of the unit), then the unit rules. Refusals write nothing.
+  it for an ADMIN account, which is the **only** account it creates), then the unit rules. Refusals write nothing.
 - **Update** (`PATCH /api/users/:id`): administrators change name, e-mail, password, role (within the table above), status and unit of the
   accounts they manage; everybody changes their own name and password (the password needs the current one). The policy runs twice: before
   the slow work, and again inside the transaction on the row it reads, so a role changed in between cannot be used against the rule.
+  **A MANAGER** may send `{ "isActive": true|false }` and nothing else for an EMPLOYEE of their unit subtree (Phase 10): any other field, another kind of account, an employee outside the subtree
+  or in another unit branch, another manager, an ancestor, themselves, all refused (`403`, audited; `404` for another Organization); an employee whose unit is not active is `400 INVALID_ORG_UNIT`.
+  The decision is taken inside one transaction under the hierarchy lock (shared), the unit's lock and the two accounts' row locks, with the subtree computed in that transaction, so a transfer or a
+  unit move at the same moment cannot be used to reach someone outside the scope.
 - **Deactivate / re-activate** (`DELETE` and `PATCH { isActive }`): sessions end at once; the row is never deleted; nothing else is touched.
   **Deactivating a manager never deactivates, moves or edits the employees of their unit.** Re-activating needs an active unit.
-- **Roles**: a SUPER_ADMIN is never granted or removed through the API (403); an ADMIN cannot grant or remove ADMIN (403); promoting to ADMIN
-  clears the unit in the same request (400 otherwise), demoting needs a unit.
+- **Roles**: a SUPER_ADMIN is never granted or removed through the API (403); an ADMIN cannot grant or remove ADMIN (403); since Phase 10 a SUPER_ADMIN changes **no** role either (an ADMIN account stays an
+  ADMIN), so the only role change left is MANAGER <-> EMPLOYEE by an ADMIN, and demoting needs a unit.
 
 ### SUPER_ADMIN bootstrap
 
@@ -328,10 +370,10 @@ Safeguards, each proven by a test (`tests/bootstrap`):
   names the rule, never the e-mail address or the password; an unexpected failure (a driver error that could quote the query) prints only its
   kind. The credential is not an HTTP input, so it cannot appear in a request log.
 - **Uses the application role** (`DATABASE_URL`), like the seed: it needs only INSERT on `User` and `AuditLog`.
-- It is **not** run by the server, by the seed, by a migration or by the tests against anything but a disposable `*_test` database; never run it
+- It is **not** run by the server, by the seed, by a database change or by the tests against anything but a disposable `*_test` database; never run it
   against a production database without the owner's approval and a backup. Audited as `SUPER_ADMIN_BOOTSTRAPPED` (actor: the system).
 
-An existing installation upgraded from Phase 1 has ADMIN accounts and no SUPER_ADMIN: run the bootstrap once after `prisma migrate deploy`.
+An existing installation that has ADMIN accounts and no SUPER_ADMIN runs the bootstrap once, after its structure is current (the live `hrms-system-db` already has its SUPER_ADMIN).
 
 ### The last administrators
 
@@ -341,13 +383,13 @@ An Organization must always have an active ADMIN, and the system an active SUPER
   of THAT Organization remains. Two requests removing the last two cannot both succeed (the loser is a 409). Nobody removes themselves. The
   `LAST_SUPER_ADMIN` answer is defence in depth: the actor of a removal is an active SUPER_ADMIN other than the target, so it is reachable only
   when the actor was removed while waiting (a 401).
-- **PostgreSQL** (migration `last_privileged_account_protection`): two deferred constraint triggers refuse, at COMMIT and for every writer
+- **PostgreSQL** (triggers `User_organization_keeps_admin` and `User_system_keeps_super_admin`): two deferred constraint triggers refuse, at COMMIT and for every writer
   (SQLSTATE 23514), to leave an Organization without its last active ADMIN, or the system without its last active SUPER_ADMIN, by deactivation,
   role change, move to another Organization or deletion. They take the one gate lock of the unit checks first, so concurrent removals are
   serialized (the second waits, then fails); a REPEATABLE READ transaction is refused (0A000). They protect against LOSS: an Organization that
   has no administrator at all (created by SQL) is not touched, and a transaction may pass through a forbidden state (replace the ADMIN, then
-  commit). The API closes that gap itself: `POST /api/organizations` creates the Organization, its first unit and its first ADMIN in one
-  transaction.
+  commit). The API closes that gap itself: `POST /api/organizations` creates the Organization (in setup) and its first ADMIN in one
+  transaction (Phase 10; before it also created the first unit, see [Onboarding](#onboarding-phase-10)).
 
 ### Audit, Phase 2
 
@@ -358,7 +400,7 @@ A **refused** decision of the policy is recorded as its own row, written on its 
 | action | when | `reason` (the rule that refused) |
 |---|---|---|
 | `USER_CREATE_DENIED` | creating a role the caller may not, or in another Organization | `PRIVILEGED_ACCOUNT_CREATION`, `ROLE_NOT_CREATABLE`, `CROSS_ORGANIZATION` |
-| `USER_UPDATE_DENIED` | changing an account the caller may not, a forbidden role change, escalation, self-modification | `PRIVILEGED_ACCOUNT`, `CROSS_ORGANIZATION`, `ROLE_ELEVATION`, `SUPER_ADMIN_ROLE_IMMUTABLE`, `NOT_AN_ADMINISTRATOR`, `PRIVILEGE_ESCALATION`, `SELF_MODIFICATION` |
+| `USER_UPDATE_DENIED` | changing an account the caller may not, a forbidden role change, escalation, self-modification, and (Phase 10) a manager's refused status change | `PRIVILEGED_ACCOUNT`, `OPERATIONAL_ACCOUNT`, `CROSS_ORGANIZATION`, `ROLE_ELEVATION`, `SUPER_ADMIN_ROLE_IMMUTABLE`, `NOT_AN_ADMINISTRATOR`, `PRIVILEGE_ESCALATION`, `SELF_MODIFICATION`, `NOT_A_MANAGER`, `NOT_A_MANAGEABLE_ROLE`, `OUTSIDE_MANAGEMENT_SCOPE`, `UNIT_INACTIVE` |
 | `USER_DEACTIVATE_DENIED` | deactivating an account the caller may not | `PRIVILEGED_ACCOUNT`, `CROSS_ORGANIZATION` |
 
 The row has the actor, the Organization the attempt came from, the target as `entityId` and `subjectUserId`, and **nothing of the request** (no
@@ -379,26 +421,29 @@ and unauthenticated requests: they carry no decision about an account and would 
   else. A manager cannot manage accounts, roles, transfers or attendance corrections, cannot assign other managers, and cannot change their own
   unit (403). Deactivating a manager touches nobody else: their employees stay exactly as they were.
 * An **ADMIN** manages the units and the manager assignments of their own Organization (another Organization's units and managers do not exist
-  for them: 404, the answer for an unknown id); a **SUPER_ADMIN** does so in any Organization.
+  for them: 404, the answer for an unknown id). *Superseded in Phase 10:* a **SUPER_ADMIN** no longer does so in any Organization: units, assignments and transfers are the business of the Organization's
+  ADMIN only (403 for the platform identity).
+* A manager's view of **other managers** (Phase 10): every MANAGER of the Organization is visible to a manager as account information only (`id, name, email, role, isActive`), whatever their unit; their
+  unit, their attendance and any unit outside the subtree stay hidden.
 
 ### Endpoints
 
 | Method | Path | Who | What |
 |---|---|---|---|
-| PUT | `/api/managers/:id/assignment` | SUPER_ADMIN, ADMIN | Assign the manager to a unit: `{ "orgUnitId": "<uuid>", "reason": "3-500 characters, optional" }`. Any other field is a 400 (no `organizationId`, no actor, no date: they are read from the token and the database) |
-| GET | `/api/managers/:id/assignments` | SUPER_ADMIN, ADMIN | The manager's assignment history, newest first (`page`, `limit`). Kept after the manager is deactivated or demoted; empty for somebody who never was a manager |
-| GET | `/api/org-units/:id/managers` | SUPER_ADMIN, ADMIN, MANAGER (a unit of their own subtree) | The managers of one unit (`id, name, email, isActive`; `isActive`, `page`, `limit`) |
+| PUT | `/api/managers/:id/assignment` | ADMIN (Phase 10: no longer SUPER_ADMIN) | Assign the manager to a unit: `{ "orgUnitId": "<uuid>", "reason": "3-500 characters, optional" }`. Any other field is a 400 (no `organizationId`, no actor, no date: they are read from the token and the database) |
+| GET | `/api/managers/:id/assignments` | ADMIN | The manager's assignment history, newest first (`page`, `limit`). Kept after the manager is deactivated or demoted; empty for somebody who never was a manager |
+| GET | `/api/org-units/:id/managers` | ADMIN, MANAGER (a unit of their own subtree) | The managers of one unit (`id, name, email, isActive`; `isActive`, `page`, `limit`) |
 
 `PUT` answers `200` with `{ changed, managerId, orgUnitId, assignment }`: `changed: true` and the new history row, or `changed: false` and
 `assignment: null` when the manager already is in that unit (**nothing is written**: no history row, no audit row). Refusals leave nothing behind:
 
 | Status / code | When |
 |---|---|
-| 400 `INVALID_ORG_UNIT` | the unit does not exist, is deactivated, or (SUPER_ADMIN) belongs to another Organization than the manager's. For an ADMIN another Organization's unit does not exist |
+| 400 `INVALID_ORG_UNIT` | the unit does not exist or is deactivated. Another Organization's unit does not exist for an ADMIN |
 | 400 `NOT_A_MANAGER` | the account is an EMPLOYEE, an ADMIN or a SUPER_ADMIN |
 | 409 `MANAGER_INACTIVE` | the manager is deactivated. They are brought back **with a unit** by the ordinary re-activation (`PATCH /api/users/:id { "isActive": true, "orgUnitId": … }`), which is recorded in the history the same way |
 | 400 `INVALID_OPERATION` | assigning oneself |
-| 403 | a MANAGER or an EMPLOYEE |
+| 403 | a SUPER_ADMIN, a MANAGER or an EMPLOYEE |
 | 404 | an unknown manager, or (ADMIN) a manager of another Organization; the attempt is audited as `MANAGER_ASSIGN_DENIED` |
 
 ### The history
@@ -423,7 +468,7 @@ assignment), the **new unit**, the **effective moment**, the **actor** (NULL for
   transaction**: when any of the three fails, none is kept.
 * **Not the audit trail, not a transfer history**: the audit row says that somebody did it and points at the history row; the history says where the
   manager was and from when. Employee transfers are not recorded here.
-* Existing managers get a **baseline** row when the migration runs (see the migrations). The assignments before that moment were never recorded and
+* Existing managers got a **baseline** row when the history was introduced (it is labelled "Baseline: …" in the table). The assignments before that moment were never recorded and
   are not invented.
 
 ### Who sees what, historically
@@ -456,7 +501,7 @@ is a clean 400, and no writer, API or not, can leave a cycle behind.
 
 * "A unit never changes Organization" was enforced by the API only (there is no field for it). **Resolved in Phase 4**: the application role has no UPDATE on
   that column, and every other role must declare a maintenance operation (see "A unit never changes Organization" below).
-* The baseline row of an existing manager is dated at the migration, not at their real assignment (the real date is unknown).
+* The baseline row of an existing manager is dated at the moment the history was introduced, not at their real assignment (the real date is unknown).
 * A manager's attendance history for a **former** unit is not available to them, by design; an ADMIN reads it.
 * Employee transfers (history and workflow) are Phase 4 (below); the snapshot of the unit on attendance records is written from Phase 5.
 
@@ -466,9 +511,9 @@ is a clean 400, and no writer, API or not, can leave a cycle behind.
 
 * An **EMPLOYEE belongs to exactly one Organization and exactly one unit** (`organizationId` and `orgUnitId` of the account). A transfer sets the unit - only
   to an **active unit of the employee's own Organization**: a request cannot change the Organization (there is no field for it), and a unit of another
-  Organization is refused (a SUPER_ADMIN is told why; for an ADMIN it does not exist).
-* A **SUPER_ADMIN** transfers employees in any Organization (each one within their own); an **ADMIN** within their own; a **MANAGER** and an **EMPLOYEE** never
-  initiate or perform a transfer (403, whoever the employee is). The rules live in `src/utils/permissions.js` (`assertCanTransferEmployee`), nowhere else.
+  Organization is refused (it does not exist for an ADMIN).
+* An **ADMIN** transfers the employees of their own Organization; a **MANAGER**, an **EMPLOYEE** and (since Phase 10, *superseding* the Phase 4 rule that let a SUPER_ADMIN transfer in any
+  Organization) a **SUPER_ADMIN** never initiate or perform a transfer (403, whoever the employee is). The rules live in `src/utils/permissions.js` (`assertCanTransferEmployee`), nowhere else.
 * Only an **active EMPLOYEE** is transferred (a manager's unit is changed by the manager assignment; an inactive employee is brought back by the ordinary
   re-activation). Nobody is ever moved implicitly: deactivating a unit never transfers or detaches anyone (it is refused while active users remain).
 * A transfer to the unit the employee is already in is a **no-op**: nothing is written. Nothing is ever physically deleted.
@@ -479,8 +524,8 @@ is a clean 400, and no writer, API or not, can leave a cycle behind.
 
 | Method | Path | Who | What |
 |---|---|---|---|
-| POST | `/api/users/:id/transfer` | SUPER_ADMIN, ADMIN | Transfer the employee: `{ "orgUnitId": "<uuid>", "reason": "3-500 characters, optional" }` |
-| GET | `/api/users/:id/transfers` | SUPER_ADMIN, ADMIN, and an EMPLOYEE for their **own** | The employee's transfer history, newest first (`page`, `limit`). A MANAGER has **no** access |
+| POST | `/api/users/:id/transfer` | ADMIN (Phase 10: no longer SUPER_ADMIN) | Transfer the employee: `{ "orgUnitId": "<uuid>", "reason": "3-500 characters, optional" }` |
+| GET | `/api/users/:id/transfers` | ADMIN, and an EMPLOYEE for their **own** | The employee's transfer history, newest first (`page`, `limit`). A MANAGER and a SUPER_ADMIN have **no** access |
 
 `PATCH /api/users/:id { "orgUnitId": ... }` keeps working as before and is recorded the same way (history row and `EMPLOYEE_TRANSFERRED`, beside its
 `USER_ORG_UNIT_CHANGED`); the dedicated endpoint adds the reason and refuses what is not an employee transfer. `POST` answers `200` with
@@ -488,10 +533,10 @@ is a clean 400, and no writer, API or not, can leave a cycle behind.
 
 | Status / code | When |
 |---|---|
-| 400 `INVALID_ORG_UNIT` | the unit does not exist, is deactivated, or (SUPER_ADMIN) belongs to another Organization than the employee's. For an ADMIN another Organization's unit does not exist |
+| 400 `INVALID_ORG_UNIT` | the unit does not exist or is deactivated. Another Organization's unit does not exist for an ADMIN |
 | 400 `NOT_AN_EMPLOYEE` | the account is a MANAGER, an ADMIN or a SUPER_ADMIN |
 | 409 `EMPLOYEE_INACTIVE` | the employee is deactivated |
-| 403 | a MANAGER or an EMPLOYEE |
+| 403 | a SUPER_ADMIN, a MANAGER or an EMPLOYEE |
 | 404 | an unknown employee, or (ADMIN) an employee of another Organization; the attempt is audited as `EMPLOYEE_TRANSFER_DENIED` |
 
 ### The history
@@ -544,7 +589,7 @@ A session with no snapshot (every row written before the snapshots start, with P
 
 ### A unit never changes Organization
 
-The API never could (a unit update has no `organizationId`). Since Phase 4 the database does not allow it either, in two layers (migration `orgunit_organization_immutable`):
+The API never could (a unit update has no `organizationId`). Since Phase 4 the database does not allow it either, in two layers (trigger `OrgUnit_organization_is_immutable` and a column-level privilege):
 
 1. **Privilege**: the application role has UPDATE on four columns of `"OrgUnit"` (`name`, `parentId`, `isActive`, `updatedAt`) and no other - `organizationId` is refused with 42501 whatever the statement, and no declaration helps it.
 2. **Trigger** `OrgUnit_organization_is_immutable`: for **every other role, the owner included**, a change of `organizationId` is refused (23514) unless the transaction declares a **maintenance operation**.
@@ -581,7 +626,7 @@ time zone of the earlier sections are unchanged in intent; this section is where
 |---|---|
 | Only a **MANAGER** or an **EMPLOYEE** checks in or out, **for themselves** (the two endpoints take no user id) | the route (`403`); again in the service (`assertCanRecordAttendance`), where a refusal is audited as `ATTENDANCE_CHECK_IN_DENIED` / `ATTENDANCE_CHECK_OUT_DENIED`; and the database refuses a new session of any other role (`Attendance_new_session_member_role`). A manager cannot check in, check out or correct for anybody else |
 | No new session for an inactive account, an account without a unit, an inactive unit or an inactive Organization | `403 FORBIDDEN`, audited, reason `INACTIVE_ACCOUNT`, `NO_UNIT`, `INACTIVE_UNIT` or `INACTIVE_ORGANIZATION`. It is decided on the account, unit and Organization rows **locked** (`FOR SHARE`) by the check-in's own transaction, so a transfer or a deactivation cannot slip in between the decision and the insert. The database refuses the same sessions (`Attendance_new_session_active_employee`, `…_unit`, `…_active_unit`, `…_active_organization`). People of a deactivated Organization are already `401` at authentication |
-| **One session per employee per work date**, closed or not, forgotten or not | the partial unique index `Attendance_one_session_per_workdate`. A second check-in on the day is `409 ALREADY_RECORDED_FOR_DATE` (`details.workDate`); while a session is open it is `409 ALREADY_CHECKED_IN` (`details.checkInAt`). The old duplicate days stay exempt (`legacyMultiSessionExempt`): they are never deleted and never weaken the rule for new rows |
+| **One session per employee per work date**, closed or not, forgotten or not | the partial unique index `Attendance_one_session_per_workdate`. A second check-in on the day is `409 ALREADY_RECORDED_FOR_DATE` (`details.workDate`); while a session is open it is `409 ALREADY_CHECKED_IN` (`details.checkInAt`). The old duplicate days stay exempt (`legacyMultiSessionExempt`): they are never deleted and never weaken the rule for new rows. **Since Phase 10 a voided (accidental) session does not count** for this rule: it is the one retry the day allows, see [The accidental check-out](#the-accidental-check-out-phase-10) |
 | A **forgotten check-out** is closed by the system at **exactly check-in + 8 hours** | an open session is *forgotten* when it is open for **at least 16 hours (inclusive)**. It is closed by whoever gets there first: the employee's next check-in, their check-out, or the cleanup job (`autoClosed = true`). It is never stretched to "now"; `workDate`, zone and snapshot do not change even when the automatic check-out falls on the next calendar day; closing creates no session, and a closed forgotten session still counts for its work date. One conditional `UPDATE` (still open) per closure, so a repeated or concurrent run changes and audits each session once |
 | The **time zone** is global | `SystemConfiguration.businessTimeZone`; every session stores the zone it was dated in (`timeZoneSnapshot`). No per-Organization or per-user zones. Midnight and daylight-saving boundaries are tested (UTC, New York, Kathmandu, Lord Howe, Kiritimati, Pago Pago) |
 
@@ -594,10 +639,10 @@ Every new session records, at check-in, **where it happened**: the employee's Or
 (`timeZoneSnapshot`). The snapshot is the employee's actual assignment: a later transfer, promotion, move or deactivation **never rewrites it**.
 
 - **History is preserved.** Every session that existed before Phase 5 keeps all its values. Their Organization was backfilled in Phase 1 from the employee's Organization (an employee has one for life);
-  their unit is `NULL` and **stays `NULL`**: the unit of a past day is not known, and it is never replaced with the unit the employee has now. The migration changes no attendance row.
+  their unit is `NULL` and **stays `NULL`**: the unit of a past day is not known, and it is never replaced with the unit the employee has now. That change touched no attendance row.
 - **The cutover.** "Every session records its unit" cannot be a plain `NOT NULL`: the history has none, and an old backup restored into this schema must stay possible. So the rule is about *new*
   sessions, and "new" is a point in time kept in the one place where the installation keeps its settings: `SystemConfiguration."attendanceSnapshotsSince"` (the database clock at the moment of
-  the migration, no default, not changeable by the application role). A session checked in **at or after** it must carry a complete, current snapshot; one checked in before it may have no unit.
+  the change that introduced it, no default, not changeable by the application role). A session checked in **at or after** it must carry a complete, current snapshot; one checked in before it may have no unit.
 - **The database enforces it for every writer** (trigger `Attendance_snapshot_guard`, BEFORE INSERT, SQLSTATE `23514`):
 
   | Constraint named in the error | Refuses |
@@ -611,7 +656,7 @@ Every new session records, at check-in, **where it happened**: the employee's Or
 
 - **The snapshot is immutable** (trigger `Attendance_snapshot_is_immutable`, BEFORE UPDATE OF `userId`, `organizationId`, `orgUnitId`): only a maintenance operation that declares itself
   (`SET LOCAL hr.allow_attendance_snapshot_change = 'on'`, as for the unit's Organization in Phase 4) can change them. On top of that the application role has **UPDATE on three columns only**,
-  `checkOutAt`, `autoClosed` and `correctedAt` (migration `…attendance_runtime_privileges` and `prisma/db-roles.sql`): it cannot change whose session it is, its day, its zone or its snapshot
+  `checkOutAt`, `autoClosed` and `correctedAt` (`prisma/db-roles.sql`; since Phase 10 also `voidedAt` and `voidReason`): it cannot change whose session it is, its day, its zone or its snapshot
   even by a mistake in the code, and a correction is tested to leave all of them untouched.
 
 ### Correction: `PATCH /api/attendance/:id`
@@ -620,7 +665,7 @@ The correction is the only way a recorded session changes after the fact, and th
 
 | | |
 |---|---|
-| Who | **SUPER_ADMIN**: any Organization. **ADMIN**: the Organization the session was **recorded in** (another Organization's session is `404`, the same answer as an unknown id). **MANAGER** and **EMPLOYEE**: never, not even their own session (`403`) |
+| Who | **ADMIN**: the Organization the session was **recorded in** (another Organization's session is `404`, the same answer as an unknown id). **SUPER_ADMIN** (*superseded in Phase 10*: it corrected in any Organization before), **MANAGER** and **EMPLOYEE**: never, not even their own session (`403`). A **voided** session cannot be corrected (`409 ATTENDANCE_VOIDED`) |
 | Body | `{ "checkOutAt": "2026-12-04T17:30:00Z", "reason": "…" }`, nothing else (unknown fields such as `userId`, `orgUnitId`, `workDate`, `checkInAt`, `autoClosed`, `timeZoneSnapshot` are `400`). `checkOutAt` is ISO 8601 **with** an offset; `reason` is required, 3 to 500 characters after trimming |
 | Dates | not before the check-in, not in the future, not after the same employee's **next** session's check-in (`400 INVALID_ATTENDANCE_INTERVAL`, with `details.checkInAt` / `details.nextCheckInAt`). The same time as the current check-out is `400 VALIDATION_ERROR` ("Nothing to update"), except for an automatic closure, where confirming the time is a real correction |
 | Open sessions | an administrator may also close a session that is still open with this route (reason and audit included) |
@@ -631,11 +676,13 @@ The correction is the only way a recorded session changes after the fact, and th
 
 ### Who sees what, historically
 
+- *Superseded in Phase 10 for the two bullets below that name a SUPER_ADMIN or all sessions of a subtree:* a **SUPER_ADMIN** reads no attendance at all (403), and a manager's team list is their own sessions
+  plus the sessions of the **EMPLOYEES** recorded in the subtree (not other managers'); see [The accidental check-out](#the-accidental-check-out-phase-10) for the voided sessions.
 - **MANAGER**: the sessions **recorded in a unit of their current subtree**, plus their own sessions. The visible set is *the snapshot ∩ today's subtree*, so a manager keeps no access to a unit they were
   once assigned to and left, an employee's transfer neither moves the employee's past to the new manager nor takes it from the old one, and a unit that is moved to another branch takes its history with
   it. The Phase 4 fallback (a session without a unit snapshot judged by where its employee is **now**) is **gone**: a session of the history is **never** a manager's, whatever happens afterwards.
-- **ADMIN**: every session recorded in their Organization, history included. **SUPER_ADMIN**: all of them, or one Organization (`?organizationId=`). An ADMIN or a manager who names another Organization gets `403`.
-- **EMPLOYEE**: their own sessions (`GET /api/attendance/me`), history included; no team list.
+- **ADMIN**: every session recorded in their Organization, history included. **SUPER_ADMIN**: none (403; it could read all of them, or one Organization with `?organizationId=`, before Phase 10). An ADMIN or a manager who names another Organization gets `403`.
+- **EMPLOYEE**: their own sessions (`GET /api/attendance/me`), history included; no team list. `GET /api/attendance/me` is for a MANAGER or an EMPLOYEE only since Phase 10 (an ADMIN and a SUPER_ADMIN get `403`: they have no attendance of their own).
 - The Organization that decides is the one the session was recorded in (`Attendance.organizationId`), not the employee's current one. The count (`meta.total`) is of the same set as the page.
 
 ### Audit, Phase 5
@@ -650,20 +697,21 @@ and with a failing trigger, for check-in, check-out, correction, the automatic c
 | `ATTENDANCE_CHECKED_OUT` | a normal check-out | the employee | open → closed |
 | `ATTENDANCE_AUTO_CLOSED` | a forgotten session is closed, once per closure | **none (the system)**; the employee is the subject; the reason says whether it was found at their next check-in, at their check-out or by the cleanup job | open → closed, `autoClosed` |
 | `ATTENDANCE_CORRECTED` | a correction | the administrator | the session before → after, with the reason |
+| `ATTENDANCE_VOIDED` (Phase 10) | an accidental check-out: the session is closed **and** voided by the same statement; written instead of `ATTENDANCE_CHECKED_OUT` | the employee | open → closed + `voidedAt`, `voidReason`; `reason` = `ACCIDENTAL_CHECK_OUT` |
 | `ATTENDANCE_CHECK_IN_DENIED`, `ATTENDANCE_CHECK_OUT_DENIED`, `ATTENDANCE_CORRECTION_DENIED` | the **policy** refuses (a role that got past the route, an inactive account, unit or Organization, another Organization's session) | the one who tried | the reason code only; nothing of the request is stored |
 
 `before` / `after` hold only the allow-listed fields of a session (`workDate, checkInAt, checkOutAt, autoClosed, correctedAt, orgUnitId, timeZoneSnapshot`), so the snapshot is in both sides of every event and the trail
 itself shows that no operation changed it. No password, hash or token is ever in a row. Refusals by the **route** (an employee calling the correction, an administrator calling check-in) are not audited: they carry
 no decision about a record, and would let anyone fill the table. The table is still append-only (the trigger and the missing privileges of the application role are both tested); old rows are not backfilled.
 
-**`AuditLog.ipAddress`** (migration `…audit_log_ip_address`, a nullable `TEXT` with a CHECK on its length) is the address of the **connection** of the request (`req.ip`). A client cannot choose it: `X-Forwarded-For` and similar headers
+**`AuditLog.ipAddress`** (a nullable `TEXT` with a CHECK on its length) is the address of the **connection** of the request (`req.ip`). A client cannot choose it: `X-Forwarded-For` and similar headers
 are not read, because the application does not configure `trust proxy`. It is `NULL` for rows that no request caused (the cleanup job) and for every row written before Phase 5.
 
 ### An Organization's deactivation preserves its attendance
 
 Deactivating an Organization touches no session: open sessions stay open, nothing is closed or deleted, and **no new session can be recorded** (its people are `401` and the database refuses it too). The cleanup job
-keeps closing its forgotten sessions like any other, and a **SUPER_ADMIN** can still read and correct them (`?organizationId=`, `PATCH`). Re-activating the Organization gives its people their attendance back; the open
-session they left is theirs to close.
+keeps closing its forgotten sessions like any other. *Superseded in Phase 10:* a SUPER_ADMIN can no longer read or correct them (it has no access to attendance); while the Organization is deactivated nobody does
+(its ADMIN is `401`). Re-activating the Organization gives its people their attendance back; the open session they left is theirs to close.
 
 ### Concurrency
 
@@ -680,13 +728,74 @@ These need your confirmation; none was made silently.
 - **`ipAddress` is personal data in an append-only table**: it can never be corrected or erased by the application, and the schema does not let anyone try. Behind a reverse proxy it is the **proxy's** address until
   `trust proxy` is configured deliberately for the real topology (not done: it is a deployment decision, and a wrong value would let a client choose the address).
 - **A session of the history is invisible to managers** (their own sessions aside). Its unit is unknown and Phase 4 recorded no baseline for transfers, so any derivation would be a guess. The employee, the ADMIN and the
-  SUPER_ADMIN read it. If managers must see history, that needs an approved way of proving the unit first.
+  SUPER_ADMIN (until Phase 10, which withdrew its access to attendance) read it. If managers must see history, that needs an approved way of proving the unit first.
 - **Behaviour changes on purpose**: a check-in in a deactivated unit is now `403` (Phase 1 let it through); a second session on the same day is `409 ALREADY_RECORDED_FOR_DATE` (it was `ALREADY_CHECKED_IN`);
   session responses gain `orgUnitId` and `timeZoneSnapshot`; the application role lost its table-level `UPDATE` on `"Attendance"`. A check-**out** of an account that an operator left in a deactivated unit by direct SQL still works.
-- **The cutover is the moment of the migration.** Sessions before it may have no unit; restoring an older backup stays possible. A privileged role can change `attendanceSnapshotsSince` or disable a trigger: like
+- **The cutover is the moment the snapshot rule was introduced** (`SystemConfiguration.attendanceSnapshotsSince`). Sessions before it may have no unit; restoring an older backup stays possible. A privileged role can change `attendanceSnapshotsSince` or disable a trigger: like
   every other maintenance act, that is the owner's decision and is visible in the database log.
 - A check-in fails with `500` if the `SystemConfiguration` row is missing (it cannot be deleted by the application role, and a second row is impossible).
-- Corrections of a session in a **deactivated** Organization are for a SUPER_ADMIN only (its ADMIN is `401`).
+- Corrections of a session in a **deactivated** Organization were for a SUPER_ADMIN only (its ADMIN is `401`); since Phase 10 the SUPER_ADMIN has no access to attendance either, so none is possible until it is re-activated.
+
+## Onboarding, subscriptions, modules and the accidental check-out (Phase 10)
+
+Phase 10 reworked who may do what (the matrix above) and added three mechanisms. The complete reference - every route, trigger, function, table, backfill and privilege - is
+[docs/PHASE-10-AUTHORIZATION-AND-DATABASE.md](docs/PHASE-10-AUTHORIZATION-AND-DATABASE.md). What follows is the part a reader of this README needs.
+
+### Onboarding (Phase 10)
+
+An Organization is **born in setup**: `POST /api/organizations` (SUPER_ADMIN) takes `{ name, admin: { name, email, password } }` - `unitName` is no longer accepted (400) - and writes the Organization
+(`setupCompletedAt = NULL`) and its first ADMIN (`mustChangePassword`) in one transaction. **No unit is created.** The sequence is then:
+
+1. the ADMIN logs in and replaces the given password (`PATCH /api/users/<own id>`);
+2. the ADMIN creates the first unit, which must be a **root** unit (`POST /api/org-units`, no `parentId`; a `parentId` is `409 ORGANIZATION_SETUP_REQUIRES_ROOT_UNIT`);
+3. that same transaction sets `setupCompletedAt` (audited as `ORGANIZATION_SETUP_COMPLETED`). One root unit is enough.
+
+Until step 3, `authenticate` answers `403 ORGANIZATION_SETUP_REQUIRED` to **everybody** of that Organization for every request except `GET /api/auth/me`, `POST /api/auth/logout`, `PATCH /api/users/<own id>`,
+`GET /api/org-units/tree` and `POST /api/org-units`. The gate is on the server, before any route is reached; a path that is not exactly one of these (another spelling included) is refused.
+PostgreSQL backs it: `Organization_setup_is_one_way` (a completed setup never changes), `Organization_setup_requires_active_unit` (completing needs an **active** unit, checked at commit) and
+`User_member_requires_operational_organization` (no MANAGER or EMPLOYEE in an Organization still in setup); the four "an Organization keeps a unit" functions now protect an Organization once its setup is
+complete, with the same messages and SQLSTATE as before. The column defaults to the moment of the insert, so a writer that does not know it (a fixture, hand-written SQL) creates an *operational* Organization,
+which must have its unit at once, as before. The Organization that existed (`Qanater`) was backfilled with `setupCompletedAt = createdAt`: nobody was locked out.
+
+### Subscriptions and optional modules (Phase 10)
+
+Only **`ATTENDANCE`** is optional. The core capabilities - accounts, organization units, manager assignments with the transfers and histories that belong to them - are always available and are not modules.
+Three separate facts decide whether an Organization can use a module, and **none implies another**:
+
+| Fact | Where | Who changes it |
+|---|---|---|
+| the plan **includes** the module (entitlement) | `SubscriptionPlan`, `PlanModule`, `OrganizationSubscription` | a SUPER_ADMIN (a plan is fixed when created; an Organization is moved to another plan; `planId: null` = no plan) |
+| the module is **activated** for the Organization | `OrganizationModule.isEnabled` | a SUPER_ADMIN alone. Assigning a plan activates nothing |
+| an explicit **exception** entitles it although the plan does not include it | `OrganizationModuleException` (a row per grant, never deleted, revoked once) | a SUPER_ADMIN. It entitles; it does not activate |
+
+A module is **available** when it is activated **and** entitled (`organization_module_effective(org, code)`, the one definition, used by the API and by the database). A plan that stops including `ATTENDANCE` makes it unavailable at
+once while its activation is kept and comes back with it. An unavailable module blocks **every** operation of its routes - historical reads included - with `403 MODULE_NOT_AVAILABLE`; the data is never deleted and the
+cleanup job (`npm run attendance:close-stale`) is not a request and is not gated. The database repeats it for a new session (trigger `Attendance_new_session_module_enabled`). There is no expiry and no renewal.
+Existing Organizations were moved to the plan `LEGACY_FULL` with `ATTENDANCE` activated; a new one has no plan and nothing activated until a SUPER_ADMIN decides.
+
+| Method | Path | What |
+|---|---|---|
+| GET, POST | `/api/subscription-plans` | list the plans; create one `{ code, name, description?, moduleCodes }` (fixed afterwards) |
+| GET, PUT | `/api/organizations/:id/subscription` | read; set `{ planId }` (or `null`) |
+| GET | `/api/organizations/:id/modules` | each module: `entitledByPlan`, the active exception, `enabled`, `effective` |
+| PUT | `/api/organizations/:id/modules/:code` | activate or deactivate `{ isEnabled }` |
+| POST, DELETE | `/api/organizations/:id/modules/:code/exception` | grant `{ reason }` (409 `MODULE_EXCEPTION_EXISTS` if one is active) / revoke `{ reason }` (a JSON body on `DELETE`, on purpose) |
+
+All of them are SUPER_ADMIN only, audited in the same transaction, and serialized per Organization by its row lock.
+
+### The accidental check-out (Phase 10)
+
+A session that its **own** employee closes within `SystemConfiguration.accidentalCheckoutSeconds` (default **10**, a CHECK of 1 to 60, changed only by the owner role:
+`UPDATE "SystemConfiguration" SET "accidentalCheckoutSeconds" = 15;`) is **voided** by that very check-out. The comparison is **inclusive and to the millisecond**: 10.000 s is voided, 10.001 s is an ordinary session.
+
+- A voided session stays in the table (`voidedAt`, `voidReason = ACCIDENTAL_CHECK_OUT`) as an audit record, is excluded from every list, total and calculation by the server, is **immutable** and **cannot be deleted**
+  (trigger `Attendance_void_guard`, which also refuses to CREATE a session already voided; the application role has no DELETE), and cannot be corrected (`409 ATTENDANCE_VOIDED`). Only the check-out of an open session that is accidentally short can void it; the database refuses
+  any other void, a void of a forgotten session, a corrected one or a legacy one.
+- **One void, so one retry, per user and work date** (`Attendance_one_void_per_workdate`). After a void the employee may check in again for that day; a second short session is an **ordinary** closed session
+  (the decision is taken inside the check-out statement, not by a failed insert); a third check-in is `409 ALREADY_RECORDED_FOR_DATE`.
+- The check-out response is the session plus `voided: true|false`.
+- **Who sees voided sessions:** an ADMIN, all of their Organization's (`GET /api/attendance?includeVoided=true`); an EMPLOYEE, their own (`GET /api/attendance/me?includeVoided=true`); a MANAGER and the SUPER_ADMIN, none (for a
+  manager that includes their own: an approved reading of the requirement, see the open decisions in the Phase 10 document). For everybody else `includeVoided` is ignored.
 
 ## Rate limiting
 
@@ -763,10 +872,10 @@ Both are whole hours between 1 and 720; anything else stops the startup.
 
 - **One clock: PostgreSQL's.** `checkInAt`, `checkOutAt` and the moment of a correction come from the database (`now()`), never from the Node.js process, so several app instances (or an instance whose clock was stepped) cannot produce a check-out earlier than its check-in, and the cutoffs of the forgotten-session rules use the same clock. The columns are `timestamp without time zone` holding **UTC**; the conversion is explicit (`now() AT TIME ZONE 'UTC'`), so it does not depend on the time zone setting of the database server or session. Keep the application servers on NTP anyway (token and reset-link expiry still use the application clock).
 - **`workDate` is the calendar day in the company's time zone, which is a row of the database**: `SystemConfiguration.businessTimeZone` (an IANA name such as `Asia/Riyadh` or `America/New_York`; default `UTC`). The attendance service reads it in the same `INSERT` that stores the session and stores it with the session (`timeZoneSnapshot`); the database refuses any session whose snapshot is not that zone or whose `workDate` is not the date of `checkInAt` in it, **whoever writes it**. The application role can read the row and cannot change it. `COMPANY_TIMEZONE` of earlier versions is no longer read (the server warns while it is set). A check-in at 22:30 UTC belongs to the **next** day for `Asia/Riyadh` (UTC+3). Daylight saving time is handled by PostgreSQL's time zone database (`hr_work_date(timestamp, tz)`), so a 23-hour or 25-hour day is a real day.
-- **Changing the business time zone affects new sessions only.** It is done by the migration role, deliberately, with one statement (`UPDATE "SystemConfiguration" SET "businessTimeZone" = 'Asia/Riyadh';`: the name is checked against PostgreSQL's list of zones; a second row is impossible and the row cannot be deleted). Existing sessions are history: their `workDate`, `checkInAt` and `timeZoneSnapshot` are **final**, so they are not rewritten and cannot be re-dated into the new zone even by direct SQL; a report that spans the change sees both rules. **A new installation whose company is not on UTC must make this change before the first check-in** (until then a check-in in the wrong zone is refused, never recorded): the migration starts the row at the zone of the newest existing session, or `UTC` when there is none. It is a company-wide setting: per-employee or per-unit time zones are not implemented.
+- **Changing the business time zone affects new sessions only.** It is done by the owner role, deliberately, with one statement (`UPDATE "SystemConfiguration" SET "businessTimeZone" = 'Asia/Riyadh';`: the name is checked against PostgreSQL's list of zones; a second row is impossible and the row cannot be deleted). Existing sessions are history: their `workDate`, `checkInAt` and `timeZoneSnapshot` are **final**, so they are not rewritten and cannot be re-dated into the new zone even by direct SQL; a report that spans the change sees both rules. **A new installation whose company is not on UTC must make this change before the first check-in** (until then a check-in in the wrong zone is refused, never recorded): the row starts at `UTC` (the snapshot `prisma/schema.sql` seeds it so). It is a company-wide setting: per-employee or per-unit time zones are not implemented.
 - The `from`/`to` filters of the list endpoints compare with `workDate` (a plain date, `YYYY-MM-DD`).
 
-### Correction: `PATCH /api/attendance/:id` (SUPER_ADMIN, and ADMIN in their own Organization)
+### Correction: `PATCH /api/attendance/:id` (ADMIN, in their own Organization)
 
 ```http
 PATCH /api/attendance/6c1f0a52-8f0e-4a39-bd1b-2d3a5c7e9f10
@@ -781,7 +890,7 @@ Content-Type: application/json
 | `checkOutAt` | required, ISO 8601 **with** an offset (`Z` or `+03:00`); not before the session's check-in, not in the future, not after the employee's next check-in |
 | `reason` | required, 3 to 500 characters after trimming |
 
-Unknown fields are refused (`checkInAt` and `userId` cannot be changed through this route). Success: `200` with the session (`id, userId, workDate, checkInAt, checkOutAt, autoClosed: false, correctedAt, orgUnitId, timeZoneSnapshot`). Errors use the usual format: `400 VALIDATION_ERROR` (shape, missing reason, "Nothing to update"), `400 INVALID_ATTENDANCE_INTERVAL` (before check-in, in the future, overlapping the next session), `401`, `403 FORBIDDEN` (EMPLOYEE and MANAGER, including for their own record), `404 NOT_FOUND` (an unknown record, and for an ADMIN another Organization's record: the same answer), `409 CONFLICT` (the record changed since it was read, reload and retry). The complete contract of Phase 5 is in [Correction: `PATCH /api/attendance/:id`](#correction-patch-apiattendanceid).
+Unknown fields are refused (`checkInAt` and `userId` cannot be changed through this route). Success: `200` with the session (`id, userId, workDate, checkInAt, checkOutAt, autoClosed: false, correctedAt, orgUnitId, timeZoneSnapshot`). Errors use the usual format: `400 VALIDATION_ERROR` (shape, missing reason, "Nothing to update"), `400 INVALID_ATTENDANCE_INTERVAL` (before check-in, in the future, overlapping the next session), `401`, `403 FORBIDDEN` (EMPLOYEE and MANAGER, including for their own record), `404 NOT_FOUND` (an unknown record, and for an ADMIN another Organization's record: the same answer), `409 CONFLICT` (the record changed since it was read, reload and retry), `409 ATTENDANCE_VOIDED` (Phase 10: a voided session never changes). Since Phase 10 a SUPER_ADMIN is `403` too. The complete contract of Phase 5 is in [Correction: `PATCH /api/attendance/:id`](#correction-patch-apiattendanceid).
 
 Every successful correction writes an `AuditLog` row **in the same transaction**: `actorId` (the admin), `subjectUserId` (the employee), `entity = "Attendance"`, `entityId`, `action = "ATTENDANCE_CORRECTED"`, `before` and `after` (`checkInAt, checkOutAt, autoClosed, correctedAt`), `reason`, `createdAt`. If the log cannot be written the correction is not applied. Two admins editing the same record cannot overwrite each other: the update is a compare-and-swap on the values that were read, and the loser gets `409`. A correction that the policy refuses (a role that got past the route, another Organization's session) is a row too: `ATTENDANCE_CORRECTION_DENIED`.
 
@@ -796,177 +905,92 @@ Closes every forgotten session nobody has checked in over, with the same rule as
 - Run it whenever you like; the app has no built-in timer. It needs the app's environment (`DATABASE_URL`, `JWT_SECRET`, ...).
 - It is safe to run twice or next to live traffic: each update is conditional ("still open"), a transaction-level advisory lock lets one run work at a time, and a failure rolls the whole run back (the next run repeats it).
 - The job is housekeeping. Correctness does not depend on it, because a forgotten session never blocks a check-in anyway.
+- It is **not gated by the optional modules** (Phase 10): it is not a request, so an Organization whose `ATTENDANCE` module is unavailable still has its forgotten sessions closed. It never touches a voided session (those are closed already).
 
-## Database migrations
+## Database
 
-### The baseline (Phase 9)
+### There are no Prisma migrations, on purpose
 
-The project has **one** migration to start from: `prisma/migrations/20261214000000_baseline`. It replaced the 29 forward-only migrations of the first phases
-(`20261129085436_init` … `20261213100300_audit_log_ip_address`), which only existed to upgrade databases that no longer exist. Those 29 are kept, **untouched and byte for byte what was
-applied**, in `prisma/migration-history/` (see the README there): Prisma never reads that folder, nothing in it is ever applied again, and the tests below use it as proof.
+The owner deleted `prisma/migrations` and `prisma/migration-history` deliberately. **Do not restore them and do not run `prisma migrate` (`deploy`, `dev`, `reset`, `resolve`, `status`) or `prisma db push` against
+`hrms-system-db`** (`db push` would also try to drop the SQL-only objects below). Nothing in this project reads a migration history any more. The database is the source of truth, and it is changed
+**directly, with SQL run by the owner role** (`MIGRATE_DATABASE_URL`); `prisma/schema.prisma` is then brought equal to it, and `prisma/schema.sql` regenerated from it.
 
-The baseline is **not written by hand and not a concatenation**: it is `pg_dump --schema-only` of the approved schema, cleaned to behave like every other migration (no session settings, no
-owner, no schema qualification), plus the extension `pg_trgm`, the privileges the migrations granted to the application role (only when the role exists), and the one row of data every
-installation needs (`SystemConfiguration`: zone `UTC`, cutover = the moment it runs). It creates objects and never drops or alters one, and it writes no Organization, unit or account.
+Names such as `…attendance_snapshot_guards`, "the migration" or "Phase 5 migration 2" in the older chapters of this README and in the comments of `schema.prisma` refer to that retired history; the objects they
+made are all live in the database (and in `prisma/schema.sql`).
+
+### How a change is made
+
+1. **Inspect first.** Verify the host, port, database name and role you are connected to (`select current_database(), current_user, inet_server_port()`); two servers can run on one machine (18 on 5432, 19 on 5433).
+   Compare the real catalog with what the change assumes (the functions and triggers it replaces, the data it must not break).
+2. **Back up, and prove the backup.** With the **version 19** client tools: `pg_dump -Fc -f before-change.dump "$MIGRATE_DATABASE_URL"` (also `pg_dumpall --roles-only --no-role-passwords`). Restore it into a scratch
+   database (`createdb`, `pg_restore --exit-on-error`) and compare row counts and the number of tables, functions, triggers, indexes and constraints with the live database. The scratch database is also where the change is
+   **rehearsed** and its behaviour tested (inside a transaction that is rolled back). Keep the dump: it contains password hashes, so keep it private.
+3. **One transaction, with preconditions and postconditions.** The change is a single SQL file that starts with `BEGIN`, sets `lock_timeout`, **checks its preconditions** (the database is the intended one, the objects it
+   creates do not exist yet, the data it backfills is in the expected state) in a `DO` block that raises, makes the change, **checks its postconditions** the same way, and ends with `COMMIT`. Any failure rolls
+   everything back. Run it with `psql -v ON_ERROR_STOP=1 -v expected_db=<name> -f change.sql`.
+4. **Never destructive by default.** No `DROP DATABASE`, no `DROP TABLE`, no `TRUNCATE`, no deletion of business data. A constraint, index, function or trigger is replaced only on purpose and only after its current
+   definition and dependencies were read; an index that must change is re-created narrower inside the same transaction.
+5. **Privileges.** `psql -v ON_ERROR_STOP=1 -f prisma/db-roles.sql` (edited first if the change adds a table or a column privilege). It verifies the effective result and fails, changing nothing, if it is not exactly the model.
+6. **Bring the code equal.** Update `prisma/schema.prisma` (models, fields, and the "raw SQL" notes at its end), then:
+
+   ```bash
+   npx prisma validate
+   npx prisma generate
+   npx prisma migrate diff --from-url "$MIGRATE_DATABASE_URL" --to-schema-datamodel prisma/schema.prisma --script   # READ-ONLY: it only prints
+   ```
+
+   `migrate diff` here is a comparison, not a migration: it must print **exactly eleven statements** - `DROP CONSTRAINT` for the nine composite same-Organization foreign keys
+   (`OrgUnit_parent_same_organization_fkey`, `User_unit_same_organization_fkey`, `Attendance_unit_same_organization_fkey`, the three of `ManagerAssignmentHistory`, the three of `EmployeeUnitHistory`) and `DROP INDEX` for the two
+   `pg_trgm` indexes (`User_name_trgm`, `User_email_trgm`). They are objects Prisma cannot describe: they exist only in the database. **Never apply that output**: it would remove the integrity rules. Anything else in
+   the output is a real difference between the database and `schema.prisma`. (Partial unique indexes, CHECK constraints, functions and triggers are invisible to it, so it cannot vouch for them: compare the catalog
+   yourself, as the verification of Phase 10 did with a digest of columns, constraints, indexes, triggers and function bodies.)
+7. **Regenerate the snapshot** (below) and run the tests.
+
+### The structure snapshot: `prisma/schema.sql`
+
+A `pg_dump --schema-only` of the database, cleaned (no `SET`, no `\restrict`, no owner, no `public.` qualification except the `pg_trgm` operator class, no `_prisma_migrations`), with
+`CREATE EXTENSION IF NOT EXISTS pg_trgm WITH SCHEMA public` in front and the reference rows at the end (`SystemConfiguration` in `UTC`, the module `ATTENDANCE`, the plan `LEGACY_FULL` with that module). It is
+**not a migration and has no history**: it is the readable record of the structure, the way to build a new database, and what the tests build their schemas from. To regenerate it after a change:
 
 ```bash
-npx prisma migrate deploy      # a NEW database: applies the baseline (and every migration added after it); as MIGRATE_DATABASE_URL
-npx prisma migrate dev         # while you change schema.prisma: creates and applies a NEW migration, after the baseline
+pg_dump --schema-only --no-owner --no-privileges --no-comments --no-tablespaces -n public --exclude-table=_prisma_migrations "$MIGRATE_DATABASE_URL" > snapshot.sql
+# then: remove SET / set_config / \restrict lines, CREATE SCHEMA and CREATE EXTENSION; replace "public." by nothing except in "public.gin_trgm_ops";
+# put the CREATE EXTENSION line and the header comment in front, and the reference rows (INSERT INTO "SystemConfiguration" / "Module" / "SubscriptionPlan" / "PlanModule") at the end.
 ```
 
-* **Forward-only.** Migrations are only ever **added**. The baseline, like every applied migration, is never edited: a schema change is a new folder after it (`tests/database/migration-baseline.unit.test.js` seals its executable SQL).
-* **Empty databases only.** On a database that already has the schema the baseline stops at its first statement and changes nothing (one transaction; proven by `baseline-fail-closed.integration.test.js`).
-* **Run `prisma/db-roles.sql` after `migrate deploy`**, as always (above, "Database roles"): the baseline's own grants are only the net grants of the old migrations.
-* Names in code comments and in the notes below (`…attendance_snapshot_guards`, "Phase 5 migration 2") refer to the archived migrations; the objects they made are in the baseline.
+Compare the objects of a database built from it with the live one (counts and a digest) before trusting a regenerated file; the Phase 10 version was checked against the live database after the change
+(15 tables, 29 functions, 26 triggers, the same function bodies).
 
-#### Adopting the baseline: a database that the 29 original migrations built
-
-Such a database (for example `hrms-system-db` before Phase 9) lists the 29 names in `_prisma_migrations` and has the baseline pending. **Do not run `migrate deploy` on it**: it would try to create what exists.
-The baseline is *recorded* instead, so that nothing but the migration history changes - no table, no row of data, no privilege:
+### A new database
 
 ```bash
-# 1. a backup, and a copy of the history rows (this is your way back)
-pg_dump -Fc -f before-baseline.dump "$MIGRATE_DATABASE_URL"
-pg_dump -Fc -t _prisma_migrations -f prisma-migrations-before.dump "$MIGRATE_DATABASE_URL"
-
-# 2. verify the premise: the history is exactly the 29, all finished, and the schema has not drifted (only the eleven known statements, below)
-npx prisma migrate status        # (reports the 29 as "not found locally" and the baseline as not applied: that is the situation this procedure solves)
-npx prisma migrate diff --from-url "$MIGRATE_DATABASE_URL" --to-schema-datamodel prisma/schema.prisma --script
-
-# 3. replace the history (as the migration role): delete the 29 rows, record the baseline as applied WITHOUT running it
-psql "$MIGRATE_DATABASE_URL" -c 'DELETE FROM "_prisma_migrations"'
-npx prisma migrate resolve --applied 20261214000000_baseline
-
-# 4. verify
-npx prisma migrate status        # "Database schema is up to date!"
-npx prisma migrate deploy        # "No pending migrations to apply."
+createdb -U postgres <name>
+# the application role, once (README, "Database roles"), then as the owner role:
+PGOPTIONS="-c check_function_bodies=off" psql "<owner url>" -v ON_ERROR_STOP=1 -f prisma/schema.sql
+psql "<owner url>" -v ON_ERROR_STOP=1 -f prisma/db-roles.sql
+npm run bootstrap:super-admin       # the first SUPER_ADMIN
 ```
 
-**Rollback** (before anything else changed the history): `pg_restore --clean --if-exists -d "$MIGRATE_DATABASE_URL" -t _prisma_migrations prisma-migrations-before.dump` puts the 29 rows back exactly as they were.
-Data and objects are never touched by this procedure, so there is nothing else to undo. `tests/database/baseline-adoption.integration.test.js` runs this procedure against a database with data in it,
-with the real Prisma CLI, and proves: the status is wrong before and clean after, `migrate deploy` has nothing to do, not one row and not one object changed, the recorded checksum is the baseline file's, and the saved rows restore the old history column for column.
-A database whose history is **not** exactly those 29 migrations (a partial or an older one) must first be brought to them with the archived migrations (`prisma/migration-history/`, copied into a scratch Prisma project): the baseline cannot upgrade anything.
+### The privilege script: `prisma/db-roles.sql`
 
-#### What proves the baseline
+The complete permission model of the application role (see [Database roles](#database-roles)). It revokes everything the role has, grants exactly the model (table-level where the model says so, **column-level UPDATE** on
+`OrgUnit`, `Attendance`, `OrganizationSubscription`, `OrganizationModule`, `OrganizationModuleException`), sets the role's timeouts for this database, and **verifies** every table and every column of the result. It never
+creates a role or a password. Run it after every change that adds a table or changes a privilege; the tests run it too (`tests/database/db-roles-script…`).
 
-| Guard | Proves |
+### What the database holds, by phase
+
+The objects, grouped by the phase that introduced them. (Each phase created them with the SQL of that time; the history of those files no longer exists and is not needed: the objects are what counts.)
+
+| Phase | Objects |
 |---|---|
-| `tests/database/baseline-equivalence.integration.test.js` | the 29 archived migrations (one schema) and the baseline alone (another schema of the same test database) give the same tables, **columns in the same order**, constraints, indexes, triggers, **function bodies (MD5)**, enums, extension, privileges of the application role (tables and columns) and comments; plus the one data row |
-| `tests/database/migration-baseline.unit.test.js` (no database) | the baseline is the first migration; its executable SQL is sealed; it only creates (no DROP, TRUNCATE, DELETE, UPDATE, RENAME); the census (9 tables, 22 functions, 20 triggers, 33 indexes besides the primary keys, 38 constraints, 9 composite same-Organization foreign keys); the only data is the configuration row; the privilege block is exact and conditional |
-| `tests/database/baseline-fail-closed.integration.test.js` | applied to a database that has the schema, or part of it (a table, the enum, a function), it is refused and leaves nothing behind; its grants are conditional on the role and equal the net grants of the migrations |
-| `tests/database/baseline-adoption.integration.test.js` | the adoption procedure above, with data, and its rollback |
-| `legacy-upgrade`, `migration-fail-closed`, `migration-safety.unit`, `db-roles-script` | unchanged: they keep exercising and sealing the **archived** 29 (the old upgrade path, still proven) |
+| 1 | `Organization`; composite same-Organization foreign keys (a unit's parent, a user's unit, an attendance snapshot's unit); the role / Organization / unit CHECK `User_role_organization_unit_check`; deferred triggers "an Organization keeps a unit" and "an **active** Organization keeps an **active** unit"; one gate lock for those checks (`organization_check_gate`); unit-name uniqueness among **active** siblings (partial, case-insensitive); `Attendance` snapshots (`organizationId`, `orgUnitId`, `timeZoneSnapshot`), `legacyMultiSessionExempt`, the partial unique index of one session per user and work date; the trigger tying `workDate` to `checkInAt` in the business zone; `SystemConfiguration` (one row, the business zone) |
+| 2 | `SUPER_ADMIN` in the `Role` enum; `User_organization_keeps_admin` and `User_system_keeps_super_admin` (the last active ADMIN of an Organization and the last active SUPER_ADMIN); UPDATE on `Organization` for the application role |
+| 3 | `ManagerAssignmentHistory` (append-only, written by the trigger `User_record_manager_assignment`, guarded, same-Organization keys); `OrgUnit_parent_is_acyclic` (no cycle for any writer, same advisory lock as the API) |
+| 4 | `EmployeeUnitHistory` (same pattern, `User_record_employee_unit`, no baseline); `OrgUnit_organization_is_immutable` and the column-level UPDATE on `OrgUnit` |
+| 5 | `Attendance.organizationId` NOT NULL; `SystemConfiguration.attendanceSnapshotsSince`; `Attendance_snapshot_guard` and `Attendance_snapshot_is_immutable`; the column-level UPDATE on `Attendance`; `AuditLog.ipAddress` |
+| 10 | `Organization.setupCompletedAt` and its three triggers; the six subscription and module tables, `organization_module_effective`, `OrganizationModuleException_guard`, `Attendance_new_session_module_enabled`; `Attendance.voidedAt` / `voidReason`, `Attendance_one_void_per_workdate`, `Attendance_void_guard`, `SystemConfiguration.accidentalCheckoutSeconds`; the privileges for all of it. See [the Phase 10 reference](docs/PHASE-10-AUTHORIZATION-AND-DATABASE.md) |
 
-### The archived migrations: how the original 29 behaved
-
-The notes below describe the original migrations (now in `prisma/migration-history/`); they stay as the design record. Where they say `migrate deploy`, read: it applied those migrations when the database was built.
-
-`…orgunit_name_uniqueness_ci` makes sibling organization-unit names unique ignoring case ("Sales" and "sales" under the
-same parent are the same name). If such duplicates already exist the migration **stops with the list of them and changes
-nothing**: nothing is renamed or deleted automatically. Rename the duplicates, run
-`npx prisma migrate resolve --rolled-back <migration folder name>` (Prisma records a stopped migration as failed and
-refuses to continue until then; this only fixes the bookkeeping), and run `migrate deploy` again.
-
-To compare a database with `schema.prisma`:
-`npx prisma migrate diff --from-url "$MIGRATE_DATABASE_URL" --to-schema-datamodel prisma/schema.prisma --script`.
-Its only expected output is five statements, each for an object Prisma cannot describe, so it exists only in the migration SQL:
-`DROP INDEX "User_email_trgm"` and `DROP INDEX "User_name_trgm"` (`pg_trgm` indexes) and `DROP CONSTRAINT` for the three
-composite same-organization foreign keys (`OrgUnit_parent_same_organization_fkey`, `User_unit_same_organization_fkey`,
-`Attendance_unit_same_organization_fkey`). Partial indexes, CHECK constraints and triggers are ignored by Prisma. Never apply that
-output: it would remove those objects. (Checked on a scratch schema with all 11 migrations applied.) With the Phase 3 migrations the output is
-**eight** statements: the same five, and `DROP CONSTRAINT` for the three composite same-Organization foreign keys of `ManagerAssignmentHistory`
-(`…_manager_same_organization_fkey`, `…_previous_unit_same_organization_fkey`, `…_new_unit_same_organization_fkey`). Nothing else differs
-(checked on a scratch schema with all 22 migrations applied). With the Phase 4 migrations it is **eleven**: the same eight, and `DROP CONSTRAINT` for the three composite
-same-Organization foreign keys of `EmployeeUnitHistory` (`…_employee_same_organization_fkey`, `…_from_unit_same_organization_fkey`, `…_to_unit_same_organization_fkey`); nothing else
-differs (checked with all 25 migrations applied). The Phase 5 migrations add **nothing** to it: a NOT NULL, a column, indexes, a CHECK, triggers and privileges are either described by `schema.prisma` or ignored by Prisma, so the output is still those eleven statements and nothing else (checked with all 29 migrations applied).
-
-### Phase 1: multi-organization foundation (migrations `20261209090000` to `20261209090500`)
-
-Six migrations, applied in order by `prisma migrate deploy`; the five earlier ones are untouched (their SHA-256 hashes are
-asserted in `tests/database/migration-safety.unit.test.js`). Each one is built to be safe on an installation that already has data:
-
-| Migration | What it does |
-|---|---|
-| `…super_admin_role_enum` | adds `SUPER_ADMIN` to the `Role` enum, alone in its migration because PostgreSQL cannot use a new enum value in the transaction that adds it |
-| `…organization_model_and_backfill` | creates `Organization`; adds nullable `organizationId` to `User`, `OrgUnit` and `AuditLog`; creates ONE "Default Organization" (only if users or units exist) and assigns every existing user and unit to it. `AuditLog` is not rewritten |
-| `…organization_referential_integrity` | `OrgUnit.organizationId` NOT NULL; foreign keys; composite foreign keys so a unit's parent and a user's unit are in the user's/unit's own Organization; root-unit names unique per Organization (replaces the global root-name index) |
-| `…user_role_organization_checks` | CHECK `User_role_organization_unit_check`: `SUPER_ADMIN` has no Organization and no unit; `ADMIN` has an Organization and no unit; an active `MANAGER`/`EMPLOYEE` has an Organization and a unit. An **inactive** `MANAGER`/`EMPLOYEE` without a unit stays valid (the legacy accounts); no placeholder unit is invented |
-| `…organization_requires_unit` | deferred constraint triggers: every Organization has at least one unit, checked at commit, safe under concurrent deletions |
-| `…attendance_snapshots_and_one_session_per_workdate` | adds `organizationId`, `orgUnitId` (unknown for history, so NULL) and `timeZoneSnapshot` to `Attendance`; checks that the stored history is consistent with UTC, then writes `'UTC'` (evidence, not proof: see [Assumptions](#assumptions-and-known-limitations)); keeps **every** duplicated row and marks all but the earliest of each user-day as `legacyMultiSessionExempt`; a partial unique index then allows one non-exempt session per user per work date; a trigger forbids setting or changing the marker afterwards |
-
-**The migrations fail closed.** Where an existing installation cannot be converted without guessing (users but no unit; two
-root units with the same name in one Organization; a role/unit combination the new CHECK would reject; a time zone other than
-UTC), the migration stops with a message that contains counts but no names or e-mail addresses, and changes nothing. Fix the
-data, run `npx prisma migrate resolve --rolled-back <migration folder name>`, and deploy again.
-
-### Phase 1 remediation (migrations `20261209120000` to `20261209140000`)
-
-Six further forward-only migrations (three, then the two of the closure, then the one of the final correction). The six above are untouched: a test seals the SHA-256 of their **executable SQL** (only comments
-may be corrected, and the header of the last one was, to state the historical time zone accurately).
-
-| Migration | What it does |
-|---|---|
-| `…active_unit_invariant` | **an ACTIVE Organization always has at least one ACTIVE unit**, on top of "every Organization has at least one unit row". Two more deferred constraint triggers (`Organization_requires_unit_active`, `OrgUnit_organization_keeps_unit_active`) refuse, at commit: an active Organization without an active unit (creating or **re-activating** one); deactivating, deleting or moving the last active unit of an active Organization. An **inactive** Organization may have no active unit; deactivating an Organization does **not** deactivate its units. The first version of its locking (a row lock per Organization) is replaced by the single gate of `organization_check_gate`, below |
-| `…attendance_work_date_consistency` | `Attendance.timeZoneSnapshot` becomes NOT NULL and a trigger makes the database refuse any row whose `workDate` is not the date of `checkInAt` in the zone of `timeZoneSnapshot` (`hr_work_date`). Without it the unique index on (`userId`, `workDate`) could be dodged by giving a second session of the day another `workDate`. The attendance service now writes the zone with every new session (the only change to the service). No historical value is read or changed |
-| `…runtime_role_privileges` | for `hr_app`, if it exists: exactly SELECT, INSERT on `AuditLog` (the development database had UPDATE and DELETE), SELECT/INSERT/UPDATE on `Organization` (UPDATE is withdrawn again by `organization_check_gate`), nothing on `_prisma_migrations`. The complete model is `prisma/db-roles.sql` |
-| `…business_time_zone` | the business time zone becomes **data of the database**: a one-row table `SystemConfiguration` (a singleton by a CHECK and the primary key, never deletable, its zone name validated against `pg_timezone_names`), readable but not changeable by the application role. The attendance trigger now requires `timeZoneSnapshot` = that zone and `workDate` = `hr_work_date(checkInAt, that zone)`, and makes `workDate`, `checkInAt` and `timeZoneSnapshot` of an existing session **final**. The service reads the zone from the table in the same `INSERT`. Initial value: the zone of the newest session, else `UTC`. Replaces `COMPANY_TIMEZONE` |
-| `…organization_check_gate` | **one lock order** for the unit/Organization checks: they take a single advisory transaction lock (`pg_advisory_xact_lock(71540, hashtext(schema of the table))`, through `organization_check_gate`) and only read while they hold it, instead of one row lock per Organization. They cannot deadlock with each other, however many Organizations a transaction touches, and the application role no longer needs UPDATE on `Organization` (withdrawn). The gate refuses to run under REPEATABLE READ (`0A000`). Unchanged column values take no lock |
-| `…orgunit_names_among_active_units` | **units are deactivated, never deleted** (final correction): the two unit-name indexes become partial, over ACTIVE units only (`OrgUnit_org_root_name_active_ci`, `OrgUnit_sibling_name_active_ci`: the name of a deactivated unit is free again, as the name of a deleted one was; among active units nothing changed), created before the old ones are dropped. And `DELETE` on `OrgUnit` is withdrawn from `hr_app`. No data is touched |
-
-The integrity migrations check the data first and stop, with counts only, if an active Organization has no active unit or an
-Attendance row has no snapshot. Recovery notes are in each file.
-
-### Phase 2: roles and account management (migrations `20261210100000` and `20261210100100`)
-
-Two further forward-only migrations; none of the seventeen before them was touched (a test seals the executable SQL of every one, these two
-included). Neither changes a row, a column or an index.
-
-| Migration | What it does |
-|---|---|
-| `…organization_management_privilege` | the application role gets **UPDATE** on `"Organization"` (SELECT, INSERT, UPDATE; never DELETE), so that a SUPER_ADMIN can rename, deactivate and re-activate Organizations. Conditional on the role `hr_app` existing |
-| `…last_privileged_account_protection` | two new functions and two **deferred constraint triggers** on `"User"`: an Organization keeps its last active ADMIN, the system its last active SUPER_ADMIN (SQLSTATE 23514 at COMMIT, serialized by the gate lock of the unit checks). Nothing existing is replaced |
-
-`prisma/db-roles.sql` was updated in step (the model of the application role): run it after `migrate deploy`, as always.
-
-### Phase 3: units, managers and assignment history (migrations `20261211100000` to `20261211100200`)
-
-Three further forward-only migrations; none of the nineteen before them was touched (the executable SQL of these three is sealed by a test too).
-They create one table, one trigger that fills it and one trigger that guards the hierarchy. Nothing existing is dropped, replaced or rewritten.
-
-| Migration | What it does |
-|---|---|
-| `…manager_assignment_history` | the table `"ManagerAssignmentHistory"` (manager, Organization, previous unit, new unit, effective moment, actor, reason, creation time) with its indexes (manager + moment, Organization + moment, each unit), CHECKs (previous ≠ new, reason 1–500 characters), **composite same-Organization foreign keys** (the manager and both units are in the row's Organization), a unique index `User(id, organizationId)` that those keys need, the **append-only trigger** (UPDATE and DELETE refused for everybody, SQLSTATE 42501) and the **guard trigger** (a row must describe the manager's *current* unit, continue the previous row and take effect strictly later, 23514). Grants SELECT, INSERT to `hr_app` if it exists |
-| `…manager_assignment_recording` | first a **baseline**: one row for each existing MANAGER who has a unit (honestly labelled "Baseline: …", no actor, effective at the moment of the migration: the real earlier assignment was never recorded and is not invented); then the trigger `User_record_manager_assignment`, which writes the history row in the same statement as every real change of a manager's unit, for **every** writer (API, script, operator SQL) |
-| `…orgunit_hierarchy_acyclic` | the trigger `OrgUnit_parent_is_acyclic`: a unit cannot be moved under itself or a descendant, for **any** writer, serialized with the API by the same advisory lock (`71540210`). The migration first checks the data: if a cycle already exists it **stops with a count** and changes nothing |
-
-Recovery notes are in each file. A cycle that already exists is repaired by the operator (set one `parentId` of the cycle to NULL), then `migrate deploy` is run again.
-
-### Phase 4: employee transfers (migrations `20261212100000` to `20261212100200`)
-
-Three further forward-only migrations; none of the twenty-two before them was touched (the executable SQL of these three is sealed by a test too). They create one table, one trigger that fills it, and
-close the Organization-integrity gap of Phase 3. Nothing existing is dropped, replaced or rewritten, and **no row is written**.
-
-| Migration | What it does |
-|---|---|
-| `…employee_unit_history` | the table `"EmployeeUnitHistory"` (employee, Organization, source unit, destination unit, effective moment, actor, reason, creation time) with its indexes (employee + moment, Organization + moment, each unit), CHECKs (source ≠ destination, reason 1-500 characters), **composite same-Organization foreign keys**, the **append-only trigger** (UPDATE and DELETE refused for everybody, 42501) and the **guard trigger** (a row must describe the employee's *current* unit, not fork the chain, and take effect strictly later, 23514). Grants SELECT, INSERT to `hr_app` if it exists |
-| `…employee_unit_recording` | the trigger `User_record_employee_unit`, which writes the history row in the same statement as every real change of an employee's unit, for **every** writer. **No baseline row**: the employees that exist have none |
-| `…orgunit_organization_immutable` | the trigger `OrgUnit_organization_is_immutable` (a unit never changes Organization unless a maintenance operation declares it) and, for `hr_app` if it exists, UPDATE on `"OrgUnit"` **on four columns instead of the table** |
-
-`prisma/db-roles.sql` was updated in step (`EmployeeUnitHistory` and the column-level UPDATE): run it after `migrate deploy`, as always. Recovery notes are in each file.
-
-### Phase 5: attendance snapshots and audit integrity (migrations `20261213100000` to `20261213100300`)
-
-Four further forward-only migrations; none of the twenty-five before them was touched (the executable SQL of these four is sealed by a test too). **No attendance row and no audit row is changed**:
-the one row that changes is `SystemConfiguration`, which gains a column.
-
-| Migration | What it does |
-|---|---|
-| `…attendance_snapshot_cutover` | `Attendance."organizationId"` becomes NOT NULL (the migration **stops and reports how many** if a session has none: it never guesses an Organization; with the Phase 1 backfill there is none); `SystemConfiguration."attendanceSnapshotsSince"` (the moment of the migration, no default); two indexes for the team lists, `(organizationId, checkInAt)` and `(orgUnitId, checkInAt)` |
-| `…attendance_snapshot_guards` | the trigger `Attendance_snapshot_guard` (a new session must carry a complete, current snapshot; the Organization must always be the employee's; `23514` with a named constraint) and `Attendance_snapshot_is_immutable` (the owner, Organization and unit of a session cannot change unless a maintenance operation declares it) |
-| `…attendance_runtime_privileges` | for `hr_app` if it exists: UPDATE on `"Attendance"` **on three columns instead of the table** (`checkOutAt`, `autoClosed`, `correctedAt`) |
-| `…audit_log_ip_address` | `"AuditLog"."ipAddress"` (nullable) with a CHECK on its length. Existing rows keep `NULL`: the table is append-only and nothing is backfilled |
-
-`prisma/db-roles.sql` was updated in step (the column-level UPDATE on `"Attendance"` and its verification): run it after `migrate deploy`, as always. Recovery notes are in each file.
+What `schema.prisma` cannot express (and `prisma migrate diff` therefore cannot see, or lists as "to drop") is summarized in the notes at the end of `prisma/schema.prisma`.
 
 ### Organizational units are deactivated, never deleted
 
@@ -1037,10 +1061,9 @@ superuser: that is a deliberate act of a privileged role, as for the audit trigg
   the invariant allows; 36 transactions moving units in a cycle between three Organizations, 60 with two moves each in opposing orders, and
   100 random mixed ones: no deadlock, no violation (a measured result, not a proof for every possible workload).
 
-**Before migrating a real database** (a new one needs only `migrate deploy`; one that the 29 original migrations built adopts the baseline instead, above): take a backup, rehearse on a restored copy
-(`pg_dump -Fc` → create a `*_test` database → `pg_restore` → `prisma migrate deploy` there, then `db-roles.sql`), and only then run
-`npx prisma migrate deploy` and `npx prisma db execute --schema prisma/schema.prisma --file prisma/db-roles.sql` on the real one. Migrating the real
-database (`hrms-system-db`) is a separate, deliberate step: the tests never touch it.
+**Before changing a real database** (the steps are in [Database](#database)): take a backup and prove it by restoring it into a scratch database (`pg_dump -Fc` → `createdb` → `pg_restore`), rehearse the change
+there, and only then run the change (one transaction, with preconditions and postconditions) and `prisma/db-roles.sql` on the real one. Changing the real database (`hrms-system-db`) is a separate, deliberate
+step: the tests never touch it.
 
 ## Testing
 
@@ -1053,31 +1076,32 @@ usual `max_connections = 100` of a PostgreSQL server a 12-core machine reached 7
 test with "remaining connection slots are reserved"). With six files at a time the peak was 56 and the run took the same time. A server with a
 higher `max_connections` can raise it; `node --test` without the option still works, with that risk.
 
-The integration tests run the real Express app (called with built-in `fetch`), the real Prisma client and a real PostgreSQL, with the
-real migrations applied by `prisma migrate deploy`. They need a database that **may be thrown away**:
+The integration tests run the real Express app (called with built-in `fetch`), the real Prisma client and a real PostgreSQL whose structure is the real one: `tests/support/db.js` builds each test
+schema from `prisma/schema.sql` (the snapshot of the database: tables, constraints, partial indexes, functions, triggers, reference rows) in one transaction, then runs the real `prisma/db-roles.sql`
+for the application role. There is no migration history to apply. They need a database that **may be thrown away**:
 
 ```bash
 createdb -U postgres hr_test                                                      # once
-export TEST_DATABASE_URL='postgresql://postgres:<password>@127.0.0.1:5433/hr_test'   # the MIGRATION role (port: your server's)
+export TEST_DATABASE_URL='postgresql://postgres:<password>@127.0.0.1:5433/hr_test'   # the OWNER role of the throw-away database (port: your server's)
 npm test
 ```
 
 `TEST_DATABASE_URL` is always explicit (there is no default) and is refused unless: its database name ends with `_test`; its host is
 local (`ALLOW_REMOTE_TEST_DB=true` overrides this, for a throw-away server only); and it is not the database in `DATABASE_URL` or
-`MIGRATE_DATABASE_URL`. Each test file works in its own PostgreSQL schema, created by the migrations and dropped afterwards, so files
+`MIGRATE_DATABASE_URL`. Each test file works in its own PostgreSQL schema, built from `prisma/schema.sql` and dropped afterwards, so files
 run in parallel and nothing outside those schemas is touched. The role needs to create schemas and the `pg_trgm` extension. Without
 the variable, or without a reachable database, the integration tests **fail with instructions**; they are never skipped silently.
 Credentials are never printed.
 
-**Two roles, as in a deployment.** `TEST_DATABASE_URL` is the *migration* role: it owns the tables, applies the migrations and builds
+**Two roles, as in a deployment.** `TEST_DATABASE_URL` is the *owner* role: it owns the tables, builds the schema from the snapshot and builds
 the fixtures. The application under test (the Express app, the seed script in a child process) connects as a **restricted application
-role** that receives its privileges from the real `prisma/db-roles.sql`; a superuser, or the migration role itself, is never accepted
+role** that receives its privileges from the real `prisma/db-roles.sql`; a superuser, or the owner role itself, is never accepted
 for it, and the harness refuses to start if it is powerful. Which role:
 
 - **Nothing to configure** (the default): the harness creates a **temporary** role `hr_it_<random>` (needs `CREATEROLE`, which the
   development superuser has) with a random password that is never printed or logged by the harness, valid for two hours, and drops it
   (with its privileges) when the test file ends. It holds no privilege in any other database.
-- **An existing restricted role** (when the migration role has no `CREATEROLE`, or you prefer a fixed role): create it once, in the
+- **An existing restricted role** (when the owner role has no `CREATEROLE`, or you prefer a fixed role): create it once, in the
   disposable test database only, and give its URL in `TEST_APP_DATABASE_URL` in your shell. It must name the same test database and a
   different user; the harness grants it the model of `db-roles.sql` in each test schema and never alters the role itself:
 
@@ -1102,14 +1126,14 @@ privileged client; no statement under test is made by a superuser.
 **The attendance policy in the tests.** The harness sets `ATTENDANCE_STALE_AFTER_HOURS` and `ATTENDANCE_AUTO_CLOSE_AFTER_HOURS` to the empty string, i.e. "use the defaults of the code" (16 and 8), so the tests never run with the numbers of a developer's own `.env` (@prisma/client would fill a *deleted* variable from it) and a change of the defaults is noticed.
 
 **PostgreSQL version.** The primary, verified target is **PostgreSQL 19**. Each run states the version it really used (`SELECT version()`):
-`node --test tests/database/restricted-role.integration.test.js` prints it, with the migration role, the application role and the integrity role, as test
+`node --test tests/database/restricted-role.integration.test.js` prints it, with the owner role, the application role and the integrity role, as test
 diagnostics. PostgreSQL 18 is not tested and not claimed.
 
 | Area | Files |
 |---|---|
 | process-level error handling | `tests/process-guards.test.js` |
 | the harness and its safety rules | `tests/integration/` |
-| migrations: the baseline (sealed, equal to the 29 archived migrations object by object, fails closed on a non-empty database, adopted by replacing the history without touching data: `tests/database/baseline-*` and `migration-baseline.unit`), and for the archived 29: safety scanner, fail-closed, a legacy installation upgraded without losing a value, Organization integrity, "an Organization has a unit" and "an active Organization has an active unit" (including real concurrent transactions on separate connections), unit-name uniqueness | `tests/database/` |
+| the database itself: Organization integrity, "an Organization has a unit" and "an active Organization has an active unit" (including real concurrent transactions on separate connections), unit-name uniqueness. *The tests of the retired migration history (the baseline, its equivalence and adoption, the legacy upgrade, the migration safety scanner and fail-closed tests) were removed in Phase 10 together with the migrations* | `tests/database/` |
 | the restricted application role: the permission model table by table, AuditLog denied by privilege **and** by trigger (told apart), no DDL, no migration metadata; the grants script and its fail-closed checks | `tests/database/restricted-role…`, `tests/database/db-roles-script…` |
 | database integrity under a privileged **non-superuser** role: the minimum-one-unit and minimum-one-active-unit rules, re-activation, moves between Organizations, and the same physical delete refused by a privilege to the application role and by a trigger to the integrity role | `tests/database/integrity-role.integration.test.js` (and `active-unit-invariant`, `organization-lock-ordering`, which use the same role) |
 | N-way concurrency and lock ordering of the unit/Organization checks (3 and 4 concurrent transactions, cyclic and multi-move transfers between overlapping Organizations, random mixes, deadlock SQLSTATEs and their answer by the error layer), and the isolation levels | `tests/database/organization-lock-ordering…` |
@@ -1119,10 +1143,11 @@ diagnostics. PostgreSQL 18 is not tested and not claimed.
 | every route against anonymous / EMPLOYEE / MANAGER / ADMIN / SUPER_ADMIN | `tests/authorization/matrix.integration.test.js` |
 | Phase 2: role authorization and privilege escalation (all four roles, self-modification, mass assignment, headers, IDOR), Organization isolation (ADMIN, MANAGER, EMPLOYEE, SUPER_ADMIN, with the audit of the attempts) | `tests/authorization/roles…`, `tests/authorization/organization-isolation…` |
 | Phase 2: authentication (login, inactive account or Organization, first-login password change, invalid / expired / forged / revoked tokens) | `tests/authentication/` |
-| Phase 2: Organizations (create with first unit and first ADMIN, atomicity, deactivate / re-activate, what a deactivation leaves untouched) | `tests/organizations/` |
+| Phase 2: Organizations (atomicity, deactivate / re-activate, what a deactivation leaves untouched; since Phase 10 created in setup, with their first ADMIN and no unit) | `tests/organizations/` |
 | Phase 2: account management, the last ADMIN of an Organization and the last SUPER_ADMIN, with their races | `tests/users/account-management…`, `tests/users/last-admin…`, `tests/users/last-super-admin…` |
 | Phase 2: PostgreSQL's own protection of the last administrators (non-superuser roles, deterministic and free-running races, REPEATABLE READ) | `tests/database/last-privileged-account-protection…` |
 | Phase 2: attendance permissions (SUPER_ADMIN and ADMIN refused; MANAGER and EMPLOYEE allowed) | `tests/attendance/attendance-permissions…` |
+| Phase 10: the suites for the new rules (onboarding, subscriptions and modules, the accidental check-out, the platform identity's exclusion, the manager's status change, tenant isolation) sit in the directories above; what changed in the tests and the harness is in [the Phase 10 reference](docs/PHASE-10-AUTHORIZATION-AND-DATABASE.md#tests); the results of the runs change every time and are not repeated here | `tests/` |
 | Phase 2: the SUPER_ADMIN bootstrap (service and real script: once, concurrent runs, secrets never printed) | `tests/bootstrap/` |
 | Phase 2: the audit trail (rows, Organization, refusals, no credential, still append-only) | `tests/audit/` |
 | Phase 3: manager assignment (lifecycle, refusals that leave nothing behind, who may, one transaction with the history and the audit row, concurrent assignments and deactivations) | `tests/managers/manager-assignment…` |
@@ -1139,7 +1164,7 @@ diagnostics. PostgreSQL 18 is not tested and not claimed.
 | Phase 5: corrections (the contract, every refusal, who may, what can never change, concurrency, one session per day intact) | `tests/attendance/attendance-corrections…` |
 | Phase 5: the audit trail of attendance (every event, the denials, atomicity with revoked privileges and failing triggers, the address, no secrets, append-only) | `tests/attendance/attendance-audit…` |
 | Phase 5: who sees which session, end to end (snapshot ∩ current subtree, transfers, moved units, NULL snapshot denied to managers, Organization isolation) | `tests/attendance/attendance-visibility…`, `tests/managers/manager-visibility…`, `tests/employees/employee-transfer-visibility…` |
-| Phase 5: PostgreSQL's own guarantees (the snapshot guard, the cutover to the millisecond, immutability and its maintenance declaration, the column-level privilege, DST and midnight zones, the audit address) | `tests/database/attendance-snapshot-integrity…`, `tests/database/migration-fail-closed…`, `tests/database/db-roles-script…` |
+| Phase 5: PostgreSQL's own guarantees (the snapshot guard, the cutover to the millisecond, immutability and its maintenance declaration, the column-level privilege, DST and midnight zones, the audit address) | `tests/database/attendance-snapshot-integrity…`, `tests/database/db-roles-script…` |
 
 ## Endpoints
 
@@ -1153,42 +1178,53 @@ All routes except the public ones below require `Authorization: Bearer <token>`.
 | POST | /api/auth/logout | any | Revokes **all** tokens of the user (204) |
 | POST | /api/auth/forgot-password | public | Sends a reset link; always answers 202, whether or not the e-mail exists |
 | POST | /api/auth/reset-password | public | Sets a new password with the token of the link; revokes all tokens |
-| POST | /api/users | SUPER_ADMIN, ADMIN | Create user (an ADMIN only by a SUPER_ADMIN, who names `organizationId`) |
-| GET | /api/users | SUPER_ADMIN (all or `organizationId`), ADMIN (own Organization), MANAGER (own tree) | List, filters: `orgUnitId, role, isActive, search, organizationId (SUPER_ADMIN), page, limit` |
-| GET | /api/users/:id | self, MANAGER (own tree), ADMIN (own Organization), SUPER_ADMIN | Get one |
-| PATCH | /api/users/:id | SUPER_ADMIN, ADMIN (accounts they manage), self (name, password) | Update |
-| DELETE | /api/users/:id | SUPER_ADMIN, ADMIN (accounts they manage) | Deactivate (soft delete) |
-| POST | /api/org-units | SUPER_ADMIN, ADMIN | Create unit (`parentId` optional; a SUPER_ADMIN names `organizationId` for a root unit) |
-| GET | /api/org-units/tree | any (scoped) | Nested tree |
-| GET | /api/org-units/:id | any (scoped) | One unit with counts |
-| PATCH | /api/org-units/:id | SUPER_ADMIN, ADMIN (own Organization) | Rename or move |
+| POST | /api/users | SUPER_ADMIN (ADMIN accounts only, names `organizationId`), ADMIN (MANAGER and EMPLOYEE accounts of their Organization) | Create user |
+| GET | /api/users | SUPER_ADMIN (the ADMIN accounts only; may narrow by `organizationId`), ADMIN (own Organization), MANAGER (own tree, plus the other managers' account information) | List, filters: `orgUnitId, role, isActive, search, organizationId (SUPER_ADMIN), page, limit` |
+| GET | /api/users/:id | self, MANAGER (own tree, or another manager's account information), ADMIN (own Organization), SUPER_ADMIN (an ADMIN or SUPER_ADMIN account only) | Get one |
+| PATCH | /api/users/:id | SUPER_ADMIN (ADMIN accounts), ADMIN (MANAGER and EMPLOYEE accounts), MANAGER (`{ isActive }` only, an EMPLOYEE of their subtree), self (name, password) | Update |
+| DELETE | /api/users/:id | SUPER_ADMIN (ADMIN accounts), ADMIN (MANAGER and EMPLOYEE accounts) | Deactivate (soft delete) |
+| POST | /api/org-units | ADMIN (Phase 10: no longer SUPER_ADMIN) | Create unit (`parentId` optional; the first unit of an Organization in setup must be a root unit and completes the setup) |
+| GET | /api/org-units/tree | ADMIN, MANAGER, EMPLOYEE (scoped; SUPER_ADMIN 403) | Nested tree |
+| GET | /api/org-units/:id | ADMIN, MANAGER, EMPLOYEE (scoped; SUPER_ADMIN 403) | One unit with counts |
+| PATCH | /api/org-units/:id | ADMIN (own Organization) | Rename or move |
 | DELETE | /api/org-units/:id | ADMIN | **Deactivate** an empty unit (204). The row is never deleted; to the API the unit is gone (see [Organizational units are deactivated](#organizational-units-are-deactivated-never-deleted)) |
-| GET | /api/org-units/:id/managers | SUPER_ADMIN, ADMIN, MANAGER (own subtree) | The managers of a unit (Phase 3, see [Units, managers and the manager assignment history](#units-managers-and-the-manager-assignment-history-phase-3)) |
-| PUT | /api/managers/:id/assignment | SUPER_ADMIN, ADMIN | Assign a manager to a unit, `{ orgUnitId, reason? }`; one history row and one audit row for a real change, none for a no-op |
-| GET | /api/managers/:id/assignments | SUPER_ADMIN, ADMIN | The manager's assignment history, newest first (`page`, `limit`) |
-| POST | /api/users/:id/transfer | SUPER_ADMIN, ADMIN | Transfer an EMPLOYEE to another active unit of their Organization, `{ orgUnitId, reason? }` (Phase 4, see [Employee transfers](#employee-transfers-and-the-employee-unit-history-phase-4)); one history row and one audit row for a real change, none for a no-op |
-| GET | /api/users/:id/transfers | SUPER_ADMIN, ADMIN, EMPLOYEE (own) | The employee's transfer history, newest first (`page`, `limit`) |
-| POST | /api/organizations | SUPER_ADMIN | Create an Organization **with its first unit and its first ADMIN** (`{ name, unitName, admin: { name, email, password } }`) |
-| GET | /api/organizations, /api/organizations/:id | SUPER_ADMIN | List (`isActive`, `search`, `page`, `limit`), read |
-| PATCH | /api/organizations/:id | SUPER_ADMIN | Rename, deactivate or re-activate (`{ name, isActive }`; re-activation needs an active unit) |
+| GET | /api/org-units/:id/managers | ADMIN, MANAGER (own subtree) | The managers of a unit (Phase 3, see [Units, managers and the manager assignment history](#units-managers-and-the-manager-assignment-history-phase-3)) |
+| PUT | /api/managers/:id/assignment | ADMIN | Assign a manager to a unit, `{ orgUnitId, reason? }`; one history row and one audit row for a real change, none for a no-op |
+| GET | /api/managers/:id/assignments | ADMIN | The manager's assignment history, newest first (`page`, `limit`) |
+| POST | /api/users/:id/transfer | ADMIN | Transfer an EMPLOYEE to another active unit of their Organization, `{ orgUnitId, reason? }` (Phase 4, see [Employee transfers](#employee-transfers-and-the-employee-unit-history-phase-4)); one history row and one audit row for a real change, none for a no-op |
+| GET | /api/users/:id/transfers | ADMIN, EMPLOYEE (own) | The employee's transfer history, newest first (`page`, `limit`) |
+| POST | /api/organizations | SUPER_ADMIN | Create an Organization **in setup, with its first ADMIN and no unit** (`{ name, admin: { name, email, password } }`; `unitName` is a 400; see [Onboarding](#onboarding-phase-10)) |
+| GET | /api/organizations, /api/organizations/:id | SUPER_ADMIN | List (`isActive`, `setupComplete`, `search`, `page`, `limit`), read (with `setupCompletedAt`, `setupComplete`) |
+| PATCH | /api/organizations/:id | SUPER_ADMIN | Rename, deactivate or re-activate (`{ name, isActive }`; re-activation needs an active unit once the setup is complete) |
 | DELETE | /api/organizations/:id | SUPER_ADMIN | Deactivate (never deleted): its people lose access, nothing is touched |
-| POST | /api/attendance/check-in | MANAGER, EMPLOYEE | Start a work session, recorded with the employee's Organization, unit and zone (SUPER_ADMIN and ADMIN: 403; see [Phase 5](#attendance-rules-historical-snapshots-and-audit-integrity-phase-5)) |
-| POST | /api/attendance/check-out | MANAGER, EMPLOYEE | End the open session (SUPER_ADMIN and ADMIN: 403) |
-| GET | /api/attendance/me | any | Own records, filters `from, to` (YYYY-MM-DD) |
-| GET | /api/attendance | SUPER_ADMIN (all or `organizationId`), ADMIN (own Organization), MANAGER (own tree) | Team records, filters `from, to, userId, organizationId (SUPER_ADMIN)` |
-| PATCH | /api/attendance/:id | SUPER_ADMIN, ADMIN (own Organization) | Correct a session's check-out, with a mandatory reason (audited); contract in [Phase 5](#correction-patch-apiattendanceid) |
+| GET, POST | /api/subscription-plans | SUPER_ADMIN | List the plans; create one with its modules (a plan is fixed afterwards) (Phase 10, see [Subscriptions and optional modules](#subscriptions-and-optional-modules-phase-10)) |
+| GET, PUT | /api/organizations/:id/subscription | SUPER_ADMIN | An Organization's plan; set it (`{ planId }` or `null`); activates nothing |
+| GET | /api/organizations/:id/modules | SUPER_ADMIN | Each optional module: entitled by plan, active exception, enabled, effective |
+| PUT | /api/organizations/:id/modules/:code | SUPER_ADMIN | Activate or deactivate a module `{ isEnabled }` |
+| POST, DELETE | /api/organizations/:id/modules/:code/exception | SUPER_ADMIN | Grant / revoke an exception `{ reason }` (entitles, never activates) |
+| POST | /api/attendance/check-in | MANAGER, EMPLOYEE | Start a work session, recorded with the employee's Organization, unit and zone (SUPER_ADMIN and ADMIN: 403; `403 MODULE_NOT_AVAILABLE` without the module; see [Phase 5](#attendance-rules-historical-snapshots-and-audit-integrity-phase-5)) |
+| POST | /api/attendance/check-out | MANAGER, EMPLOYEE | End the open session; an accidental one (<= the threshold) is voided, the answer says `voided` (SUPER_ADMIN and ADMIN: 403) |
+| GET | /api/attendance/me | MANAGER, EMPLOYEE (SUPER_ADMIN and ADMIN: 403) | Own records, filters `from, to` (YYYY-MM-DD), `includeVoided` (EMPLOYEE only) |
+| GET | /api/attendance | ADMIN (own Organization; `includeVoided`), MANAGER (own sessions and their EMPLOYEES' in their subtree); SUPER_ADMIN 403 | Team records, filters `from, to, userId` (`organizationId` must equal your own) |
+| PATCH | /api/attendance/:id | ADMIN (own Organization) | Correct a session's check-out, with a mandatory reason (audited); never a voided session; contract in [Phase 5](#correction-patch-apiattendanceid) |
+
+While an Organization is in setup every route except `GET /api/auth/me`, `POST /api/auth/logout`, `PATCH /api/users/<own id>`, `GET /api/org-units/tree` and `POST /api/org-units` answers `403 ORGANIZATION_SETUP_REQUIRED`.
 
 ## Database design
 
 - `Organization` -> its `OrgUnit`s and `User`s; `User` -> optional `OrgUnit`; `OrgUnit` -> optional parent (self relation);
   `Attendance` -> `User`. Every `OrgUnit` has an `organizationId` (NOT NULL); a user has one unless they are a `SUPER_ADMIN`.
+- **Phase 10 additions.** `Organization.setupCompletedAt` (NULL = being set up; defaults to the moment of the insert; backfilled with `createdAt`); six tables for subscriptions and modules:
+  `Module`, `SubscriptionPlan`, `PlanModule` (plan <-> module), `OrganizationSubscription` (one row per Organization, `planId` nullable), `OrganizationModule` (`isEnabled`, unique per Organization and module),
+  `OrganizationModuleException` (a row per grant, `revokedAt` once); `Attendance.voidedAt` and `voidReason`; `SystemConfiguration.accidentalCheckoutSeconds`. Details in
+  [docs/PHASE-10-AUTHORIZATION-AND-DATABASE.md](docs/PHASE-10-AUTHORIZATION-AND-DATABASE.md).
   Composite foreign keys `(parentId, organizationId)` and `(orgUnitId, organizationId)` make it impossible to nest a unit under
   a unit of another Organization or to put a user in a unit of another Organization, whatever the application does.
 - Role rules, enforced by the CHECK `User_role_organization_unit_check`: `SUPER_ADMIN` has no Organization and no unit; `ADMIN` has
   an Organization and no unit; an active `MANAGER` or `EMPLOYEE` has an Organization and a unit. (An inactive legacy
-  `MANAGER`/`EMPLOYEE` without a unit is still valid.) `Organization.isActive` and `OrgUnit.isActive` exist; nothing reads them yet.
-- **Every Organization has at least one unit row**, and **an ACTIVE Organization has at least one ACTIVE unit**: deferred constraint
-  triggers check both at commit. Creating an Organization and its first unit in one transaction works; deleting, deactivating or
+  `MANAGER`/`EMPLOYEE` without a unit is still valid.) `Organization.isActive` and `OrgUnit.isActive` are read by authentication and by every unit operation.
+- **Since Phase 10 every Organization whose setup is complete has at least one unit row**, and **an ACTIVE one has at least one ACTIVE unit**: deferred constraint
+  triggers check both at commit. An Organization still being set up (`setupCompletedAt` NULL) has no unit yet; completing the setup needs an active one. Creating an Organization and its first unit in one transaction works (for an operational one); deleting, deactivating or
   moving the last (active) unit fails, also under concurrency (the triggers lock the Organization row first). An inactive
   Organization may have no active unit (deactivating it does not touch its units), and it can be **re-activated only while it has an
   active unit**. Deactivating a unit does not transfer its employees: an ACTIVE employee is moved first by an explicit user update (a transfer with history is an operation of a later phase), and former employees keep their link.
@@ -1202,16 +1238,18 @@ All routes except the public ones below require `Authorization: Bearer <token>`.
   over ACTIVE units only: the name of a deactivated unit is free.
 - All relations use `onDelete: Restrict`, so the database itself refuses to delete units with children or users,
   and users with attendance history. Users and units are deactivated, not deleted (the application role cannot delete a unit).
-- Raw SQL added to the migration:
+- Raw SQL that `schema.prisma` cannot describe (it exists only in the database, and in `prisma/schema.sql`):
   - `UNIQUE INDEX ... ON "Attendance"("userId") WHERE "checkOutAt" IS NULL` -> only one open check-in per user,
     even under concurrent requests.
-  - `UNIQUE INDEX "Attendance_one_session_per_workdate" ON "Attendance"("userId", "workDate") WHERE NOT "legacyMultiSessionExempt"`
-    -> one session per user per work date for every new row; the old duplicates are exempt, not deleted.
+  - `UNIQUE INDEX "Attendance_one_session_per_workdate" ON "Attendance"("userId", "workDate") WHERE NOT "legacyMultiSessionExempt" AND "voidedAt" IS NULL`
+    -> one **non-voided** session per user per work date for every new row; the old duplicates are exempt, not deleted. With
+    `UNIQUE INDEX "Attendance_one_void_per_workdate" ON "Attendance"("userId", "workDate") WHERE "voidedAt" IS NOT NULL` (at most one voided session per user and day) it makes one accidental retry possible and no more.
+  - `UNIQUE INDEX "OrganizationModuleException_one_active"` (one non-revoked exception per Organization and module).
   - `CHECK ("checkOutAt" IS NULL OR "checkOutAt" >= "checkInAt")`, and `CHECK` that an auto-closed session has a check-out.
   - The case-insensitive organization-unit name indexes, the `pg_trgm` GIN indexes for the user search, the append-only
     trigger of `AuditLog`, the SQL function `hr_work_date`, the composite same-organization foreign keys, the role/organization
-    CHECK, the "an Organization keeps a unit" constraint triggers and the attendance legacy-exemption guard. Prisma cannot
-    describe these; `schema.prisma` has comments pointing to the migrations.
+    CHECK, the "an Organization keeps a unit" constraint triggers and the attendance legacy-exemption guard (and, since Phase 10, the onboarding, module and void
+    triggers and functions). Prisma cannot describe these; `schema.prisma` has comments at its end listing them.
 - Indexes added for the real queries: `Attendance(userId, workDate)`, `Attendance(userId, checkInAt DESC)`,
   `Attendance(checkInAt DESC)`, `User(createdAt DESC)`, `AuditLog(requestId)`, and trigram indexes on `User(name)` and
   `User(email)` for the `search` filter (`ILIKE '%…%'`).
@@ -1227,14 +1265,14 @@ All routes except the public ones below require `Authorization: Bearer <token>`.
 ## Edge cases handled
 
 - **Users:** an `ADMIN` has no unit and an active `MANAGER` or `EMPLOYEE` has one: anything else is a 400 `INVALID_ORG_UNIT`
-  (also for a unit of another Organization). A role change that crosses that line names the unit in the same request (promote to
-  `ADMIN` with `orgUnitId: null`; demote with the new unit). An inactive legacy account without a unit can be edited, but not
-  re-activated until it has a unit. A new user belongs to the Organization of their unit (an `ADMIN`, to the installation's).
-  Duplicate email (409), unknown org unit (400), non-admins cannot change role, email, status or unit,
+  (also for a unit of another Organization). A role change that crosses that line names the unit in the same request (demote with the new unit; *since Phase 10 nobody promotes
+  to or from `ADMIN` through the API*: an ADMIN moves people between MANAGER and EMPLOYEE only, a SUPER_ADMIN changes no role). An inactive legacy account without a unit can be edited, but not
+  re-activated until it has a unit. A new user belongs to the Organization of their unit (an `ADMIN`, to the Organization the SUPER_ADMIN names).
+  Duplicate email (409), unknown org unit (400), non-admins cannot change role, email, status or unit (a manager's `{ isActive }` for an employee of their subtree is the one exception),
   admin cannot change own role or deactivate self, the last active admin cannot be removed (409 `LAST_ADMIN`, race-safe),
   changing own password requires the current one, inactive users cannot log in and their tokens stop working, and a
   role change, a password change or a deactivation revokes the user's tokens at once.
-- **Org units:** a unit belongs to the Organization of its parent (a root, to the installation's); moving a unit under a unit of
+- **Org units:** a unit belongs to the Organization of its parent (a root, to the ADMIN's own); moving a unit under a unit of
   another Organization is a 400 `INVALID_HIERARCHY`; deleting the last unit of an Organization, or the last **active** unit of an
   active Organization, is a 409 `LAST_ORG_UNIT`.
   No self-parent, no cycles (recursive CTE over the subtree, serialized by an advisory lock so concurrent
@@ -1275,6 +1313,15 @@ password hashes never selected in responses, internal errors never leaked (singl
   check-in on the same work date is a 409 (Phase 1). The frontend and the Postman collection do not use the new rules except the folder
   "6. Organizations and SUPER_ADMIN", which was added (reviewed against the new rules but not run here: there is no Newman in this environment); the
   85 earlier requests were left unchanged - none of them checks in as an ADMIN, and the two that send `role: ADMIN` expect 403.
+- **API compatibility notes (Phase 10).** Behaviour that changed on purpose: a SUPER_ADMIN is a platform identity and gets `403` (or `404` for an operational account) on the units, the unit tree, managers, transfers, the
+  employee and manager lists, every attendance route and the corrections, and can no longer create a MANAGER or an EMPLOYEE; `POST /api/organizations` takes no `unitName` and creates no unit, and the Organization is
+  *in setup* until its ADMIN creates the first root unit (everything else is `403 ORGANIZATION_SETUP_REQUIRED` meanwhile); `POST /api/org-units` and `GET /api/org-units/tree` no longer take or accept `organizationId`;
+  `GET /api/attendance/me` is `403` for an ADMIN and a SUPER_ADMIN; a manager's team attendance no longer contains other managers' sessions; a manager sees every other manager's account information and may activate or deactivate
+  the employees of their subtree; every attendance route is `403 MODULE_NOT_AVAILABLE` for an Organization without the module; the check-out response has `voided`. **The frontend and the Postman collection were not
+  updated**: the SUPER_ADMIN screens that list units or employees, and the "first unit" field of the organization dialog, will fail against this backend and need a follow-up.
+- **A NUL byte in a text field still answers `500`** (PostgreSQL text cannot hold it): a Phase 7 finding of severity Low, unchanged; the tests that describe the right behaviour (`400`) are marked `todo`.
+- **Open decisions of Phase 10** (no temporary-password generation for ADMIN recovery, the readings I1 to I6, the 1 to 60 second range of the threshold, the shape of the ADMIN-management API) are listed with the one-line change
+  that would flip each in [docs/PHASE-10-AUTHORIZATION-AND-DATABASE.md](docs/PHASE-10-AUTHORIZATION-AND-DATABASE.md#open-decisions).
 - **A SUPER_ADMIN account is made only by the bootstrap script.** The approved creation rules name ADMIN, MANAGER and EMPLOYEE for a
   SUPER_ADMIN to create, so the API creates no second SUPER_ADMIN and moves nobody to or from the role; a second one is made by running the
   bootstrap's own procedure on a database where none exists, or by an operator in SQL. A SUPER_ADMIN can reset the password of another

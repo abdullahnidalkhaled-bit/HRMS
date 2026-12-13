@@ -15,19 +15,29 @@ enum Role {
   EMPLOYEE // one Organization, one unit.
 }
 
-// One independent company. Organizations are deactivated, never deleted (isActive). Every Organization must contain at least
-// one OrgUnit, and an ACTIVE Organization at least one ACTIVE OrgUnit: deferred constraint triggers enforce it (see the "Raw SQL"
-// notes at the end of this file). An inactive Organization may have no active unit and can be re-activated only if it has one.
+// One independent company. Organizations are deactivated, never deleted (isActive). Once its setup is complete (setupCompletedAt), an
+// Organization must contain at least one OrgUnit, and an ACTIVE one at least one ACTIVE OrgUnit: deferred constraint triggers enforce
+// it (see the "Raw SQL" notes at the end of this file). An inactive Organization may have no active unit and can be re-activated only
+// if it has one.
 model Organization {
   id          String       @id @default(uuid())
   name        String
   isActive    Boolean      @default(true)
+  // NULL while the Organization is being SET UP: SUPER_ADMIN created it and its first ADMIN, who changes the initial password and creates the first
+  // (root) unit; that completes the setup, and only then does anything else work. Set once, never changed or cleared (trigger
+  // "Organization_setup_is_one_way"), and only when an active unit exists. POST /api/organizations is the ONLY writer of NULL: the DATABASE default is
+  // the moment of the insert, so a writer that does not know the column makes an operational organization, which must have its unit at once,
+  // exactly as before. Every Organization that existed before this column was backfilled with its createdAt.
+  setupCompletedAt DateTime? @default(now())
   orgUnits    OrgUnit[]
   users       User[]
   attendances Attendance[]
   auditLogs   AuditLog[]
   managerAssignments ManagerAssignmentHistory[]
   employeeTransfers  EmployeeUnitHistory[]
+  subscription       OrganizationSubscription?
+  modules            OrganizationModule[]
+  moduleExceptions   OrganizationModuleException[]
   createdAt   DateTime     @default(now())
   updatedAt   DateTime     @updatedAt
 }
@@ -87,6 +97,9 @@ model User {
   assignmentsMade     ManagerAssignmentHistory[] @relation("ManagerAssignmentActor")
   unitHistory         EmployeeUnitHistory[]      @relation("EmployeeTransferEmployee")
   transfersMade       EmployeeUnitHistory[]      @relation("EmployeeTransferActor")
+  // The module exceptions this user (a SUPER_ADMIN) granted and revoked.
+  moduleExceptionsGranted OrganizationModuleException[] @relation("ModuleExceptionGrantedBy")
+  moduleExceptionsRevoked OrganizationModuleException[] @relation("ModuleExceptionRevokedBy")
   // Raised by every security-sensitive change (password change or reset, role change, deactivation, logout).
   // A token carries the version it was issued with, so raising it revokes every older token at once.
   tokenVersion        Int                  @default(0)
@@ -127,9 +140,15 @@ model Attendance {
   // True ONLY for historical extra sessions of a user and work date that existed before the one-session-per-work-date rule.
   // Never set by the application: a trigger refuses it on new rows and on changes.
   legacyMultiSessionExempt Boolean       @default(false)
-  // "Attendance_one_open_per_user" (unique, partial: only open sessions) is created by SQL in the init migration, and
-  // "Attendance_one_session_per_workdate" (unique ("userId", "workDate"), partial: NOT legacyMultiSessionExempt) by the last Phase 1
-  // migration. Prisma cannot express partial indexes, so they are NOT listed here (they exist only in the migration SQL).
+  // The ACCIDENTAL CHECK-OUT. A session that its employee closed within "SystemConfiguration.accidentalCheckoutSeconds" (inclusive, to the millisecond) is VOIDED by
+  // that very check-out: the row stays as an audit record and is excluded from every ordinary list and calculation. voidReason is the code ACCIDENTAL_CHECK_OUT.
+  // A user has at most one voided session per work date (so one retry); a second short session is an ordinary closed one. A voided session never changes
+  // and is never deleted, and a session is never CREATED voided (trigger "Attendance_void_guard" on INSERT, UPDATE and DELETE, which also refuses a void that is not an accidental check-out).
+  voidedAt                 DateTime?
+  voidReason               String?
+  // "Attendance_one_open_per_user" (unique, partial: only open sessions), "Attendance_one_session_per_workdate" (unique ("userId", "workDate"), partial: NOT
+  // legacyMultiSessionExempt AND NOT voided) and "Attendance_one_void_per_workdate" (unique ("userId", "workDate"), partial: voided) are created by SQL.
+  // Prisma cannot express partial indexes, so they are NOT listed here.
 
   @@index([userId, workDate]) // date-range filters of one employee
   @@index([userId, checkInAt(sort: Desc)]) // GET /api/attendance/me: one employee, newest first
@@ -248,10 +267,105 @@ model SystemConfiguration {
   // From this moment (the migration that introduced it, Phase 5) every NEW attendance session must carry the unit of its employee; an older one may have none, and never gets
   // one invented. Changed only by a privileged role, on purpose.
   attendanceSnapshotsSince DateTime
+  // The accidental check-out threshold, in seconds (a session closed within it, inclusive, is voided). 1 to 60 (CHECK); changed only by the migration role.
+  accidentalCheckoutSeconds Int @default(10)
   updatedAt        DateTime @default(now())
 }
 
-// ---- Raw SQL that Prisma cannot express (it exists ONLY in prisma/migrations; never edit an applied migration) -----------------
+// ---- Subscriptions and optional modules ----------------------------------------------------------------------------------------------------------
+// Three SEPARATE facts decide whether an Organization can use an OPTIONAL module (today only ATTENDANCE; the core capabilities - accounts, organization
+// units, manager assignments - are always available and have no row): the plan ENTITLES it (PlanModule) or an exception does (OrganizationModuleException),
+// and a SUPER_ADMIN has ACTIVATED it (OrganizationModule). Assigning a plan activates nothing; an exception entitles without activating. The SQL function
+// "organization_module_effective" is the one definition of "available". No expiry, no renewal. Nothing here is ever deleted.
+model Module {
+  id          String   @id @default(uuid())
+  code        String   @unique // e.g. ATTENDANCE (CHECK: upper case, digits, underscore)
+  name        String
+  description String?
+  planModules PlanModule[]
+  organizationModules OrganizationModule[]
+  exceptions  OrganizationModuleException[]
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+}
+
+model SubscriptionPlan {
+  id          String   @id @default(uuid())
+  code        String   @unique
+  name        String
+  description String?
+  modules     PlanModule[]
+  subscriptions OrganizationSubscription[]
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+}
+
+// The optional modules a plan includes. A plan's composition is fixed when it is created (the application role can only SELECT and INSERT here).
+model PlanModule {
+  planId    String
+  plan      SubscriptionPlan @relation(fields: [planId], references: [id], onDelete: Restrict)
+  moduleId  String
+  module    Module           @relation(fields: [moduleId], references: [id], onDelete: Restrict)
+  createdAt DateTime         @default(now())
+
+  @@id([planId, moduleId])
+  @@index([moduleId])
+}
+
+// The plan of an Organization: at most one row per Organization; planId NULL = no plan. The Organizations that existed before subscriptions were put on LEGACY_FULL.
+model OrganizationSubscription {
+  id             String            @id @default(uuid())
+  organizationId String            @unique
+  organization   Organization      @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  planId         String?
+  plan           SubscriptionPlan? @relation(fields: [planId], references: [id], onDelete: Restrict)
+  createdAt      DateTime          @default(now())
+  updatedAt      DateTime          @updatedAt
+
+  @@index([planId])
+}
+
+// Whether an Organization has ACTIVATED a module. Only a SUPER_ADMIN changes it; it is KEPT when the plan stops including the module.
+model OrganizationModule {
+  id             String       @id @default(uuid())
+  organizationId String
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  moduleId       String
+  module         Module       @relation(fields: [moduleId], references: [id], onDelete: Restrict)
+  isEnabled      Boolean      @default(false)
+  createdAt      DateTime     @default(now())
+  updatedAt      DateTime     @updatedAt
+
+  @@unique([organizationId, moduleId])
+  @@index([moduleId])
+}
+
+// An explicit exception: the Organization is ENTITLED to a module that its plan does not include (it activates nothing). Each grant is a row that is never
+// deleted; revoking sets revokedAt, revokedById and revokeReason ONCE and changes nothing else (trigger "OrganizationModuleException_guard"). At most one
+// ACTIVE (not revoked) exception per Organization and module: the partial unique index "OrganizationModuleException_one_active" (raw SQL).
+model OrganizationModuleException {
+  id             String       @id @default(uuid())
+  organizationId String
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  moduleId       String
+  module         Module       @relation(fields: [moduleId], references: [id], onDelete: Restrict)
+  reason         String
+  grantedById    String?
+  grantedBy      User?        @relation("ModuleExceptionGrantedBy", fields: [grantedById], references: [id], onDelete: Restrict)
+  createdAt      DateTime     @default(now())
+  revokedAt      DateTime?
+  revokedById    String?
+  revokedBy      User?        @relation("ModuleExceptionRevokedBy", fields: [revokedById], references: [id], onDelete: Restrict)
+  revokeReason   String?
+
+  @@index([organizationId, moduleId])
+  @@index([moduleId])
+  @@index([grantedById])
+  @@index([revokedById])
+}
+
+// ---- Raw SQL that Prisma cannot express (it exists ONLY in the PostgreSQL database; prisma/schema.sql is a snapshot of it) -----
+// The names of the migrations in the list below are those of the history that was retired; the objects are all live in the database.
 //
 //   init                                  "Attendance_one_open_per_user"            unique, partial: one open session per user
 //                                         "Attendance_checkout_after_checkin"       CHECK
@@ -310,6 +424,23 @@ model SystemConfiguration {
 //   attendance_runtime_privileges         the application role's UPDATE on "Attendance" is column-level (checkOutAt, autoClosed, correctedAt)
 //   audit_log_ip_address                  "AuditLog_ipAddress_check"                CHECK: an address is at most 45 characters
 //   (the partial unique indexes "Attendance_one_open_per_user" and "Attendance_one_session_per_workdate" are Phase 1's)
+//   Phase 10 (onboarding, modules, accidental check-out):
+//   organization_setup                    "Organization"."setupCompletedAt"; the four functions behind "Organization_requires_unit", "OrgUnit_organization_keeps_unit",
+//                                         "Organization_requires_unit_active", "OrgUnit_organization_keeps_unit_active" now protect only an Organization whose setup is complete
+//                                         "Organization_setup_is_one_way"        trigger: a completed setup never changes or reverts
+//                                         "Organization_setup_requires_active_unit"  deferred constraint trigger: completing the setup needs an ACTIVE unit
+//                                         "User_member_requires_operational_organization"  trigger: no MANAGER or EMPLOYEE in an Organization that is being set up
+//   subscriptions_and_modules             "Module_code_format_check", "SubscriptionPlan_code_format_check", "OrganizationModuleException_reason_check",
+//                                         "OrganizationModuleException_revocation_check"   CHECKs
+//                                         "OrganizationModuleException_one_active"  unique, partial: one non-revoked exception per Organization and module
+//                                         "OrganizationModuleException_guard"    trigger: never deleted; revoked once, nothing else changes
+//                                         "organization_module_effective"(org, code)  SQL function: ACTIVATED and (in the plan or excepted)
+//                                         "Attendance_new_session_module_enabled"  trigger: a NEW session needs the ATTENDANCE module
+//   attendance_accidental_checkout        "Attendance_one_session_per_workdate" now also excludes voided sessions; "Attendance_one_void_per_workdate" unique, partial: one voided
+//                                         session per user and work date; "Attendance_void_columns_together", "Attendance_void_reason_check",
+//                                         "Attendance_void_is_a_plain_closed_session", "SystemConfiguration_accidental_checkout_range"   CHECKs
+//                                         "Attendance_void_guard"                trigger (INSERT, UPDATE, DELETE): a session is never created voided; a voided session is immutable and permanent; a void is only the check-out of an open session
+//                                                                                 that was accidentally short (<= the threshold, to the millisecond)
 //
 // `prisma migrate diff` against this schema therefore lists these objects as "to be dropped": that output is expected and must
-// never be turned into a migration (see README, "Database migrations").
+// never be turned into a change to the database (see README, "Database").

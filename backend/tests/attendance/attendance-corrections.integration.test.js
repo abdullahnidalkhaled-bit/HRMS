@@ -111,17 +111,15 @@ describe("attendance correction", () => {
   });
 
   describe("who may correct", () => {
-    test("a SUPER_ADMIN corrects in any Organization; an ADMIN in their own only; a MANAGER and an EMPLOYEE never - not even their own session, not even a session of their own unit", async () => {
+    test("an ADMIN corrects in their own Organization only; a SUPER_ADMIN (a platform identity: Phase 10), a MANAGER and an EMPLOYEE never - not even their own session, not even a session of their own unit", async () => {
       const mine = await h.seedSession(w.employee, { checkedInHoursAgo: 8, workedHours: 2 });
       const theirs = await h.seedSession(o.employee, { checkedInHoursAgo: 8, workedHours: 2 });
       const ownManager = await h.seedSession(w.manager, { checkedInHoursAgo: 8, workedHours: 2 });
       const body = (session) => ({ checkOutAt: at(session, 4), reason: "A reasoned correction" });
-      assert.equal((await correct(w.superAdmin, theirs, body(theirs))).status, 200, "any Organization");
-      assert.equal((await correct(w.superAdmin, mine, body(mine))).status, 200);
       assert.equal((await correct(w.admin, mine, { ...body(mine), checkOutAt: at(mine, 5) })).status, 200, "their own Organization");
       assert.equal((await correct(o.admin, theirs, { ...body(theirs), checkOutAt: at(theirs, 5) })).status, 200, "the other Organization's ADMIN, theirs");
       const before = await fingerprint();
-      for (const [actor, session] of [[w.manager, mine], [w.manager, ownManager], [w.employee, mine], [w.employee, ownManager], [w.outsiderManager, mine], [null, mine]]) {
+      for (const [actor, session] of [[w.superAdmin, mine], [w.superAdmin, theirs], [w.manager, mine], [w.manager, ownManager], [w.employee, mine], [w.employee, ownManager], [w.outsiderManager, mine], [null, mine]]) {
         assert.equal((await correct(actor, session, body(session))).status, actor ? 403 : 401, `${actor?.role ?? "anonymous"}`);
       }
       assert.equal(await fingerprint(), before, "nothing changed");
@@ -130,18 +128,18 @@ describe("attendance correction", () => {
   });
 
   describe("the policy is the service's own rule, not only the route's", () => {
-    test("THE SERVICE refuses a non-administrator who gets past the route (403 NOT_AN_ADMINISTRATOR, audited), and a cross-Organization ADMIN (404, audited): nothing changes", async () => {
+    test("THE SERVICE refuses a non-administrator - and the platform identity - who gets past the route (403 NOT_AN_ORGANIZATION_ADMIN, audited), and a cross-Organization ADMIN (404, audited): nothing changes", async () => {
       const session = await h.seedSession(w.employee, { checkedInHoursAgo: 8, workedHours: 2 });
       const foreign = await h.seedSession(o.employee, { checkedInHoursAgo: 8, workedHours: 2 });
       const before = await h.ctx.prisma.attendance.findMany({ orderBy: { id: "asc" } });
       const asActor = (user) => ({ id: user.id, role: user.role, organizationId: user.organizationId ?? null, orgUnitId: user.orgUnitId ?? null });
-      for (const actor of [w.manager, w.employee]) {
+      for (const actor of [w.manager, w.employee, w.superAdmin]) {
         await assert.rejects(service.correctAttendance(asActor(actor), session.id, { checkOutAt: new Date(session.checkInAt.getTime() + 4 * h.HOUR), reason: "Past the route" }), (err) => err.status === 403 && err.code === "FORBIDDEN");
       }
       await assert.rejects(service.correctAttendance(asActor(w.admin), foreign.id, { checkOutAt: new Date(foreign.checkInAt.getTime() + 4 * h.HOUR), reason: "Another Organization" }), (err) => err.status === 404);
       assert.deepEqual(await h.ctx.prisma.attendance.findMany({ orderBy: { id: "asc" } }), before);
       const denied = await h.ctx.prisma.auditLog.findMany({ where: { action: "ATTENDANCE_CORRECTION_DENIED" } });
-      assert.deepEqual(denied.map((r) => [r.actorId, r.reason]).sort(), [[w.manager.id, "NOT_AN_ADMINISTRATOR"], [w.employee.id, "NOT_AN_ADMINISTRATOR"], [w.admin.id, "CROSS_ORGANIZATION"]].sort());
+      assert.deepEqual(denied.map((r) => [r.actorId, r.reason]).sort(), [[w.manager.id, "NOT_AN_ORGANIZATION_ADMIN"], [w.employee.id, "NOT_AN_ORGANIZATION_ADMIN"], [w.superAdmin.id, "NOT_AN_ORGANIZATION_ADMIN"], [w.admin.id, "CROSS_ORGANIZATION"]].sort());
     });
   });
 
@@ -179,11 +177,12 @@ describe("attendance correction", () => {
 
   describe("concurrency", () => {
     test("two administrators correcting the SAME session at the same moment: the record never ends up as a mixture - each answer is 200 or a clean 409 CONFLICT - and every 200 has its audit row, chained", async () => {
+      const secondAdmin = await h.createUser("ADMIN"); // another ADMIN of the same Organization (the platform identity no longer corrects)
       for (let round = 0; round < 6; round += 1) {
         const session = await h.seedSession(await h.createUser("EMPLOYEE", w.units.sales.id), { checkedInHoursAgo: 10, workedHours: 2 });
         const [a, b] = await Promise.all([
           correct(w.admin, session, { checkOutAt: at(session, 5), reason: "First administrator" }),
-          correct(w.superAdmin, session, { checkOutAt: at(session, 6), reason: "Second administrator" }),
+          correct(secondAdmin, session, { checkOutAt: at(session, 6), reason: "Second administrator" }),
         ]);
         assert.ok([a.status, b.status].every((s) => [200, 409].includes(s)), JSON.stringify([a.body, b.body]));
         assert.ok([a.status, b.status].includes(200), "at least one wins");

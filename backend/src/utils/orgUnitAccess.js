@@ -22,13 +22,10 @@ async function loadOrgUnit(orgUnitId) {
   return unit;
 }
 
-// The unit a change would put an account in, seen by the actor. A unit of ANOTHER Organization does not exist for an ADMIN (the answer is
-// the one for an id that was never used, and the attempt is audited); a SUPER_ADMIN is told the real reason.
+// The unit a change would put an account in, seen by the actor. A unit of ANOTHER Organization does not exist for anybody (the answer is
+// the one for an id that was never used, and the attempt is audited).
 function unitForAccount(actor, unit, accountOrganizationId) {
   if (!unit || unit.organizationId === accountOrganizationId) return unit;
-  if (permissions.isSuperAdmin(actor)) {
-    throw new AppError(400, "INVALID_ORG_UNIT", "The unit belongs to another organization");
-  }
   throw permissions.deny(400, "INVALID_ORG_UNIT", "Organizational unit does not exist", "CROSS_ORGANIZATION");
 }
 

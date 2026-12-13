@@ -75,7 +75,8 @@ describe("hostile input", () => {
     test("an id, a unit, a role, an Organization or a flag that is not what it must be is a 400 - the value never reaches a query", async () => {
       const before = await state();
       for (const payload of PAYLOADS) {
-        for (const route of [
+        // Phase 10: the routes of an Organization's operations are reached by its ADMIN (a SUPER_ADMIN is refused by role before anything is read); the user list is also the platform's (ADMIN accounts)
+        const operations = [
           `/api/users?orgUnitId=${encode(payload)}`,
           `/api/users?organizationId=${encode(payload)}`,
           `/api/users?role=${encode(payload)}`,
@@ -87,14 +88,24 @@ describe("hostile input", () => {
           `/api/attendance?from=${encode(payload)}`,
           `/api/attendance?to=${encode(payload)}`,
           `/api/org-units/tree?organizationId=${encode(payload)}`,
-        ]) {
-          const res = await h.req(w.superAdmin, "get", route);
+        ];
+        for (const route of operations) {
+          const res = await h.req(w.admin, "get", route);
           assert.equal(res.status, 400, `${route}`);
           assert.equal(res.body.error.code, "VALIDATION_ERROR", route);
         }
-        for (const route of [`/api/users/${encode(payload)}`, `/api/org-units/${encode(payload)}`, `/api/organizations/${encode(payload)}`, `/api/users/${encode(payload)}/transfers`]) {
+        for (const route of operations.filter((r) => r.startsWith("/api/users?"))) {
           const res = await h.req(w.superAdmin, "get", route);
+          assert.equal(res.status, 400, `SUPER_ADMIN ${route}`);
+          assert.equal(res.body.error.code, "VALIDATION_ERROR", route);
+        }
+        for (const route of [`/api/users/${encode(payload)}`, `/api/org-units/${encode(payload)}`, `/api/users/${encode(payload)}/transfers`]) {
+          const res = await h.req(w.admin, "get", route);
           assert.ok([400, 404].includes(res.status), `${route} -> ${res.status}`);
+        }
+        for (const route of [`/api/users/${encode(payload)}`, `/api/organizations/${encode(payload)}`]) {
+          const res = await h.req(w.superAdmin, "get", route);
+          assert.ok([400, 404].includes(res.status), `SUPER_ADMIN ${route} -> ${res.status}`);
         }
       }
       await intact(before);
@@ -106,10 +117,17 @@ describe("hostile input", () => {
       const before = await tables();
       const org = await h.req(w.superAdmin, "post", "/api/organizations", {
         name: "O'Brien; DROP TABLE \"User\"; --",
-        unitName: "') OR 1=1 --",
         admin: { name: "Robert'); DROP TABLE \"Organization\";--", email: "bobby.tables@example.com", password: "Passw0rd-1" },
       });
       assert.equal(org.status, 201, JSON.stringify(org.body));
+      // the new organization's ADMIN makes its first unit (which completes the setup) with a hostile name
+      const session = await h.req(null, "post", "/api/auth/login", { email: "bobby.tables@example.com", password: "Passw0rd-1" });
+      assert.equal(session.status, 200);
+      assert.equal((await h.call(session.body.token, "patch", `/api/users/${org.body.admin.id}`, { password: "Passw0rd-2", currentPassword: "Passw0rd-1" })).status, 200);
+      const fresh = (await h.req(null, "post", "/api/auth/login", { email: "bobby.tables@example.com", password: "Passw0rd-2" })).body.token;
+      const first = await h.call(fresh, "post", "/api/org-units", { name: "') OR 1=1 --" });
+      assert.equal(first.status, 201, JSON.stringify(first.body));
+      assert.equal((await h.ctx.prisma.orgUnit.findFirst({ where: { name: "') OR 1=1 --" } })).organizationId, org.body.id);
       const user = await h.req(w.admin, "post", "/api/users", { name: "$1; SELECT pg_sleep(5)", email: "x@example.com", password: "Passw0rd-1", role: "EMPLOYEE", orgUnitId: w.units.sales.id });
       assert.equal(user.status, 201, JSON.stringify(user.body));
       const unit = await h.req(w.admin, "post", "/api/org-units", { name: "Sales'); TRUNCATE \"OrgUnit\" CASCADE; --", parentId: w.units.hq.id });

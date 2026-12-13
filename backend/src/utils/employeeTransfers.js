@@ -55,10 +55,10 @@ async function auditNewTransfer(tx, userId, previousLatestId) {
 }
 
 // A row as the API shows it. The unit names are the CURRENT names (a unit can be renamed, or deactivated, after the transfer: its id is what is historical).
-// To everybody but a SUPER_ADMIN the Organization stays hidden, as everywhere in this API.
-function presentTransfer(actor, row) {
-  const { organizationId, ...visible } = row;
-  return actor.role === "SUPER_ADMIN" ? { ...visible, organizationId } : visible;
+// The Organization stays hidden, as everywhere in this API: whoever reads this is of it (an ADMIN) or the employee themselves.
+function presentTransfer(_actor, row) {
+  const { organizationId: _organization, ...visible } = row;
+  return visible;
 }
 
 module.exports = { TRANSFER_SELECT, setTransferContext, latestTransfer, auditNewTransfer, presentTransfer };
