@@ -24,7 +24,13 @@ async function ensureInstallationOrganization(client = prisma) {
     const plan = await tx.subscriptionPlan.findUnique({ where: { code: "LEGACY_FULL" }, select: { id: true } });
     if (plan) {
       await tx.organizationSubscription.create({ data: { organizationId: organization.id, planId: plan.id } });
-      for (const module of await tx.module.findMany({ select: { id: true } })) {
+      // Only what the plan ENTITLES the Organization to (the database refuses the activation of anything else: trigger OrganizationModule_activation_requires_entitlement, so
+      // a catalog that gains another module must not break the first-run install).
+      const entitledModules = await tx.module.findMany({
+        where: { isActive: true, planModules: { some: { planId: plan.id, isActive: true } } },
+        select: { id: true },
+      });
+      for (const module of entitledModules) {
         await tx.organizationModule.create({ data: { organizationId: organization.id, moduleId: module.id, isEnabled: true, activatedAt: new Date() } });
       }
     }

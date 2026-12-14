@@ -88,14 +88,14 @@ describe("tokens at the edges", () => {
       }
     });
 
-    // PHASE 7 FINDING (Low, reported, NOT changed): PostgreSQL text cannot hold a NUL byte, so the lookup of a token whose sub contains one fails inside the database
-    // and the answer is the generic 500 instead of a 401. Only a token that is correctly SIGNED can get that far, i.e. one made with the signing secret: nothing a client can
-    // produce. The test records the real behaviour (and that it leaks nothing and changes nothing) so that a change to it is a visible decision.
-    test("KNOWN LIMIT: a SIGNED token whose sub holds a NUL byte is the generic 500 (not a 401); the answer leaks nothing and nothing changes", async () => {
+    // PHASE 7 FINDING (Low), FIXED in the security finalization: PostgreSQL text cannot hold a NUL byte, so the lookup of a token whose sub contains one used to fail inside the
+    // database and the answer was the generic 500 instead of a 401. (The request-level NUL guard cannot see a claim of a token, and the toAppError backstop would have called it a 400:
+    // a bad credential is a 401.) authenticate.js now refuses a sub that is not clean text before any query. Only a token that is correctly SIGNED can get that far.
+    test("a SIGNED token whose sub holds a NUL byte is a plain 401 (it was the generic 500); the answer leaks nothing and nothing changes", async () => {
       const before = await h.snapshot();
       const res = await me(forge(w.employee, { claims: { sub: "\u0000" } }));
-      assert.deepEqual([res.status, res.body.error.code], [500, "INTERNAL_ERROR"]);
-      assert.ok(!/byte sequence|prisma|postgres|\bUser\b|SELECT|invalid/i.test(JSON.stringify(res.body)), JSON.stringify(res.body));
+      assert.deepEqual([res.status, res.body.error.code], [401, "UNAUTHENTICATED"]);
+      assert.ok(!/byte sequence|prisma|postgres|\bUser\b|SELECT|invalid input syntax/i.test(JSON.stringify(res.body)), JSON.stringify(res.body)); // PostgreSQL's wording; our own answer is "Invalid or expired token"
       assert.equal(await h.snapshot(), before);
       assert.equal((await me(forge(w.employee))).status, 200, "and the server carries on");
     });

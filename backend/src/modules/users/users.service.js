@@ -33,7 +33,7 @@ function publicUser(actor, user) {
   return permissions.isSuperAdmin(actor) ? { ...visible, organizationId } : visible;
 }
 
-// What a MANAGER sees of ANOTHER manager of the Organization who is not in their own unit subtree (interpretation I6): the account information, nothing about
+// What a MANAGER sees of ANOTHER manager of the Organization - in their own unit subtree or not (decision I6): the account information, nothing about
 // where that manager works - not their unit, not their attendance, not when the account was made.
 const limitedView = ({ id, name, email, role, isActive }) => ({ id, name, email, role, isActive });
 
@@ -137,11 +137,13 @@ async function assertCanView(actor, target) {
   permissions.assertSameOrganization(actor, target.organizationId, "User not found");
   if (actor.role === permissions.ADMIN) return "full";
   if (actor.role === permissions.MANAGER) {
-    if (target.orgUnitId) {
-      const visible = await getVisibleUnitIds(actor);
-      if (visible.includes(target.orgUnitId)) return "full";
+    // I6: ANOTHER manager - of the caller's own subtree or of any other branch - is the account information and nothing more (id, name, email, role, isActive): not their unit, not
+    // when the account was made, not whether it must change its password. The people of the subtree who are not managers are shown in full.
+    if (target.role === permissions.MANAGER) {
+      if (permissions.MANAGER_SEES_ALL_MANAGERS) return "limited";
+    } else if (target.orgUnitId && (await getVisibleUnitIds(actor)).includes(target.orgUnitId)) {
+      return "full";
     }
-    if (permissions.MANAGER_SEES_ALL_MANAGERS && target.role === permissions.MANAGER) return "limited";
   }
   throw new AppError(403, "FORBIDDEN", "You are not allowed to view this user");
 }
@@ -217,7 +219,7 @@ async function listUsers(actor, query) {
     throw new AppError(403, "FORBIDDEN", "You are not allowed to do this");
   }
   const conditions = [];
-  let visible = null; // a MANAGER's own subtree: the people in it are shown in full
+  let visible = null; // a MANAGER's own subtree: the people in it are shown in full - other managers excepted (I6: they are always the limited view)
 
   if (permissions.isSuperAdmin(actor)) {
     conditions.push({ role: permissions.ADMIN });
@@ -260,8 +262,9 @@ async function listUsers(actor, query) {
   ]);
 
   const inSubtree = (user) => user.id === actor.id || (user.orgUnitId !== null && visible.includes(user.orgUnitId));
+  const isOtherManager = (user) => user.id !== actor.id && user.role === permissions.MANAGER; // I6: the limited view, in the subtree or not
   return {
-    data: data.map((user) => (visible && !inSubtree(user) ? limitedView(user) : publicUser(actor, user))),
+    data: data.map((user) => (visible && (isOtherManager(user) || !inSubtree(user)) ? limitedView(user) : publicUser(actor, user))),
     meta: buildMeta(query, total),
   };
 }
@@ -391,7 +394,15 @@ async function updateUser(actor, id, data) {
     where: { id },
     select: { ...INTERNAL_SELECT, passwordHash: true },
   });
-  if (!target) throw new AppError(404, "NOT_FOUND", "User not found");
+  if (!target) {
+    // An EMPLOYEE is refused for every id that is not their own: one that exists in another Organization and one that does not exist get the SAME answer, so the status cannot be
+    // used to probe ids. (No audit row: there is no subject to attach it to.) Everybody else: 404.
+    const mayNeitherAdministerNorManageAccounts = !isAccountAdministrator(actor) && actor.role !== permissions.MANAGER;
+    if (mayNeitherAdministerNorManageAccounts) {
+      throw permissions.deny(403, "FORBIDDEN", "You are not allowed to update this user", "NOT_AN_ADMINISTRATOR");
+    }
+    throw new AppError(404, "NOT_FOUND", "User not found");
+  }
 
   const isSelf = actor.id === id;
   const denied = { action: "USER_UPDATE_DENIED", entityId: id, subjectUserId: id };

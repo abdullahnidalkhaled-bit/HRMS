@@ -87,7 +87,7 @@ Since Phase 10 it also covers the six subscription and module tables (below; the
 | `OrganizationSubscription` | SELECT, INSERT, UPDATE **on seven columns** | the plan and the state of an Organization's subscription: `planId`, `status` (`ACTIVE` / `SUSPENDED`), `assignedAt`, `assignedById`, `statusChangedAt`, `statusChangedById`, `updatedAt`; never deleted (`planId` NULL = no plan) |
 | `OrganizationModule` | SELECT, INSERT, UPDATE **on four columns** | whether a SUPER_ADMIN activated a module for an Organization: `isEnabled`, `activatedAt`, `changedById`, `updatedAt`; never deleted |
 | `OrganizationModuleException` | SELECT, INSERT, UPDATE **on three columns** | Phase 10: a grant is a row that is **never deleted**; only `revokedAt`, `revokedById`, `revokeReason` are set, once (trigger `OrganizationModuleException_guard`) |
-| `AuditLog` | **SELECT, INSERT only** | append-only: **no UPDATE, no DELETE, no TRUNCATE** for this role. The row-level trigger `AuditLog_append_only` refuses UPDATE and DELETE for everybody as well; privilege rule and trigger are two independent layers (a `TRUNCATE` by the **owner** role is not intercepted by a row-level trigger: a pending decision, see [docs/ATTENDANCE.md](docs/ATTENDANCE.md#13-known-limitations)) |
+| `AuditLog` | **SELECT, INSERT only** | append-only: **no UPDATE, no DELETE, no TRUNCATE** for this role. Two triggers, both `ENABLE ALWAYS`, refuse them for everybody as well, **the owner included**: the row-level `AuditLog_append_only` (UPDATE, DELETE) and, since the fifth database change (2026-12-14), the statement-level `AuditLog_no_truncate` (TRUNCATE, also by `CASCADE` from `"User"`, `"OrgUnit"`, `"Organization"`); privilege rule and triggers are independent layers. *Before that change the owner could TRUNCATE the trail* (a row-level trigger never fires on TRUNCATE). What stays possible: the owner (a superuser) can switch the protection off **on purpose** (`DISABLE TRIGGER`, `DROP TRIGGER`, `DROP TABLE`): [docs/AUDIT-PROTECTION.md](docs/AUDIT-PROTECTION.md) |
 | `ManagerAssignmentHistory` | **SELECT, INSERT only** | Phase 3, the manager assignment history: append-only exactly like `AuditLog` (privilege rule **and** trigger `ManagerAssignmentHistory_append_only`, both SQLSTATE `42501`). The rows are written by a trigger of `"User"` that runs **as the invoker**, which is why the application role needs INSERT |
 | `PasswordResetToken` | SELECT, INSERT, UPDATE, DELETE | created, marked used, cleaned up |
 | anything else (also `_prisma_migrations`, if a restored dump still has that table) | nothing | the app never reads or writes it |
@@ -146,13 +146,15 @@ run again and again: every run uses its own names and e-mail addresses. From a t
 prisma/            schema.prisma (the model, kept equal to the database), schema.sql (pg_dump snapshot of the database structure), db-roles.sql (the privileges of
                    the application role), seed.js, bootstrap-super-admin.js. NO migrations: they were retired on purpose (see "Database")
 docs/              PHASE-7-RELEASE-REPORT, PHASE-8-DATABASE-INITIALIZATION, PHASE-10-AUTHORIZATION-AND-DATABASE (reference of the Phase 10 changes),
-                   PHASE-10-APPLIED-CHANGES.sql, PHASE-10-APPLIED-CHANGES-2-VOID-INSERT-GUARD.sql, SUBSCRIPTIONS-APPLIED-CHANGES.sql, ATTENDANCE-APPLIED-CHANGES.sql (the records of the SQL applied to hrms-system-db: documentation, not a migration; each refuses a database that already has the change),
+                   PHASE-10-APPLIED-CHANGES.sql, PHASE-10-APPLIED-CHANGES-2-VOID-INSERT-GUARD.sql, SUBSCRIPTIONS-APPLIED-CHANGES.sql, ATTENDANCE-APPLIED-CHANGES.sql, AUDITLOG-APPLIED-CHANGES.sql (the records of the SQL applied to hrms-system-db: documentation, not a migration; each refuses a database that already has the change),
                    SUBSCRIPTIONS-AND-MODULES (the reference of subscription and module management),
-                   ATTENDANCE (the reference of the attendance business logic: rules, lifecycle, authorization, database objects, concurrency, audit, API, contract changes, limitations)
+                   ATTENDANCE (the reference of the attendance business logic: rules, lifecycle, authorization, database objects, concurrency, audit, API, contract changes, limitations),
+                   AUDIT-PROTECTION (who can change the audit trail and what stops them; the fifth database change, AUDITLOG-APPLIED-CHANGES.sql, is its record),
+                   SECURITY-FINALIZATION (NUL-byte input, the decisions I1 to I6 at every layer, tenant isolation, the deviations fixed, open decisions)
 postman/           Postman collection and environment (not updated for Phase 10)
 src/
   config/          env validation, Prisma client
-  middlewares/     authenticate (incl. the password-change and onboarding gates), authorize, requireModule, validate, errorHandler
+  middlewares/     authenticate (incl. the password-change and onboarding gates), authorize, requireModule, validate, rejectNulBytes (a NUL character in the path, query or body is a 400, before authentication), errorHandler
   modules/         auth | users | org-units | organizations | manager-assignments | employee-transfers | attendance | subscriptions
                    each: routes -> controller -> service (+ zod schemas)
   jobs/            housekeeping (close forgotten attendance sessions; not gated by modules)
@@ -253,7 +255,7 @@ actor, the affected user, the **Organization** it is about (NULL for what is in 
 system), the entity, the action, `before`/`after` (only allow-listed fields; passwords, hashes and tokens are never stored), a reason where
 one is required, and the `requestId` of the HTTP request (the `x-request-id` response header and the log lines carry the same id). Since
 Phase 2 a **refused** privileged account operation is a row too (see [Audit, Phase 2](#audit-phase-2)).
-The table is append-only: a database trigger refuses `UPDATE` and `DELETE` on it. Since Phase 5 the attendance events (check-in, check-out, automatic closure, correction and the refusals of the policy) are rows too, and every row written by a request records the `ipAddress` of its connection: see [Audit, Phase 5](#audit-phase-5). Phase 10 adds `ORGANIZATION_SETUP_COMPLETED`, `ATTENDANCE_VOIDED`, the subscription and
+The table is append-only: a database trigger refuses `UPDATE` and `DELETE` on it, and since the fifth database change (2026-12-14) a second one refuses `TRUNCATE` (both enabled for every session; the owner, a superuser, can still switch them off on purpose: [docs/AUDIT-PROTECTION.md](docs/AUDIT-PROTECTION.md)). Since Phase 5 the attendance events (check-in, check-out, automatic closure, correction and the refusals of the policy) are rows too, and every row written by a request records the `ipAddress` of its connection: see [Audit, Phase 5](#audit-phase-5). Phase 10 adds `ORGANIZATION_SETUP_COMPLETED`, `ATTENDANCE_VOIDED`, the subscription and
 module events (`ORGANIZATION_SUBSCRIPTION_ASSIGNED` / `_CHANGED`, `ORGANIZATION_MODULE_ENABLED` / `_DISABLED`, `MODULE_EXCEPTION_GRANTED` / `_REVOKED`, `SUBSCRIPTION_PLAN_CREATED`) and the manager's
 `USER_ACTIVATED` / `USER_DEACTIVATED`: see [docs/PHASE-10-AUTHORIZATION-AND-DATABASE.md](docs/PHASE-10-AUTHORIZATION-AND-DATABASE.md#audit).
 
@@ -280,7 +282,7 @@ module events (`ORGANIZATION_SUBSCRIPTION_ASSIGNED` / `_CHANGED`, `ORGANIZATION_
 | assign a MANAGER to a unit (`PUT /api/managers/:id/assignment`) | **no** | yes, in their own Organization | no | no |
 | read a transfer or assignment history | **no** | their Organization's | **no** | their **own** transfer history only |
 | units: create, rename, move, deactivate | **no** (403) | their Organization (the first root unit completes the onboarding) | no | no |
-| read users | the **ADMIN accounts** only | their Organization | themselves, their unit subtree, and the account information (`id, name, email, role, isActive`) of every other MANAGER of the Organization | themselves |
+| read users | the **ADMIN accounts** only | their Organization | themselves, the non-manager people of their unit subtree, and the account information (`id, name, email, role, isActive`) of every other MANAGER of the Organization (those of their own subtree included: decision I6) | themselves |
 | read the unit tree | **no** (403) | their Organization | their subtree | their unit |
 | read team attendance (`GET /api/attendance`) | **no** (403) | their Organization (voided ones with `includeVoided=true`) | their own sessions + the sessions of the **EMPLOYEES** recorded in their current subtree | no |
 | read own attendance (`GET /api/attendance/me`) | **no** (403) | **no** (403) | yes (never voided ones) | yes (their own voided ones with `includeVoided=true`) |
@@ -421,7 +423,7 @@ and unauthenticated requests: they carry no decision about an account and would 
   active unit of an Organization.
 * A **MANAGER belongs to exactly one unit** (the `orgUnitId` of the account) and **several managers may share it**. A manager sees the employees
   **and the other managers** of their unit and of every unit below it (`GET /api/users`, `GET /api/org-units/tree`, team attendance), nobody
-  else. A manager cannot manage accounts, roles, transfers or attendance corrections, cannot assign other managers, and cannot change their own
+  else. *(Superseded by the decision I6, verified on 2026-12-14: another manager is shown as account information only, `id, name, email, role, isActive`, those of the subtree included; their attendance is not shown at all.)* A manager cannot manage accounts, roles, transfers or attendance corrections, cannot assign other managers, and cannot change their own
   unit (403). Deactivating a manager touches nobody else: their employees stay exactly as they were.
 * An **ADMIN** manages the units and the manager assignments of their own Organization (another Organization's units and managers do not exist
   for them: 404, the answer for an unknown id). *Superseded in Phase 10:* a **SUPER_ADMIN** no longer does so in any Organization: units, assignments and transfers are the business of the Organization's
@@ -461,8 +463,9 @@ assignment), the **new unit**, the **effective moment**, the **actor** (NULL for
   no-op (same unit), a rename, a deactivation, a demotion, or a change of an EMPLOYEE (their transfers are a later phase and a different history).
 * The application tells the trigger who and why through two **transaction-local** settings (`hr.actor_id`, `hr.assignment_reason`, set with
   `set_config(…, true)`): they die with the transaction and never reach another request on a pooled connection.
-* **Never overwritten, never deleted**: UPDATE, DELETE and TRUNCATE are refused for everybody, the owner included (SQLSTATE 42501), and the
-  application role has no such privilege. Deactivating a manager, a unit or an Organization does not touch it (the foreign keys are RESTRICT).
+* **Never overwritten, never deleted**: UPDATE and DELETE are refused for everybody, the owner included (SQLSTATE 42501, by trigger), and the
+  application role has no UPDATE, DELETE or TRUNCATE privilege. *Correction (2026-12-14): this used to say that TRUNCATE is refused for everybody, the owner included; it is refused by **privilege** for the application role
+  only. The table has no TRUNCATE trigger (only `"AuditLog"` has one), so the owner's TRUNCATE of it is not intercepted: [docs/AUDIT-PROTECTION.md](docs/AUDIT-PROTECTION.md#6-what-this-does-not-protect-the-residual).* Deactivating a manager, a unit or an Organization does not touch it (the foreign keys are RESTRICT).
 * **Consistent**: a row must describe the manager's **current** unit, the previous unit of a row is the new unit of the manager's last row (no gaps,
   no forks), and a row takes effect strictly after the one before (`effectiveAt` is the database clock in UTC, moved forward by a microsecond
   if two changes of one manager fall into the same instant). The manager and both units must be in the row's Organization.
@@ -559,7 +562,8 @@ trail. Rules, enforced by PostgreSQL:
   employee - unless they come back to the unit of their last row, which writes nothing.
 * The application tells the trigger who and why through two **transaction-local** settings (`hr.actor_id`, `hr.transfer_reason`, `set_config(…, true)`): they die with the
   transaction and never reach another request on a pooled connection. The manager history reads `hr.assignment_reason`: the two never read each other's.
-* **Never overwritten, never deleted**: UPDATE, DELETE and TRUNCATE are refused for everybody, the owner included (SQLSTATE 42501), and the application role has no such privilege.
+* **Never overwritten, never deleted**: UPDATE and DELETE are refused for everybody, the owner included (SQLSTATE 42501, by trigger), and the application role has no such privilege. *Correction (2026-12-14): TRUNCATE is refused
+  by **privilege** for the application role only; the table has no TRUNCATE trigger, so the owner's TRUNCATE of it is not intercepted (see [docs/AUDIT-PROTECTION.md](docs/AUDIT-PROTECTION.md#6-what-this-does-not-protect-the-residual)).*
   The history stays when the employee is deactivated (the foreign keys are RESTRICT).
 * **Consistent**: a row must describe the employee's **current** unit and belong to an EMPLOYEE; a given source unit must be the destination of the employee's last row (no
   forks); a row takes effect strictly after the one before (`effectiveAt` is the database clock in UTC, moved forward by a microsecond if the clock stepped back). The employee,
@@ -1024,6 +1028,7 @@ The objects, grouped by the phase that introduced them. (Each phase created them
 | 5 | `Attendance.organizationId` NOT NULL; `SystemConfiguration.attendanceSnapshotsSince`; `Attendance_snapshot_guard` and `Attendance_snapshot_is_immutable`; the column-level UPDATE on `Attendance`; `AuditLog.ipAddress` |
 | 10 | `Organization.setupCompletedAt` and its three triggers; the six subscription and module tables, `organization_module_effective`, `OrganizationModuleException_guard`, `Attendance_new_session_module_enabled`; `Attendance.voidedAt` / `voidReason`, `Attendance_one_void_per_workdate`, `Attendance_void_guard`, `SystemConfiguration.accidentalCheckoutSeconds`; the privileges for all of it. See [the Phase 10 reference](docs/PHASE-10-AUTHORIZATION-AND-DATABASE.md). Subscription management (a third change, 2026-12-14): the status columns above, `organization_module_entitled` (and `organization_module_effective` redefined as entitled AND activated), `catalog_code_is_stable`, `organization_subscription_requires_active_plan`, `organization_module_activation_requires_entitlement` and four triggers; 30 triggers and 33 functions in total |
 | Attendance review (a fourth change, 2026-12-14) | the extension `btree_gist` and the exclusion constraint `Attendance_no_overlap` (the sessions of one user never overlap); no table, column, trigger or function of the application's own (the extension brings its operator classes); one more index (the constraint's) and one more constraint than the totals of the third change (65 and 180 became 66 and 181, counted on the live database on the same basis). See [docs/ATTENDANCE.md](docs/ATTENDANCE.md#8-database-constraints-indexes-and-triggers) and [docs/ATTENDANCE-APPLIED-CHANGES.sql](docs/ATTENDANCE-APPLIED-CHANGES.sql) |
+| Security finalization (a fifth change, 2026-12-14) | the statement-level trigger `AuditLog_no_truncate` (`BEFORE TRUNCATE`, the function of the row-level trigger) and `ENABLE ALWAYS` on it and on `AuditLog_append_only`; no table, column, function, index or constraint; one more trigger (30 became 31 on the live database; its 15 tables and 33 functions are as before). See [docs/AUDIT-PROTECTION.md](docs/AUDIT-PROTECTION.md) and [docs/AUDITLOG-APPLIED-CHANGES.sql](docs/AUDITLOG-APPLIED-CHANGES.sql) |
 
 What `schema.prisma` cannot express (and `prisma migrate diff` therefore cannot see, or lists as "to drop") is summarized in the notes at the end of `prisma/schema.prisma`.
 
@@ -1211,6 +1216,12 @@ diagnostics. PostgreSQL 18 is not tested and not claimed.
 | Attendance review: the rules that need no database (schemas, the 16 h / 8 h policy, the default threshold of exactly 10 s, `presentCheckOut`, the mapping of `23P01`) | `tests/attendance/attendance-rules.unit.test.js` |
 | Attendance review: PostgreSQL's non-overlap rule `Attendance_no_overlap` (owner role and application role, the exempt rows, the statement the service uses, what the API answers) | `tests/database/attendance-no-overlap…` |
 | the files and what each covers, for all of attendance | [docs/ATTENDANCE.md, section 14](docs/ATTENDANCE.md#14-test-coverage) |
+| Security finalization: the audit trail cannot be emptied or rewritten by any role without deliberately disabling a trigger (real roles, real statements, the cascade and replica-role routes, the owner's residual, the fixture helper `h.truncateTables`) | `tests/security/audit-log-protection…` |
+| Security finalization: NUL bytes in input (every endpoint and field that takes a client string, every placement, no mutation, valid Unicode; the guard and the `toAppError` backstop without a database) | `tests/security/nul-byte-input…`, `tests/security/nul-byte-unit…`, `tests/users/hostile-input…` |
+| Security finalization: I1 and I2 across the whole backend (leak scans, an independent oracle, query spies, forged actors and tokens, races) | `tests/security/i1-i2…` |
+| Security finalization: I3, I5 and I6 (an ADMIN never administers an ADMIN at route, service and database; transfers stay core in five module states; a MANAGER sees only the account information of other managers; uniform 403 / 404) | `tests/security/i3-i5-i6…`, `tests/managers/manager-visibility-phase10…` |
+| Security finalization: I4 and the subscription security rules (no path activates a module but the SUPER_ADMIN's activation; mass assignment; identifiers; audit atomicity; the Organization-row lock order under concurrency) | `tests/security/i4…` |
+| the files, the decisions and the open observations of the security finalization | [docs/SECURITY-FINALIZATION.md, sections 4 and 10](docs/SECURITY-FINALIZATION.md#10-security-regression-test-map) |
 
 ## Endpoints
 
@@ -1225,8 +1236,8 @@ All routes except the public ones below require `Authorization: Bearer <token>`.
 | POST | /api/auth/forgot-password | public | Sends a reset link; always answers 202, whether or not the e-mail exists |
 | POST | /api/auth/reset-password | public | Sets a new password with the token of the link; revokes all tokens |
 | POST | /api/users | SUPER_ADMIN (ADMIN accounts only, names `organizationId`), ADMIN (MANAGER and EMPLOYEE accounts of their Organization) | Create user |
-| GET | /api/users | SUPER_ADMIN (the ADMIN accounts only; may narrow by `organizationId`), ADMIN (own Organization), MANAGER (own tree, plus the other managers' account information) | List, filters: `orgUnitId, role, isActive, search, organizationId (SUPER_ADMIN), page, limit` |
-| GET | /api/users/:id | self, MANAGER (own tree, or another manager's account information), ADMIN (own Organization), SUPER_ADMIN (an ADMIN or SUPER_ADMIN account only) | Get one |
+| GET | /api/users | SUPER_ADMIN (the ADMIN accounts only; may narrow by `organizationId`), ADMIN (own Organization), MANAGER (themselves and the non-managers of their tree in full; **every other manager**, in the tree or not, as account information only: `id, name, email, role, isActive`) | List, filters: `orgUnitId, role, isActive, search, organizationId (SUPER_ADMIN), page, limit` |
+| GET | /api/users/:id | self, MANAGER (a non-manager of their tree in full; another manager, in the tree or not, as account information only), ADMIN (own Organization), SUPER_ADMIN (an ADMIN or SUPER_ADMIN account only) | Get one |
 | PATCH | /api/users/:id | SUPER_ADMIN (ADMIN accounts), ADMIN (MANAGER and EMPLOYEE accounts), MANAGER (`{ isActive }` only, an EMPLOYEE of their subtree), self (name, password) | Update |
 | DELETE | /api/users/:id | SUPER_ADMIN (ADMIN accounts), ADMIN (MANAGER and EMPLOYEE accounts) | Deactivate (soft delete) |
 | POST | /api/org-units | ADMIN (Phase 10: no longer SUPER_ADMIN) | Create unit (`parentId` optional; the first unit of an Organization in setup must be a root unit and completes the setup) |
@@ -1348,7 +1359,7 @@ While an Organization is in setup every route except `GET /api/auth/me`, `POST /
 
 ## Security measures
 
-`helmet` (default headers, no HSTS), CORS, 10 kb body limit, layered rate limits (login: per IP, per IP + email, per account; password recovery has its own limits),
+`helmet` (default headers, no HSTS), CORS, 10 kb body limit, a guard that answers `400` to a NUL character in the path, query or body before anything else looks at the request (`middlewares/rejectNulBytes.js`), layered rate limits (login: per IP, per IP + email, per account; password recovery has its own limits),
 revocable, issuer/audience-bound tokens with key rotation, versioned scrypt hashes with bounded concurrency, an append-only audit trail with
 request ids, structured logs that never contain secrets or personal data, strict zod validation on every input
 (unknown fields are rejected, which prevents mass assignment), UUID validation on path params,
@@ -1385,9 +1396,15 @@ password hashes never selected in responses, internal errors never leaked (singl
   any other field. Details: [docs/ATTENDANCE.md, section 12](docs/ATTENDANCE.md#12-api-contract-changes-that-affect-the-future-frontend).
 - **Attendance limits worth knowing** (full list in [docs/ATTENDANCE.md, section 13](docs/ATTENDANCE.md#13-known-limitations)): session times are the database's transaction-start clock (a check-out that waited for a lock records
   the instant it started); the application role can `INSERT` a session, so the database cannot refuse a back-dated check-in written outside the service; no database trigger demands an audit row (the service transaction does);
-  the owner role can still `TRUNCATE` `AuditLog`; a manager's team list judges the employee by their *current* role; ADMIN recovery is deferred.
-- **A NUL byte in a text field still answers `500`** (PostgreSQL text cannot hold it): a Phase 7 finding of severity Low, unchanged; the tests that describe the right behaviour (`400`) are marked `todo`.
-- **Open decisions of Phase 10** (no temporary-password generation for ADMIN recovery, the readings I1 to I6, the 1 to 60 second range of the threshold, the shape of the ADMIN-management API) are listed with the one-line change
+  the owner role could `TRUNCATE` `AuditLog` (*resolved on 2026-12-14 for every role except the owner, who can still switch the protection off on purpose: [docs/AUDIT-PROTECTION.md](docs/AUDIT-PROTECTION.md)*); a manager's team list judges the employee by their *current* role; ADMIN recovery is deferred.
+- **A NUL byte in a text field answered `500`** (PostgreSQL text cannot hold it; a Phase 7 finding of severity Low). *Fixed on 2026-12-14:* `middlewares/rejectNulBytes.js` answers `400 VALIDATION_ERROR` for a NUL in the path, query or body
+  **before authentication**, and `toAppError` maps SQLSTATE `22021` / `22P05` to the same `400`; the two tests that were marked `todo` are ordinary tests now: [docs/SECURITY-FINALIZATION.md](docs/SECURITY-FINALIZATION.md#3-nul-byte-input).
+- **API compatibility notes (security finalization).** A request with a NUL character in the path, query or body is `400 VALIDATION_ERROR` (before `401` / `403`); a MANAGER receives only `{ id, name, email, role, isActive }` for **every
+  other manager**, in their subtree or not (before, the managers of the subtree came back in full: `orgUnitId`, `createdAt`, `updatedAt`, `mustChangePassword` are gone for them); `PATCH /api/users/:id` by an EMPLOYEE on an id that does
+  not exist is `403` (it was `404`, which let an EMPLOYEE probe the ids of other Organizations). **The frontend and the Postman collection were not changed.** Details: [docs/SECURITY-FINALIZATION.md, section 9](docs/SECURITY-FINALIZATION.md#9-api-contract-changes-for-the-future-frontend-and-postman).
+- **Approved decisions I1 to I6** are enforced across route, service and query (and by the database where it can know) and were verified by `tests/security/`: [docs/SECURITY-FINALIZATION.md, section 4](docs/SECURITY-FINALIZATION.md#4-the-approved-decisions-i1-to-i6-at-every-layer). Open observations (the unit-managers route, `TRUNCATE` of the other
+  append-only tables, the services trusting their actor) are listed in [section 8](docs/SECURITY-FINALIZATION.md#8-open-decisions-and-observations) of that document.
+- **Open decisions of Phase 10** (no temporary-password generation for ADMIN recovery, the readings I1 to I6 (*approved since, and verified: [docs/SECURITY-FINALIZATION.md](docs/SECURITY-FINALIZATION.md)*), the 1 to 60 second range of the threshold, the shape of the ADMIN-management API) are listed with the one-line change
   that would flip each in [docs/PHASE-10-AUTHORIZATION-AND-DATABASE.md](docs/PHASE-10-AUTHORIZATION-AND-DATABASE.md#open-decisions).
 - **A SUPER_ADMIN account is made only by the bootstrap script.** The approved creation rules name ADMIN, MANAGER and EMPLOYEE for a
   SUPER_ADMIN to create, so the API creates no second SUPER_ADMIN and moves nobody to or from the role; a second one is made by running the

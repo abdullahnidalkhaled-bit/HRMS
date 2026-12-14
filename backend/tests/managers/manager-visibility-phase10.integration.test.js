@@ -18,7 +18,7 @@ describe("what a manager sees of other people: every manager's account informati
   let o; // another Organization (manager, employee, two admins)
   let team; // Sales > Team
   let teamEmployee; // an employee of Team (in the subtree)
-  let subManager; // a MANAGER of Team (a manager INSIDE the subtree: shown in full)
+  let subManager; // a MANAGER of Team (a manager INSIDE the subtree: still only the account information - I6 says "other managers", wherever they work)
   let emptyManager; // a MANAGER of Empty (a manager OUTSIDE the subtree)
 
   before(() => h.start());
@@ -52,20 +52,20 @@ describe("what a manager sees of other people: every manager's account informati
       for (const id of hidden) assert.ok(!ids(body).includes(id), `${id} must not be listed`);
     });
 
-    test("the shape: FULL for themselves and for everybody in their subtree - the manager of a deeper unit included - and ONLY { id, name, email, role, isActive } for the managers outside it", async () => {
+    test("the shape: FULL for themselves and for the other people of their subtree, and ONLY { id, name, email, role, isActive } for EVERY other manager - the manager of a deeper unit of the subtree included (I6)", async () => {
       const body = await list(w.manager);
       const byId = new Map(body.data.map((u) => [u.id, u]));
-      for (const user of [w.manager, w.employee, w.peer, teamEmployee, subManager]) {
-        assert.deepEqual(keys(byId.get(user.id)), FULL_KEYS, `${user.role} ${user.id} is in the subtree: shown in full`);
+      for (const user of [w.manager, w.employee, w.peer, teamEmployee]) {
+        assert.deepEqual(keys(byId.get(user.id)), FULL_KEYS, `${user.role} ${user.id} is the caller or in the subtree and no manager: shown in full`);
       }
-      for (const user of [w.outsiderManager, emptyManager]) {
+      for (const user of [subManager, w.outsiderManager, emptyManager]) {
         const view = byId.get(user.id);
-        assert.deepEqual(keys(view), LIMITED_KEYS, `${user.id} works elsewhere: account information only`);
+        assert.deepEqual(keys(view), LIMITED_KEYS, `${user.id} is ANOTHER manager (in the subtree or elsewhere): account information only`);
         assert.deepEqual([view.name, view.email, view.role, view.isActive], [user.name, user.email, "MANAGER", true]);
         for (const field of ["orgUnitId", "mustChangePassword", "createdAt", "updatedAt", "organizationId", "passwordHash", "tokenVersion"]) assert.ok(!(field in view), field);
       }
       assert.equal(byId.get(w.manager.id).orgUnitId, w.units.sales.id);
-      assert.equal(byId.get(subManager.id).orgUnitId, team.id);
+      assert.ok(!("orgUnitId" in byId.get(subManager.id)), "the unit of a manager of the subtree is not shown either (I6: other managers' units)");
     });
 
     test("an inactive manager of another branch is listed too (the status is part of the account information); the unit is still not", async () => {
@@ -89,10 +89,10 @@ describe("what a manager sees of other people: every manager's account informati
       assert.deepEqual(ids(await list(w.manager, `?orgUnitId=${team.id}`)), sorted(teamEmployee, subManager));
     });
 
-    test("filtering by role: MANAGER lists every manager (limited outside the subtree); EMPLOYEE only the employees of the subtree; ADMIN and SUPER_ADMIN nobody", async () => {
+    test("filtering by role: MANAGER lists every manager (every OTHER one limited, in the subtree or not); EMPLOYEE only the employees of the subtree; ADMIN and SUPER_ADMIN nobody", async () => {
       const managers = await list(w.manager, "?role=MANAGER");
       assert.deepEqual(ids(managers), sorted(w.manager, subManager, w.outsiderManager, emptyManager));
-      assert.deepEqual(managers.data.filter((u) => LIMITED_KEYS.length === Object.keys(u).length).map((u) => u.id).sort(), sorted(w.outsiderManager, emptyManager));
+      assert.deepEqual(managers.data.filter((u) => LIMITED_KEYS.length === Object.keys(u).length).map((u) => u.id).sort(), sorted(subManager, w.outsiderManager, emptyManager));
       assert.deepEqual(ids(await list(w.manager, "?role=EMPLOYEE")), sorted(w.employee, w.peer, teamEmployee), "no employee of another branch");
       assert.deepEqual((await list(w.manager, "?role=ADMIN")).data, []);
       assert.deepEqual((await list(w.manager, "?role=SUPER_ADMIN")).data, []);
@@ -139,14 +139,14 @@ describe("what a manager sees of other people: every manager's account informati
   });
 
   describe("GET /api/users/:id", () => {
-    test("another manager of the Organization: 200 with the account information only; a manager inside the subtree, an employee of the subtree and themselves: in full", async () => {
-      for (const other of [w.outsiderManager, emptyManager]) {
+    test("another manager of the Organization - of the subtree or not: 200 with the account information only; an employee of the subtree and themselves: in full (I6)", async () => {
+      for (const other of [subManager, w.outsiderManager, emptyManager]) {
         const res = await h.req(w.manager, "get", `/api/users/${other.id}`);
         assert.equal(res.status, 200, JSON.stringify(res.body));
         assert.deepEqual(keys(res.body), LIMITED_KEYS);
         assert.deepEqual([res.body.id, res.body.email, res.body.role], [other.id, other.email, "MANAGER"]);
       }
-      for (const full of [w.manager, subManager, w.employee, teamEmployee]) {
+      for (const full of [w.manager, w.employee, teamEmployee]) {
         const res = await h.req(w.manager, "get", `/api/users/${full.id}`);
         assert.equal(res.status, 200);
         assert.deepEqual(keys(res.body), FULL_KEYS, full.id);

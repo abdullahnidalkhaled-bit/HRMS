@@ -4,7 +4,8 @@ Backend and database only. Everything here was checked against the code (`src/mo
 `src/middlewares/requireModule.js`), against `prisma/schema.prisma`, `prisma/schema.sql` and `prisma/db-roles.sql`, against the SQL that was applied to `hrms-system-db`
 ([`ATTENDANCE-APPLIED-CHANGES.sql`](ATTENDANCE-APPLIED-CHANGES.sql), the fourth change, on top of [`PHASE-10-APPLIED-CHANGES.sql`](PHASE-10-APPLIED-CHANGES.sql) and its two successors) and against the tests under
 `tests/attendance/` and `tests/database/`. Where an older document ([the README, Phase 5 and Phase 10](../README.md), [PHASE-10-AUTHORIZATION-AND-DATABASE.md](PHASE-10-AUTHORIZATION-AND-DATABASE.md)) says something
-different about attendance, **this file wins** (the statements affected there are marked *Superseded*).
+different about attendance, **this file wins** (the statements affected there are marked *Superseded*). The later security finalization (the audit trail's `TRUNCATE` protection, NUL-byte input, the verification of I1 to I6)
+is in [SECURITY-FINALIZATION.md](SECURITY-FINALIZATION.md) and [AUDIT-PROTECTION.md](AUDIT-PROTECTION.md); it changed no attendance rule.
 
 Contents: [1 Scope](#1-overview-and-scope) · [2 Rules and lifecycle](#2-business-rules-and-the-session-lifecycle) · [3 Accidental check-out, retry, void](#3-the-accidental-check-out-the-retry-and-the-void) ·
 [4 Corrections](#4-corrections) · [5 Work date and time](#5-work-date-time-zone-and-clock) · [6 Authorization](#6-authorization-and-tenant-isolation) · [7 Modules](#7-module-enforcement) ·
@@ -84,7 +85,7 @@ a failed statement ends a PostgreSQL transaction. The comparison is made on the 
 - The row is **kept as an audit record** and is **excluded from every list, total and calculation** by the server (`voidedAt IS NULL` in the `where` of the page and of the count; `meta.total` is of the same set). Who may ask
   for it is section 6.
 - It is **immutable** and **never deleted**: `UPDATE` and `DELETE` are refused for every role including the owner (trigger `Attendance_void_guard`: `UPDATE` -> `Attendance_void_is_immutable`, `DELETE` ->
-  `Attendance_void_is_permanent`, both SQLSTATE `23514`). The trigger is row-level: a `TRUNCATE` or a `DROP` by the table owner is a privileged maintenance act that it does not intercept.
+  `Attendance_void_is_permanent`, both SQLSTATE `23514`). The trigger is row-level: a `TRUNCATE` or a `DROP` by the table owner is a privileged maintenance act that it does not intercept. *Update 2026-12-14:* this is still true of `"Attendance"` (no `TRUNCATE` trigger exists on it); only `"AuditLog"` got a statement-level `BEFORE TRUNCATE` trigger, see [AUDIT-PROTECTION.md](AUDIT-PROTECTION.md).
   A session is never **created** voided (`Attendance_void_only_at_check_out`), and a void is only accepted as the check-out of an open session that is not auto-closed, not corrected and no longer than the threshold
   (`Attendance_void_only_accidental`).
 - **There is one reason code**, `ACCIDENTAL_CHECK_OUT` (CHECK `Attendance_void_reason_check`). A correction never voids, never grants a retry and never makes a second session for a day.
@@ -376,7 +377,9 @@ Nothing else in the shape of a request or a response changed: the endpoints, que
    that a new session's `checkInAt` is "now"**. Code outside this service, or a compromised application credential, could therefore write a session with another time. The service never does.
 3. **No database trigger demands an audit row.** The guarantee that every change has its audit row is the atomic service transaction plus the append-only `AuditLog`; a writer that bypasses the service can change a session
    without an audit row.
-4. **The owner role can still TRUNCATE `AuditLog`** (the trigger refuses UPDATE and DELETE, and the application role has no privilege, but TRUNCATE by the table owner is not blocked): a decision still pending with the owner.
+4. **The owner role could TRUNCATE `AuditLog`** (the trigger refused UPDATE and DELETE, and the application role has no privilege, but TRUNCATE by the table owner was not blocked). *Resolved on 2026-12-14 for every role except
+   the owner* (the fifth database change: a statement-level `BEFORE TRUNCATE` trigger, and both audit triggers `ENABLE ALWAYS`): see [AUDIT-PROTECTION.md](AUDIT-PROTECTION.md). The owner, a superuser, can still switch the protection off
+   on purpose, and `"Attendance"` itself still has no `TRUNCATE` trigger.
 5. **Manager visibility uses the employee's current role.** A session is a manager's team session when its employee's **current** role is EMPLOYEE and the session's recorded unit is in the manager's current subtree: an
    employee promoted to MANAGER disappears (past sessions included) from their old manager's list, and a demoted manager's old sessions appear in it.
 6. **The service's overlap check is stricter than the database** for `legacyMultiSessionExempt` rows: a correction looks at the next non-voided session including legacy extra sessions, while the exclusion constraint
@@ -387,7 +390,8 @@ Nothing else in the shape of a request or a response changed: the endpoints, que
 9. **Other list endpoints still read the page and the total as two statements** (for example `GET /api/users`). Only the attendance lists were changed.
 10. **Read refusals and route refusals are not audited** (section 10).
 11. **The 16 h / 8 h numbers and the 10 s threshold (range 1 to 60) are not company policy**; the stale and auto-close hours are environment variables, the threshold a database value.
-12. Still open from earlier phases and unchanged: ADMIN recovery (deferred), the readings I1 to I6 awaiting confirmation, a NUL byte in a text field answering `500`, the frontend and Postman not updated.
+12. Still open from earlier phases and unchanged: ADMIN recovery (deferred), the frontend and Postman not updated. *Update 2026-12-14:* the decisions I1 to I6 are **approved** and were verified across the backend, and the NUL-byte `500`
+    is fixed (a `400`): see [SECURITY-FINALIZATION.md](SECURITY-FINALIZATION.md).
 
 ## 14. Test coverage
 

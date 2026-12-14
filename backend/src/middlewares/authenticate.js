@@ -34,6 +34,10 @@ module.exports = asyncHandler(async (req, res, next) => {
   const payload = scheme === "Bearer" ? verifyToken(token) : null;
   if (!payload)
     throw new AppError(401, "UNAUTHENTICATED", "Invalid or expired token");
+  // A subject that is not text, or holds a NUL character (which PostgreSQL text cannot), is no user's id: an invalid token like any other - a 401 - not a lookup that fails
+  // inside the database. (Only a token signed with the secret gets this far; the NUL guard of the request cannot see a claim of a token.)
+  if (typeof payload.sub !== "string" || payload.sub.includes("\u0000"))
+    throw new AppError(401, "UNAUTHENTICATED", "Invalid or expired token");
 
   // Load the user on every request so role changes, deactivation and revocation apply immediately. The role, the Organization and the
   // unit of the caller come from HERE, from the database, never from the token's claims or from anything else the client sent.

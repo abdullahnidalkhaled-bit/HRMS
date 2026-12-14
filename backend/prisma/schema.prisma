@@ -165,7 +165,10 @@ model Attendance {
 }
 
 // Append-only trail of changes that matter (written inside the same transaction as the change).
-// A trigger created by the migration refuses UPDATE and DELETE on it (append-only). Since Phase 2 every row carries the Organization it is about
+// Two triggers, both ENABLE ALWAYS (they also fire in a session that set session_replication_role = replica), refuse every change but INSERT: "AuditLog_append_only" (row-level:
+// UPDATE and DELETE) and "AuditLog_no_truncate" (statement-level: TRUNCATE, which a cascade from "User", "OrgUnit" or "Organization" would also reach). The application role has no
+// UPDATE, DELETE or TRUNCATE privilege besides. What no privilege or trigger can stop is the role that OWNS the table (it can switch a trigger off or drop the table): see
+// docs/AUDIT-PROTECTION.md. Since Phase 2 every row carries the Organization it is about
 // (NULL for what is in none: an action of or on a SUPER_ADMIN, the bootstrap, the system itself) and the refusals of the authorization policy are rows too
 // (action *_DENIED, reason = the name of the rule).
 model AuditLog {
@@ -401,7 +404,8 @@ model OrganizationModuleException {
 //   init                                  "Attendance_one_open_per_user"            unique, partial: one open session per user
 //                                         "Attendance_checkout_after_checkin"       CHECK
 //   attendance_auto_close_and_audit_log   "Attendance_auto_closed_has_checkout"     CHECK
-//   security_tokens_audit_...             "AuditLog_append_only"                    trigger: no UPDATE / DELETE, for everybody
+//   security_tokens_audit_...             "AuditLog_append_only"                    trigger: no UPDATE / DELETE, for everybody (ENABLE ALWAYS since the fifth live change)
+//   fifth live change (docs/AUDITLOG-APPLIED-CHANGES.sql): "AuditLog_no_truncate"   trigger, statement-level: no TRUNCATE, for everybody (ENABLE ALWAYS)
 //   orgunit_name_uniqueness_ci            "OrgUnit_sibling_name_ci"                 unique, partial, case-insensitive
 //   attendance_user_indexes_and_work_date pg_trgm indexes, SQL function "hr_work_date"
 //   Phase 1:

@@ -33,7 +33,7 @@ describe("integration harness: real database, real structure, real app", () => {
         (SELECT count(*)::int FROM "SystemConfiguration") AS config,
         (SELECT string_agg(code, ',') FROM "Module") AS modules,
         (SELECT string_agg(code, ',') FROM "SubscriptionPlan") AS plans`);
-    assert.deepEqual({ ...counts }, { functions: 33, triggers: 30, config: 1, modules: "ATTENDANCE", plans: "LEGACY_FULL" });
+    assert.deepEqual({ ...counts }, { functions: 33, triggers: 31, config: 1, modules: "ATTENDANCE", plans: "LEGACY_FULL" }); // 31: AuditLog_no_truncate is the 31st (audit-trail protection)
   });
 
   test("the Prisma client reads and writes through the built schema", async () => {

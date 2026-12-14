@@ -60,8 +60,10 @@
 --   "EmployeeUnitHistory" SELECT, INSERT                   APPEND-ONLY (Phase 4): the timeline of each employee's unit, written by the trigger
 --                                                          "User_record_employee_unit" (as the invoker, so INSERT is needed) and guarded exactly like the
 --                                                          manager history; no UPDATE, no DELETE, no TRUNCATE.
---   "AuditLog"            SELECT, INSERT                   APPEND-ONLY: no UPDATE, no DELETE, no TRUNCATE. The trigger
---                                                          "AuditLog_append_only" refuses them for everybody as well; both stay.
+--   "AuditLog"            SELECT, INSERT                   APPEND-ONLY: no UPDATE, no DELETE, no TRUNCATE. Two triggers (ENABLE ALWAYS) refuse them for
+--                                                          everybody as well, the owner included: "AuditLog_append_only" (row-level: UPDATE, DELETE) and
+--                                                          "AuditLog_no_truncate" (statement-level: TRUNCATE, also by cascade); privilege and triggers
+--                                                          are independent layers and all stay. Only the table's OWNER can switch a trigger off.
 --   "PasswordResetToken"  SELECT, INSERT, UPDATE, DELETE   created, marked used, cleaned up
 --   "_prisma_migrations"  nothing                          the application never reads or writes the migration history
 --   everything else       nothing                          including TRUNCATE, REFERENCES and TRIGGER on every table

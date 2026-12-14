@@ -55,11 +55,15 @@ function fromPrisma(err) {
   // the SQLSTATE in meta. The transaction was rolled back completely, so asking the client to retry is safe:
   //   40P01 deadlock_detected, 40001 serialization_failure -> 409, retryable;  55P03 lock_not_available (the role's lock_timeout) -> 503.
   // The SQLSTATE is only MATCHED here, never copied.
-  const sqlstate = err.code === "P2010" ? err.meta?.code : /PostgresError \{ code: "(40P01|40001|55P03|23P01)"/.exec(String(err.message))?.[1];
+  const sqlstate = err.code === "P2010" ? err.meta?.code : /PostgresError \{ code: "(40P01|40001|55P03|23P01|22021|22P05)"/.exec(String(err.message))?.[1];
   if (sqlstate === "40P01" || sqlstate === "40001") return conflict("The operation conflicted with a concurrent request, please retry", { retryable: true });
   if (sqlstate === "55P03") return unavailable();
   // 23P01 exclusion_violation: an exclusion constraint refused the change (today: the sessions of one user never overlap). It is a conflict with what is already stored.
   if (sqlstate === "23P01") return conflict("The operation conflicts with an existing record");
+  // 22021 character_not_in_repertoire ("invalid byte sequence for encoding UTF8: 0x00") and 22P05 untranslatable_character (jsonb cannot hold \u0000): PostgreSQL refused TEXT it was
+  // given - only the content of a value supplied by the client can cause that, and middlewares/rejectNulBytes.js refuses such input first. This is the backstop for a path that
+  // reaches the database anyway: the same 400 as a failed validation, with no message of the database in it. Any OTHER database error stays what it was.
+  if (sqlstate === "22021" || sqlstate === "22P05") return new AppError(400, "VALIDATION_ERROR", "Invalid input");
 
   // PrismaClientValidationError (the code built an invalid query) and PrismaClientUnknownRequestError / RustPanicError are
   // BUGS of ours, not of the client: they fall through to "unexpected" (a generic 500), their message is never exposed.

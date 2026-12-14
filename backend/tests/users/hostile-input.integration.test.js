@@ -187,15 +187,16 @@ describe("hostile input", () => {
       await intact(before);
     });
 
-    // PHASE 7 FINDING (Low, reported, NOT changed): PostgreSQL text cannot hold a NUL byte. The text reaches the database unchanged, the query fails and the answer is the generic
-    // 500 (no leak: see the error handler) instead of a 400. Reachable by any authenticated caller who may use the field. The tests state the behaviour that SHOULD hold and are marked
-    // todo, so they run and report without failing the suite; the suggested fix (one `refine` on the shared string schemas) is a decision for the project owner.
+    // PHASE 7 FINDING (Low), FIXED in the security finalization: PostgreSQL text cannot hold a NUL byte; the text used to reach the database, the query failed and the answer was the
+    // generic 500. middlewares/rejectNulBytes.js now refuses a NUL in the path, the query and the body (keys and values, any depth) with the validation 400 before anything runs, and
+    // toAppError maps the two SQLSTATEs (22021, 22P05) to the same 400 as a backstop. The tests below were marked todo and now run as ordinary tests; the full matrix of locations
+    // is in tests/security/nul-byte-input.integration.test.js.
     const NUL = "a b";
-    test("a NUL byte in a SEARCH is a 400, not a 500", { todo: "reported in Phase 7: Low" }, async () => {
+    test("a NUL byte in a SEARCH is a 400, not a 500", async () => {
       const res = await h.req(w.admin, "get", `/api/users?search=${encode(NUL)}`);
       assert.equal(res.status, 400, JSON.stringify(res.body).slice(0, 200));
     });
-    test("a NUL byte in a NAME (user, organization, unit) is a 400, not a 500", { todo: "reported in Phase 7: Low" }, async () => {
+    test("a NUL byte in a NAME (user, organization, unit) is a 400, not a 500", async () => {
       const user = await h.req(w.admin, "post", "/api/users", { name: NUL, email: "nul@example.com", password: PASSWORD, role: "EMPLOYEE", orgUnitId: w.units.sales.id });
       const unit = await h.req(w.admin, "post", "/api/org-units", { name: NUL, parentId: w.units.hq.id });
       assert.deepEqual([user.status, unit.status], [400, 400], JSON.stringify([user.body, unit.body]).slice(0, 300));
@@ -207,8 +208,8 @@ describe("hostile input", () => {
         await h.req(w.admin, "post", "/api/users", { name: NUL, email: "nul@example.com", password: PASSWORD, role: "EMPLOYEE", orgUnitId: w.units.sales.id }),
         await h.req(w.admin, "post", "/api/org-units", { name: NUL, parentId: w.units.hq.id }),
       ]) {
-        assert.ok([400, 500].includes(res.status), String(res.status));
-        assert.ok(!/byte sequence|prisma|postgres|SELECT|INSERT|invalid input/i.test(JSON.stringify(res.body)), JSON.stringify(res.body));
+        assert.equal(res.status, 400, JSON.stringify(res.body).slice(0, 200)); // was: 400 or 500 (the finding); now exactly the validation answer
+        assert.ok(!/byte sequence|prisma|postgres|SELECT|INSERT|invalid input syntax/i.test(JSON.stringify(res.body)), JSON.stringify(res.body)); // "invalid input syntax" is PostgreSQL's wording; the application's own answer is "Invalid input"
         assert.ok(res.body.error.requestId, "the caller gets an id to quote");
       }
       await intact(before);

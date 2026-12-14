@@ -14,6 +14,11 @@ Contents: [Summary](#summary) · [Permission matrix](#permission-matrix) · [Aut
 > **Attendance was reviewed afterwards** (the attendance business logic work, a fourth change to the database: the non-overlap exclusion constraint, a tighter check-out answer for a manager, consistent list reads). The reference
 > for attendance is [ATTENDANCE.md](ATTENDANCE.md); **where this document differs on attendance, that document wins**. The statements affected below are marked *Superseded by ATTENDANCE.md*.
 
+> **The security finalization came afterwards** (the audit trail's `TRUNCATE` protection, the NUL-byte guard, the verification of the approved decisions I1 to I6 at every layer). The reference is
+> [SECURITY-FINALIZATION.md](SECURITY-FINALIZATION.md) and [AUDIT-PROTECTION.md](AUDIT-PROTECTION.md); **where this document differs on those topics, those documents win** (the statements affected below are marked *Update 2026-12-14*).
+> In particular: I1 to I6 are **approved**; a manager sees every **other** manager as `id, name, email, role, isActive` only, **the managers of their own subtree included**; the NUL-byte `500` is a `400`; the owner's `TRUNCATE` of
+> `"AuditLog"` is refused (the owner can still switch the trigger off on purpose).
+
 ## Summary
 
 1. **The SUPER_ADMIN is a platform identity.** It creates Organizations and their ADMIN accounts, manages ADMIN accounts, subscription plans, optional modules and exceptions. It has no access to any Organization's
@@ -105,7 +110,8 @@ The same facts, as the routes enforce them first (the service then decides what 
 ## Tenant isolation and status codes
 
 - The Organization is always the one of the authenticated database user. A client-supplied `organizationId` is never proof of access: where it is accepted at all (the attendance list query, `POST /api/users` by an ADMIN) it
-  must equal the caller's own (`403` otherwise); `POST /api/org-units` and `GET /api/org-units/tree` no longer take it.
+  must equal the caller's own (`403` otherwise); `POST /api/org-units` and `GET /api/org-units/tree` no longer take it. *Update 2026-12-14:* `PATCH /api/users/:id` by an EMPLOYEE answers `403` for an id that does not
+  exist, as it does for one that exists in another Organization (it was `404`, an existence probe): [SECURITY-FINALIZATION.md, section 5](SECURITY-FINALIZATION.md#5-tenant-isolation-and-the-403--404-policy).
 - **401** missing, invalid, expired or revoked token, inactive account, deactivated Organization. **403** a role that may not do it, a rule of the policy, a gate (`PASSWORD_CHANGE_REQUIRED`,
   `ORGANIZATION_SETUP_REQUIRED`, `MODULE_NOT_AVAILABLE`). **404** a resource of another Organization (and, for the SUPER_ADMIN, an operational account). Error messages never carry data of another tenant.
 - The SUPER_ADMIN never inherits a tenant scope: `organizationScope`, `computeVisibleUnitIds` and every operational service refuse it with 403.
@@ -394,7 +400,7 @@ The integration tests build every test schema from `prisma/schema.sql` (see the 
   `T + 10.000 s` and refuses it at `T + 10.001 s` (`Attendance_void_only_accidental`), and the same two points move with the threshold. That was done in the rehearsal on the restored copy (checks 3.02 and 3.05 of the 49); the API test
   (`tests/attendance/accidental-checkout`) uses coarse points (a session aged 3 s is voided, one aged 30 s is not) and names `tests/database/attendance-void` as the place of the permanent SQL-level version.
 - **Known and unchanged**: three tests are marked `todo` in the whole suite. Two (`tests/users/hostile-input`) describe a behaviour that should hold but does not: a NUL byte in a text field (a search, a name) answers `500`
-  instead of `400` (a Phase 7 finding, severity Low, not part of this task). The third (`tests/process-guards`) needs a test database and is older than Phase 10.
+  instead of `400` (a Phase 7 finding, severity Low, not part of this task). The third (`tests/process-guards`) needs a test database and is older than Phase 10. *Update 2026-12-14: the two NUL-byte tests are ordinary passing tests now (the finding is fixed); only the `process-guards` `todo` remains.*
 
 ## Open decisions
 
@@ -410,7 +416,7 @@ None of these was settled by guessing: each is implemented as the approved text 
 | I3 | Does ADMIN activation/deactivation cover ADMIN accounts? | **no**: only MANAGER and EMPLOYEE; ADMIN accounts only by the SUPER_ADMIN | `MANAGEABLE_ROLES[ADMIN]` (and `CREATABLE_ROLES[ADMIN]`) in `permissions.js`; the last-ADMIN protection already holds |
 | I4 | Is module activation separate from plan assignment? | **yes**: assigning a plan activates nothing; a SUPER_ADMIN activates | a code change in `setSubscription` (create/enable `OrganizationModule` rows for the plan's modules); the database already keeps the two apart |
 | I5 | Are transfers and the assignment/transfer histories core capabilities? | **yes**: not module-gated | add a module for them and `requireModule(code)` on those routers; today there is none and `Module` has only `ATTENDANCE` |
-| I6 | May a manager see all managers' account information in the Organization? | **yes**, `id, name, email, role, isActive` only; not their unit, not their attendance | `MANAGER_SEES_ALL_MANAGERS = true` in `permissions.js`: `false` limits a manager to their subtree again |
+| I6 | May a manager see all managers' account information in the Organization? | **yes**, `id, name, email, role, isActive` only; not their unit, not their attendance. *Update 2026-12-14: approved, and made literal: this holds for the managers of the caller's own subtree too, who used to be shown in full ([SECURITY-FINALIZATION.md](SECURITY-FINALIZATION.md#7-deviations-found-and-fixed), D1).* | `MANAGER_SEES_ALL_MANAGERS = true` in `permissions.js`: `false` limits a manager to their subtree again |
 
 Other open points:
 
@@ -425,7 +431,8 @@ Other open points:
 - **Least privilege.** The application role still has table-level UPDATE on `User` and `Organization` (the new `setupCompletedAt` is protected by its trigger, not by a column privilege). Column-level UPDATE on both would narrow
   it further; it was left as it was.
 - **A NUL byte in a text field still answers `500`.** PostgreSQL text cannot hold it; the request reaches the database and fails there (the generic error, no leak). A Phase 7 finding of severity Low, unchanged by this task
-  (the tests that describe the right behaviour, `400`, are marked `todo`). A `refine` on the shared string schemas would close it.
+  (the tests that describe the right behaviour, `400`, are marked `todo`). A `refine` on the shared string schemas would close it. *Update 2026-12-14: **fixed**. A guard (`middlewares/rejectNulBytes.js`) answers `400 VALIDATION_ERROR`
+  before authentication and `toAppError` maps SQLSTATE `22021` / `22P05` to the same `400`; the two `todo` tests are ordinary tests now: [SECURITY-FINALIZATION.md, section 3](SECURITY-FINALIZATION.md#3-nul-byte-input).*
 - **The frontend and the Postman collection were not updated.** The SUPER_ADMIN screens that list units, employees or attendance, the "first unit" field of the organization dialog, the manager's status control and the
   onboarding step are the follow-up; the backend now answers 403 / 400 where the old screens expected data.
 

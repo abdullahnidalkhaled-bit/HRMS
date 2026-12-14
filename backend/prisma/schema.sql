@@ -1,5 +1,5 @@
 -- A SNAPSHOT of the structure of the HRMS database, generated with pg_dump (schema only) from the live database "hrms-system-db" on 2026-12-14, after the
--- onboarding / subscription / module / accidental-check-out / attendance non-overlap changes. It is NOT a migration and has no history: it exists so that the integration tests can
+-- onboarding / subscription / module / accidental-check-out / attendance non-overlap / audit-trail truncate-protection changes. It is NOT a migration and has no history: it exists so that the integration tests can
 -- build a disposable schema with the real tables, constraints, indexes, functions and triggers (tests/support/db.js, buildSchema), and as a readable record of
 -- what the database holds. The database of the application is changed directly (README, "Database"); regenerate this file from it afterwards:
 --   pg_dump --schema-only --no-owner --no-privileges -n public --exclude-table=_prisma_migrations ... and strip the "public." qualification.
@@ -1531,6 +1531,16 @@ CREATE TRIGGER "Attendance_work_date_consistency" BEFORE INSERT OR UPDATE OF "wo
 --
 
 CREATE TRIGGER "AuditLog_append_only" BEFORE DELETE OR UPDATE ON "AuditLog" FOR EACH ROW EXECUTE FUNCTION audit_log_is_append_only();
+
+ALTER TABLE "AuditLog" ENABLE ALWAYS TRIGGER "AuditLog_append_only";
+
+--
+-- Name: AuditLog AuditLog_no_truncate; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER "AuditLog_no_truncate" BEFORE TRUNCATE ON "AuditLog" FOR EACH STATEMENT EXECUTE FUNCTION audit_log_is_append_only();
+
+ALTER TABLE "AuditLog" ENABLE ALWAYS TRIGGER "AuditLog_no_truncate";
 
 --
 -- Name: EmployeeUnitHistory EmployeeUnitHistory_append_only; Type: TRIGGER; Schema: public; Owner: -

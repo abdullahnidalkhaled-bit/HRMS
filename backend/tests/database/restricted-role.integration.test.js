@@ -310,13 +310,18 @@ describe("the application runs as a restricted database role", () => {
       assert.deepEqual(await original(), before);
     });
 
-    test("the trigger is attached to AuditLog, enabled for every session (origin), and the application role cannot switch it off", async () => {
+    test("the triggers are attached to AuditLog, enabled for EVERY session (ALWAYS: also under session_replication_role = replica), and the application role cannot switch them off", async () => {
       const [trigger] = await h.sql(`SELECT t.tgenabled::text AS enabled, pg_get_triggerdef(t.oid) AS def FROM pg_trigger t WHERE t.tgrelid = '"AuditLog"'::regclass AND t.tgname = 'AuditLog_append_only'`);
-      assert.equal(trigger.enabled, "O");
+      assert.equal(trigger.enabled, "A"); // was "O" (origin only) until the audit-trail protection: a session in replica mode skipped it
       assert.match(trigger.def, /BEFORE DELETE OR UPDATE ON .*"AuditLog" FOR EACH ROW EXECUTE FUNCTION audit_log_is_append_only\(\)/);
+      const [truncate] = await h.sql(`SELECT t.tgenabled::text AS enabled, pg_get_triggerdef(t.oid) AS def FROM pg_trigger t WHERE t.tgrelid = '"AuditLog"'::regclass AND t.tgname = 'AuditLog_no_truncate'`);
+      assert.equal(truncate.enabled, "A");
+      assert.match(truncate.def, /BEFORE TRUNCATE ON .*"AuditLog" FOR EACH STATEMENT EXECUTE FUNCTION audit_log_is_append_only\(\)/);
       for (const statement of [
         `ALTER TABLE "AuditLog" DISABLE TRIGGER "AuditLog_append_only"`,
+        `ALTER TABLE "AuditLog" DISABLE TRIGGER "AuditLog_no_truncate"`,
         `DROP TRIGGER "AuditLog_append_only" ON "AuditLog"`,
+        `DROP TRIGGER "AuditLog_no_truncate" ON "AuditLog"`,
         `SET session_replication_role = replica`,
       ]) {
         const error = await h.failure(rt.$executeRawUnsafe(statement));

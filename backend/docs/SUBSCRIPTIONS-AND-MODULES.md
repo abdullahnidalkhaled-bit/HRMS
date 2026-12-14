@@ -435,6 +435,14 @@ These are implemented as written; each is one change if you decide otherwise.
 | **Plan changes never activate or deactivate anything.** | `setSubscription` never touches `OrganizationModule` | n/a (approved rule, I4) |
 | **A plan-level change takes effect at once for every Organization on the plan.** | `PUT /plans/:id/modules/:code` locks the affected Organizations first | n/a |
 
+**Update 2026-12-14 (security finalization).** Decision I4 was re-verified against every path in the code, the database and the jobs that could activate a module ([SECURITY-FINALIZATION.md, section 4](SECURITY-FINALIZATION.md#4-the-approved-decisions-i1-to-i6-at-every-layer)).
+The inventory, with the test that proves each verdict (`tests/security/i4-subscription-security-regression.integration.test.js`): the **only request path** that sets `OrganizationModule.isEnabled` is
+`PUT /api/organizations/:id/modules/:code` (SUPER_ADMIN, the service re-checks the role, entitlement is required by the service **and** the trigger `OrganizationModule_activation_requires_entitlement`); the only other writer is the
+first-run seed (`prisma/seed.js` -> `utils/organization.ensureInstallationOrganization`), which no request reaches and which writes nothing when an Organization exists; every other operation (assigning, changing or removing a plan,
+suspending and reactivating, plan-module entitlement, plan and catalog changes, exceptions, organization creation, the attendance cleanup job) leaves every `OrganizationModule` row unchanged, `updatedAt` included.
+One defect was found and fixed in that seed: it activated **every** module of the catalog, so a catalog with a second module that `LEGACY_FULL` does not include would have crashed a fresh install against the trigger above
+(it was not an I4 violation: the trigger refused it). It now activates only the modules the plan entitles (`isActive`, with an active `PlanModule` of the plan), like the test fixtures.
+
 ## 13. Test coverage
 
 The files, by area (the exact counts of the final runs are in the table after this one):
@@ -452,7 +460,8 @@ The files, by area (the exact counts of the final runs are in the table after th
 | the application role's privileges, table by table and column by column | `tests/database/restricted-role.integration.test.js`, `tests/database/db-roles-script.integration.test.js` |
 | the policy (`assertCanReadOwnSubscription`, `assertPlatformAdmin`, the pinned exports) and every route against SUPER_ADMIN, MANAGER, EMPLOYEE | `tests/authorization/permissions-policy.unit.test.js`, `tests/authorization/route-inventory.integration.test.js`, `tests/authorization/matrix.integration.test.js` |
 | audit of the sensitive operations, in the same transaction, without secrets | `tests/audit/phase10-audit.integration.test.js` |
-| the harness counts of the snapshot (tables, functions, triggers) | `tests/integration/database.integration.test.js` |
+| the harness counts of the snapshot (tables, functions, triggers; the trigger count is **31** since the audit trail's `TRUNCATE` trigger, [AUDIT-PROTECTION.md](AUDIT-PROTECTION.md)) | `tests/integration/database.integration.test.js` |
+| **I4 and the security rules, verified afterwards** (30 tests): every code path that could set `isEnabled`, plan assignment and every other operation leaving every `OrganizationModule` row byte-identical, mass assignment, identifiers, the ADMIN's read route, audit atomicity, the lock order under concurrency | `tests/security/i4-subscription-security-regression.integration.test.js` |
 
 ### Counts
 
@@ -470,4 +479,4 @@ Measured when the subscription work was finished (each file also run on its own)
 | `tests/database/module-integrity.integration.test.js` (updated) | 42 |
 | `tests/organizations/subscriptions-modules.integration.test.js` (updated) | 43 |
 
-**The complete backend suite, twice in a row on the final code:** 2079 tests, 2076 pass, 0 fail, 0 cancelled, 0 skipped, 3 `todo` (the two known NUL-byte tests and one `todo` in `process-guards`), exit code 0 both times (238 s and 256 s); no test schema or role was left in the test database. Before the subscription work the suite had 1818 tests. What the tests cannot do: the API cannot pin the database clock, so time-dependent behaviour is proved at database level; the application was not run end to end against `hrms-system-db` (the tests use disposable schemas; the live database was checked with read-only SQL).
+**The complete backend suite, twice in a row on the final code:** 2079 tests, 2076 pass, 0 fail, 0 cancelled, 0 skipped, 3 `todo` (the two known NUL-byte tests and one `todo` in `process-guards`; *the two NUL-byte tests are ordinary passing tests since 2026-12-14*), exit code 0 both times (238 s and 256 s); no test schema or role was left in the test database. Before the subscription work the suite had 1818 tests. What the tests cannot do: the API cannot pin the database clock, so time-dependent behaviour is proved at database level; the application was not run end to end against `hrms-system-db` (the tests use disposable schemas; the live database was checked with read-only SQL).

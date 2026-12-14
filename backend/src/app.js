@@ -4,6 +4,7 @@ const cors = require('cors');
 const { corsOrigins } = require('./config/env');
 const { requestId, httpLogger } = require('./middlewares/observability');
 const { ipLimiter } = require('./middlewares/rateLimit');
+const rejectNulBytes = require('./middlewares/rejectNulBytes');
 const { notFound, errorHandler } = require('./middlewares/errorHandler');
 
 const app = express();
@@ -19,6 +20,7 @@ app.use(helmet({ strictTransportSecurity: false }));
 app.use(cors({ origin: corsOrigins.length ? corsOrigins : false }));
 app.use(ipLimiter); // coarse per-IP guard; the login route has its own layers, and users have a per-user limit
 app.use(express.json({ limit: '10kb' }));
+app.use(rejectNulBytes); // a NUL character in the path, query or body is invalid input: a 400 here, not a database error (a 500) later
 
 app.use('/api/auth', require('./modules/auth/auth.routes'));
 app.use('/api/users', require('./modules/employee-transfers/employee-transfers.routes')); // /:id/transfer(s): BEFORE the users router (no router-level middleware: see its routes file)
