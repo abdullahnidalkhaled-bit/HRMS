@@ -134,8 +134,8 @@ describe("service-level authorization", () => {
       const ids = list.data.map((u) => u.id);
       assert.ok(ids.includes(w.employee.id) && ids.includes(w.manager.id));
       assert.ok(!ids.includes(w.outsider.id) && !ids.includes(other.employee.id));
-      assert.ok(ids.includes(w.outsiderManager.id), "the other MANAGER of the Organization is listed (I6) ...");
-      assert.deepEqual(Object.keys(list.data.find((u) => u.id === w.outsiderManager.id)).sort(), ["email", "id", "isActive", "name", "role"], "... as account information only");
+      assert.ok(!ids.includes(w.outsiderManager.id), "the MANAGER of another unit is not listed (I6: only the managers of the caller's own unit and the units below it are)");
+      assert.equal(list.meta.total, ids.length, "and the total counts only what the manager may see");
       const named = await refusal(usersService.listUsers(actor, { page: 1, limit: 100, organizationId: other.organization.id }));
       assert.equal(named?.status, 403, "a manager cannot name another Organization");
     });

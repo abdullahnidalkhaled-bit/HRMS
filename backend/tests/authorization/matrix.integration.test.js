@@ -282,14 +282,14 @@ describe("authorization matrix: every route x anonymous / EMPLOYEE / MANAGER / A
   });
 
   describe("what each role is allowed to SEE", () => {
-    test("a MANAGER lists their own unit tree and the other MANAGERS of the Organization (account information only), an ADMIN lists everybody", async () => {
+    test("a MANAGER lists their own unit tree and nobody else - the managers of other units are not listed at all - an ADMIN lists everybody", async () => {
       const w = await seedWorld();
       const emails = (res) => res.body.data.map((u) => u.email).sort();
 
       const asManager = await h.req(w.manager, "get", "/api/users?limit=100");
-      assert.deepEqual(emails(asManager), [w.manager.email, w.employee.email, w.peer.email, w.outsiderManager.email].sort(), "the subtree, and the other manager - never the employee of another unit");
-      const other = asManager.body.data.find((u) => u.id === w.outsiderManager.id);
-      assert.deepEqual(Object.keys(other).sort(), ["email", "id", "isActive", "name", "role"], "of a manager outside their unit a manager sees the account information, never the unit");
+      assert.deepEqual(emails(asManager), [w.manager.email, w.employee.email, w.peer.email].sort(), "the subtree only - neither the employee nor the manager of another unit");
+      assert.equal(asManager.body.meta.total, 3, "and the total counts what they may see");
+      assert.ok(!asManager.body.data.some((u) => u.id === w.outsiderManager.id), "a manager outside their unit is not in the list");
 
       const asAdmin = await h.req(w.admin, "get", "/api/users?limit=100");
       assert.equal(asAdmin.body.meta.total, 6);

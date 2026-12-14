@@ -282,7 +282,7 @@ module events (`ORGANIZATION_SUBSCRIPTION_ASSIGNED` / `_CHANGED`, `ORGANIZATION_
 | assign a MANAGER to a unit (`PUT /api/managers/:id/assignment`) | **no** | yes, in their own Organization | no | no |
 | read a transfer or assignment history | **no** | their Organization's | **no** | their **own** transfer history only |
 | units: create, rename, move, deactivate | **no** (403) | their Organization (the first root unit completes the onboarding) | no | no |
-| read users | the **ADMIN accounts** only | their Organization | themselves, the non-manager people of their unit subtree, and the account information (`id, name, email, role, isActive`) of every other MANAGER of the Organization (those of their own subtree included: decision I6) | themselves |
+| read users | the **ADMIN accounts** only | their Organization | themselves, the non-manager people of their unit subtree, and the account information (`id, name, email, role, isActive`) of the other MANAGERS of their own unit and of the units below it - no manager outside that subtree (decision I6) | themselves |
 | read the unit tree | **no** (403) | their Organization | their subtree | their unit |
 | read team attendance (`GET /api/attendance`) | **no** (403) | their Organization (voided ones with `includeVoided=true`) | their own sessions + the sessions of the **EMPLOYEES** recorded in their current subtree | no |
 | read own attendance (`GET /api/attendance/me`) | **no** (403) | **no** (403) | yes (never voided ones) | yes (their own voided ones with `includeVoided=true`) |
@@ -423,13 +423,17 @@ and unauthenticated requests: they carry no decision about an account and would 
   active unit of an Organization.
 * A **MANAGER belongs to exactly one unit** (the `orgUnitId` of the account) and **several managers may share it**. A manager sees the employees
   **and the other managers** of their unit and of every unit below it (`GET /api/users`, `GET /api/org-units/tree`, team attendance), nobody
-  else. *(Superseded by the decision I6, verified on 2026-12-14: another manager is shown as account information only, `id, name, email, role, isActive`, those of the subtree included; their attendance is not shown at all.)* A manager cannot manage accounts, roles, transfers or attendance corrections, cannot assign other managers, and cannot change their own
+  else. *(Superseded by the decision I6, verified on 2026-12-14: another manager is shown as account information only, `id, name, email, role, isActive`, those of the subtree included, and no manager outside the subtree is shown at all; their attendance is not shown either.)* A manager cannot manage accounts, roles, transfers or attendance corrections, cannot assign other managers, and cannot change their own
   unit (403). Deactivating a manager touches nobody else: their employees stay exactly as they were.
 * An **ADMIN** manages the units and the manager assignments of their own Organization (another Organization's units and managers do not exist
   for them: 404, the answer for an unknown id). *Superseded in Phase 10:* a **SUPER_ADMIN** no longer does so in any Organization: units, assignments and transfers are the business of the Organization's
   ADMIN only (403 for the platform identity).
-* A manager's view of **other managers** (Phase 10): every MANAGER of the Organization is visible to a manager as account information only (`id, name, email, role, isActive`), whatever their unit; their
-  unit, their attendance and any unit outside the subtree stay hidden.
+* A manager's view of **other managers** (decision I6, corrected on 2026-12-14; *this supersedes the Phase 10 wording "every MANAGER of the Organization ... whatever their unit"*): a manager sees the managers of their **own unit**
+  (the unit of their authenticated account; several managers may share it and they see one another) and of **every unit below it**, and of nobody else, as account information only (`id, name, email, role, isActive`); their unit and
+  their attendance stay hidden. A manager of an **ancestor** unit, of a **sibling** unit, of **another branch** or of **another Organization** is outside the scope: absent from `GET /api/users` (the scope is part of the database
+  query, so the page and `meta.total` count only what the caller may see) and `403 FORBIDDEN` ("You are not allowed to view this user") for `GET /api/users/:id` (`404` for another Organization). There is no switch for it: the constant
+  that used to widen it (`MANAGER_SEES_ALL_MANAGERS`) was removed. *Known consequence of the approved reading:* the subtree is structural, so a manager account left in a **deactivated** unit below the caller (only an inactive one can
+  remain there: a unit with active users cannot be deactivated) is still listed by `GET /api/users`, while `GET /api/org-units/:id/managers` and the unit tree no longer show that unit.
 
 ### Endpoints
 
@@ -1219,7 +1223,7 @@ diagnostics. PostgreSQL 18 is not tested and not claimed.
 | Security finalization: the audit trail cannot be emptied or rewritten by any role without deliberately disabling a trigger (real roles, real statements, the cascade and replica-role routes, the owner's residual, the fixture helper `h.truncateTables`) | `tests/security/audit-log-protection…` |
 | Security finalization: NUL bytes in input (every endpoint and field that takes a client string, every placement, no mutation, valid Unicode; the guard and the `toAppError` backstop without a database) | `tests/security/nul-byte-input…`, `tests/security/nul-byte-unit…`, `tests/users/hostile-input…` |
 | Security finalization: I1 and I2 across the whole backend (leak scans, an independent oracle, query spies, forged actors and tokens, races) | `tests/security/i1-i2…` |
-| Security finalization: I3, I5 and I6 (an ADMIN never administers an ADMIN at route, service and database; transfers stay core in five module states; a MANAGER sees only the account information of other managers; uniform 403 / 404) | `tests/security/i3-i5-i6…`, `tests/managers/manager-visibility-phase10…` |
+| Security finalization: I3, I5 and I6 (an ADMIN never administers an ADMIN at route, service and database; transfers stay core in five module states; a MANAGER sees only the account information of the other managers of their own unit and the units below it; uniform 403 / 404) | `tests/security/i3-i5-i6…`, `tests/managers/manager-visibility-phase10…` |
 | Security finalization: I4 and the subscription security rules (no path activates a module but the SUPER_ADMIN's activation; mass assignment; identifiers; audit atomicity; the Organization-row lock order under concurrency) | `tests/security/i4…` |
 | the files, the decisions and the open observations of the security finalization | [docs/SECURITY-FINALIZATION.md, sections 4 and 10](docs/SECURITY-FINALIZATION.md#10-security-regression-test-map) |
 
@@ -1236,8 +1240,8 @@ All routes except the public ones below require `Authorization: Bearer <token>`.
 | POST | /api/auth/forgot-password | public | Sends a reset link; always answers 202, whether or not the e-mail exists |
 | POST | /api/auth/reset-password | public | Sets a new password with the token of the link; revokes all tokens |
 | POST | /api/users | SUPER_ADMIN (ADMIN accounts only, names `organizationId`), ADMIN (MANAGER and EMPLOYEE accounts of their Organization) | Create user |
-| GET | /api/users | SUPER_ADMIN (the ADMIN accounts only; may narrow by `organizationId`), ADMIN (own Organization), MANAGER (themselves and the non-managers of their tree in full; **every other manager**, in the tree or not, as account information only: `id, name, email, role, isActive`) | List, filters: `orgUnitId, role, isActive, search, organizationId (SUPER_ADMIN), page, limit` |
-| GET | /api/users/:id | self, MANAGER (a non-manager of their tree in full; another manager, in the tree or not, as account information only), ADMIN (own Organization), SUPER_ADMIN (an ADMIN or SUPER_ADMIN account only) | Get one |
+| GET | /api/users | SUPER_ADMIN (the ADMIN accounts only; may narrow by `organizationId`), ADMIN (own Organization), MANAGER (themselves and the non-managers of their tree in full; **the other managers of their tree** as account information only: `id, name, email, role, isActive`; no manager outside it) | List, filters: `orgUnitId, role, isActive, search, organizationId (SUPER_ADMIN), page, limit` |
+| GET | /api/users/:id | self, MANAGER (a non-manager of their tree in full; another manager of their tree as account information only; a manager outside it: `403`), ADMIN (own Organization), SUPER_ADMIN (an ADMIN or SUPER_ADMIN account only) | Get one |
 | PATCH | /api/users/:id | SUPER_ADMIN (ADMIN accounts), ADMIN (MANAGER and EMPLOYEE accounts), MANAGER (`{ isActive }` only, an EMPLOYEE of their subtree), self (name, password) | Update |
 | DELETE | /api/users/:id | SUPER_ADMIN (ADMIN accounts), ADMIN (MANAGER and EMPLOYEE accounts) | Deactivate (soft delete) |
 | POST | /api/org-units | ADMIN (Phase 10: no longer SUPER_ADMIN) | Create unit (`parentId` optional; the first unit of an Organization in setup must be a root unit and completes the setup) |
@@ -1387,7 +1391,7 @@ password hashes never selected in responses, internal errors never leaked (singl
 - **API compatibility notes (Phase 10).** Behaviour that changed on purpose: a SUPER_ADMIN is a platform identity and gets `403` (or `404` for an operational account) on the units, the unit tree, managers, transfers, the
   employee and manager lists, every attendance route and the corrections, and can no longer create a MANAGER or an EMPLOYEE; `POST /api/organizations` takes no `unitName` and creates no unit, and the Organization is
   *in setup* until its ADMIN creates the first root unit (everything else is `403 ORGANIZATION_SETUP_REQUIRED` meanwhile); `POST /api/org-units` and `GET /api/org-units/tree` no longer take or accept `organizationId`;
-  `GET /api/attendance/me` is `403` for an ADMIN and a SUPER_ADMIN; a manager's team attendance no longer contains other managers' sessions; a manager sees every other manager's account information and may activate or deactivate
+  `GET /api/attendance/me` is `403` for an ADMIN and a SUPER_ADMIN; a manager's team attendance no longer contains other managers' sessions; a manager sees the account information of the other managers of their subtree (*corrected on 2026-12-14: the first Phase 10 reading was every manager of the Organization*) and may activate or deactivate
   the employees of their subtree; every attendance route is `403 MODULE_NOT_AVAILABLE` for an Organization without the module; the check-out response has `voided`. **The frontend and the Postman collection were not
   updated**: the SUPER_ADMIN screens that list units or employees, and the "first unit" field of the organization dialog, will fail against this backend and need a follow-up.
 - **API compatibility notes (attendance review).** A MANAGER whose check-out is voided now receives only `{ "voided": true }` (no session id or times; an EMPLOYEE still gets the session plus `voided`, `voidedAt`, `voidReason`);
@@ -1400,9 +1404,15 @@ password hashes never selected in responses, internal errors never leaked (singl
 - **A NUL byte in a text field answered `500`** (PostgreSQL text cannot hold it; a Phase 7 finding of severity Low). *Fixed on 2026-12-14:* `middlewares/rejectNulBytes.js` answers `400 VALIDATION_ERROR` for a NUL in the path, query or body
   **before authentication**, and `toAppError` maps SQLSTATE `22021` / `22P05` to the same `400`; the two tests that were marked `todo` are ordinary tests now: [docs/SECURITY-FINALIZATION.md](docs/SECURITY-FINALIZATION.md#3-nul-byte-input).
 - **API compatibility notes (security finalization).** A request with a NUL character in the path, query or body is `400 VALIDATION_ERROR` (before `401` / `403`); a MANAGER receives only `{ id, name, email, role, isActive }` for **every
-  other manager**, in their subtree or not (before, the managers of the subtree came back in full: `orgUnitId`, `createdAt`, `updatedAt`, `mustChangePassword` are gone for them); `PATCH /api/users/:id` by an EMPLOYEE on an id that does
+  other manager of their subtree** and sees no manager outside it (the managers of the subtree used to come back in full: `orgUnitId`, `createdAt`, `updatedAt`, `mustChangePassword` are gone for them; the managers outside it used to be
+  listed as limited views and are now absent from `GET /api/users` and its `meta.total`, and `GET /api/users/:id` of one is `403`, it was `200`); `PATCH /api/users/:id` by an EMPLOYEE on an id that does
   not exist is `403` (it was `404`, which let an EMPLOYEE probe the ids of other Organizations). **The frontend and the Postman collection were not changed.** Details: [docs/SECURITY-FINALIZATION.md, section 9](docs/SECURITY-FINALIZATION.md#9-api-contract-changes-for-the-future-frontend-and-postman).
-- **Approved decisions I1 to I6** are enforced across route, service and query (and by the database where it can know) and were verified by `tests/security/`: [docs/SECURITY-FINALIZATION.md, section 4](docs/SECURITY-FINALIZATION.md#4-the-approved-decisions-i1-to-i6-at-every-layer). Open observations (the unit-managers route, `TRUNCATE` of the other
+- **Manager visibility scope (Stage B correction, 2026-12-14).** Verifying I6 found that a manager could list and read **every** manager of the Organization (as limited views), contrary to the rule that a manager sees the managers of
+  their own unit and of the units below it only. Fixed: `GET /api/users` puts the scope in the database query (the page and `meta.total` follow it), `GET /api/users/:id` answers `403` for a manager outside it, and
+  `MANAGER_SEES_ALL_MANAGERS` was removed (there is no switch). `GET /api/org-units/:id/managers` is unchanged (`{ id, name, email, isActive }`, own subtree only); its user query now also carries the Organization. Managers left in a
+  deactivated unit of the subtree stay listed by `GET /api/users` (approved: no new active-unit policy). **The frontend and the Postman collection were not changed**: a manager's user list no longer contains managers outside their
+  subtree, and `GET /api/users/:id` of one is `403` (it was `200`). Details: [docs/SECURITY-FINALIZATION.md, section 7 (D5)](docs/SECURITY-FINALIZATION.md#7-deviations-found-and-fixed).
+- **Approved decisions I1 to I6** are enforced across route, service and query (and by the database where it can know) and were verified by `tests/security/`: [docs/SECURITY-FINALIZATION.md, section 4](docs/SECURITY-FINALIZATION.md#4-the-approved-decisions-i1-to-i6-at-every-layer). Open observations (`TRUNCATE` of the other
   append-only tables, the services trusting their actor) are listed in [section 8](docs/SECURITY-FINALIZATION.md#8-open-decisions-and-observations) of that document.
 - **Open decisions of Phase 10** (no temporary-password generation for ADMIN recovery, the readings I1 to I6 (*approved since, and verified: [docs/SECURITY-FINALIZATION.md](docs/SECURITY-FINALIZATION.md)*), the 1 to 60 second range of the threshold, the shape of the ADMIN-management API) are listed with the one-line change
   that would flip each in [docs/PHASE-10-AUTHORIZATION-AND-DATABASE.md](docs/PHASE-10-AUTHORIZATION-AND-DATABASE.md#open-decisions).

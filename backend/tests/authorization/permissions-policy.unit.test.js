@@ -52,16 +52,16 @@ describe("the model of the policy: roles, constants, and what no longer exists",
     assert.deepEqual(permissions.ORGANIZATION_ROLES, [ADMIN, MANAGER, EMPLOYEE], "everybody but the platform identity belongs to an organization");
   });
 
-  test("the readings of the requirement text that the Phase 2.0 report flagged are ONE constant each", () => {
+  test("the readings of the requirement text that the Phase 2.0 report flagged are ONE constant each (I6 is none: it is the subtree, below)", () => {
     assert.deepEqual(permissions.MANAGER_TEAM_ATTENDANCE_ROLES, [EMPLOYEE], "I1: a manager's team attendance is the sessions of EMPLOYEES (and their own), not of other managers");
-    assert.equal(permissions.MANAGER_SEES_ALL_MANAGERS, true, "I6: a manager sees the account information of every manager of the organization");
     assert.deepEqual(permissions.MANAGER_MANAGEABLE_ROLES, [EMPLOYEE], "a manager activates and deactivates EMPLOYEES, nobody else");
     // I2 is not exported as a constant: it is what voidedAttendanceVisibility answers for a MANAGER (pinned below)
     assert.equal(permissions.voidedAttendanceVisibility(actor[MANAGER]), null, "I2: a manager sees no voided session");
   });
 
   test("FAIL-CLOSED REFACTOR: the exports of the old model are gone, so nobody can still mean 'SUPER_ADMIN or ADMIN' by 'administrator'", () => {
-    for (const removed of ["ADMIN_ROLES", "isAdministrator"]) {
+    // MANAGER_SEES_ALL_MANAGERS: a manager sees the other managers of their own unit and the units below it, and no switch can widen that (I6)
+    for (const removed of ["ADMIN_ROLES", "isAdministrator", "MANAGER_SEES_ALL_MANAGERS"]) {
       assert.ok(!(removed in permissions), `${removed} must not be exported any more`);
       assert.equal(permissions[removed], undefined);
     }
@@ -73,7 +73,6 @@ describe("the model of the policy: roles, constants, and what no longer exists",
       "EMPLOYEE",
       "MANAGER",
       "MANAGER_MANAGEABLE_ROLES",
-      "MANAGER_SEES_ALL_MANAGERS",
       "MANAGER_TEAM_ATTENDANCE_ROLES",
       "MEMBER_ROLES",
       "ORGANIZATION_ROLES",

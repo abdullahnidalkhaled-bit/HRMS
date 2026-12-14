@@ -80,7 +80,7 @@ Result on the live database: 16 tables (15 + `_prisma_migrations`), **26 trigger
 | Create/manage organizations, plans, modules, exceptions | ✔ | ✘ | ✘ | ✘ |
 | Create / (de)activate **ADMIN** accounts (last active ADMIN protected) | ✔ | ✘ | ✘ | ✘ |
 | Create MANAGER/EMPLOYEE; (de)activate them | ✘ | ✔ (own org) | EMPLOYEES of own subtree, `isActive` only | ✘ |
-| List/read users | ADMIN accounts only | whole org | self, subtree, other managers' basic info (I6) | self |
+| List/read users | ADMIN accounts only | whole org | self, subtree (other managers in it: basic info only, I6) | self |
 | Units: create/update/deactivate | ✘ | ✔ | ✘ | ✘ |
 | Units: read tree | ✘ | whole org | own subtree | own unit |
 | Manager assignments, transfers | ✘ | ✔ | ✘ | own transfer history |
@@ -136,7 +136,7 @@ Implemented as the approved text reads, each isolated so one line flips it (`src
 | I3 | ADMIN manages only MANAGER and EMPLOYEE | n/a (also stated by your prompt) |
 | I4 | assigning a plan **does not activate** a module | auto-activate: a service change |
 | I5 | transfers and histories are core (not module-gated) | gate them: add `requireModule` |
-| I6 | manager sees every manager's `{id,name,email,role,isActive}` only | `MANAGER_SEES_ALL_MANAGERS = false` |
+| I6 | manager sees the `{id,name,email,role,isActive}` of the other managers of their own unit and the units below it, nobody else (*Phase 10 read it as every manager of the Organization; corrected 2026-12-14, the constant was removed*) | n/a: no switch, the scope is the manager's subtree |
 
 ## 14. Files added, modified, removed
 
@@ -151,7 +151,7 @@ Implemented as the approved text reads, each isolated so one line flips it (`src
 
 **Pending decisions (not made by me):**
 1. **ADMIN recovery.** The approved feature (a one-time, server-generated temporary password) is **not implemented**, as your prompt said not to invent it. Today: the e-mail forgot/reset flow, and a SUPER_ADMIN may set an ADMIN's password (chosen by the caller, forced change at next login, audited). Needed from you: lifetime, whether it is consumed at first login, route shape, format.
-2. **I1–I6** (section 13). *Update 2026-12-14: approved by the owner and verified across the backend at route, service and query level; one deviation (I6 for the managers of a manager's own subtree) was fixed: see [SECURITY-FINALIZATION.md](SECURITY-FINALIZATION.md#4-the-approved-decisions-i1-to-i6-at-every-layer).*
+2. **I1–I6** (section 13). *Update 2026-12-14: approved by the owner and verified across the backend at route, service and query level; one deviation (I6 for the managers of a manager's own subtree) was fixed, and a later correction (Stage B, 2026-12-14) narrowed I6 to the managers of the manager's own unit and the units below it: see [SECURITY-FINALIZATION.md](SECURITY-FINALIZATION.md#4-the-approved-decisions-i1-to-i6-at-every-layer).*
 3. **Audit TRUNCATE protection.** Measured on a scratch copy (rolled back): the **owner role can TRUNCATE `AuditLog`** (the append-only trigger is row-level); `hr_app` cannot (no privilege). Pre-existing. Option: a statement-level `BEFORE TRUNCATE` trigger with a declared maintenance setting (the project already uses that pattern); the test harness' `reset()` relies on owner TRUNCATE and would need that setting. **Resolved on 2026-12-14 for every role except the owner: see [AUDIT-PROTECTION.md](AUDIT-PROTECTION.md).** A statement-level `BEFORE TRUNCATE` trigger (`AuditLog_no_truncate`) refuses it for every role, also by `CASCADE`, and both audit triggers are `ENABLE ALWAYS` (the fifth database change, [AUDITLOG-APPLIED-CHANGES.sql](AUDITLOG-APPLIED-CHANGES.sql)); no maintenance setting was added: test fixtures switch that one trigger off inside their own transaction (`h.truncateTables`). The owner, a superuser, can still switch the protection off on purpose.
 4. **NUL byte** in a text field still answers a generic 500 (Phase 7 Low finding, not a leak, no state change; 2 `todo` tests record the desired 400). Proposed one-line `refine` on the shared string schemas — your decision, as Phase 7 left it. **Resolved on 2026-12-14**: a guard answers `400` before authentication and `toAppError` maps the two SQLSTATEs to the same `400`; the two `todo` tests are ordinary tests now: see [SECURITY-FINALIZATION.md](SECURITY-FINALIZATION.md#3-nul-byte-input).
 5. **Frontend and Postman (not updated; will break):** the organization dialog sends `unitName` (now 400); `permissions.js` still grants SUPER_ADMIN user listing, unit management, assignments, transfers and attendance; unit-tree hooks send `organizationId` (now 400); SUPER_ADMIN dashboard queries refused endpoints. Missing screens: onboarding, ADMIN-account tab, plan/module/exception management, manager status control, voided-session views. Postman: 154 requests; the create-organization body and SUPER_ADMIN operational requests are outdated. Needs a frontend phase.

@@ -33,8 +33,8 @@ function publicUser(actor, user) {
   return permissions.isSuperAdmin(actor) ? { ...visible, organizationId } : visible;
 }
 
-// What a MANAGER sees of ANOTHER manager of the Organization - in their own unit subtree or not (decision I6): the account information, nothing about
-// where that manager works - not their unit, not their attendance, not when the account was made.
+// What a MANAGER sees of ANOTHER manager of their own unit subtree (decision I6): the account information, nothing about where that manager works - not their unit,
+// not their attendance, not when the account was made. A manager outside the subtree is not seen at all.
 const limitedView = ({ id, name, email, role, isActive }) => ({ id, name, email, role, isActive });
 
 // ADMIN and SUPER_ADMIN: the identities that administer accounts (a SUPER_ADMIN the ADMIN accounts, an ADMIN the MANAGER and EMPLOYEE accounts of their Organization).
@@ -125,9 +125,9 @@ function resultingState(target, update) {
 
 // WHO may read ONE account, and HOW MUCH of it ("full" or "limited"). Anyone sees themselves. A SUPER_ADMIN sees the accounts it manages (ADMIN, SUPER_ADMIN): an
 // operational account - a MANAGER, an EMPLOYEE - does not exist for the platform identity (404). An ADMIN sees everyone in their Organization. A MANAGER sees the
-// people of their unit subtree, and the account information of every other MANAGER of the Organization (I6: "limited"). An EMPLOYEE sees only themselves. A user of
-// ANOTHER Organization does not exist for anybody (404, the answer for an unknown id: ids cannot be probed); a user of the caller's own Organization that they may not
-// see is a 403, as it was in Phase 1.
+// people of their own unit and of the units below it - another MANAGER among them as the account information only (I6: "limited") - and nobody else. An EMPLOYEE sees only
+// themselves. A user of ANOTHER Organization does not exist for anybody (404, the answer for an unknown id: ids cannot be probed); a user of the caller's own Organization
+// that they may not see (outside the manager's subtree included) is a 403, as it was in Phase 1.
 async function assertCanView(actor, target) {
   if (actor.id === target.id) return "full";
   if (permissions.isSuperAdmin(actor)) {
@@ -136,16 +136,15 @@ async function assertCanView(actor, target) {
   }
   permissions.assertSameOrganization(actor, target.organizationId, "User not found");
   if (actor.role === permissions.ADMIN) return "full";
-  if (actor.role === permissions.MANAGER) {
-    // I6: ANOTHER manager - of the caller's own subtree or of any other branch - is the account information and nothing more (id, name, email, role, isActive): not their unit, not
-    // when the account was made, not whether it must change its password. The people of the subtree who are not managers are shown in full.
-    if (target.role === permissions.MANAGER) {
-      if (permissions.MANAGER_SEES_ALL_MANAGERS) return "limited";
-    } else if (target.orgUnitId && (await getVisibleUnitIds(actor)).includes(target.orgUnitId)) {
-      return "full";
-    }
+  if (actor.role === permissions.MANAGER && (await isInManagerSubtree(actor, target))) {
+    return target.role === permissions.MANAGER ? "limited" : "full";
   }
   throw new AppError(403, "FORBIDDEN", "You are not allowed to view this user");
+}
+
+// The unit of the target is the manager's own unit or one below it: the scope of everything a manager reads about people (the list uses the same visible units).
+async function isInManagerSubtree(manager, target) {
+  return target.orgUnitId !== null && (await getVisibleUnitIds(manager)).includes(target.orgUnitId);
 }
 
 async function createUser(actor, data) {
@@ -212,14 +211,13 @@ async function createUser(actor, data) {
 }
 
 // SUPER_ADMIN: the ADMIN accounts (every Organization, or the one they narrow it to): never an operational account, so the filter on the role is not theirs to
-// remove. ADMIN: everyone in their Organization. MANAGER: themselves, the people of their unit subtree and - for each other MANAGER of the Organization - the
-// account information only (I6). EMPLOYEE: refused (the route says the same). Everybody but the platform identity is confined to their own Organization.
+// remove. ADMIN: everyone in their Organization. MANAGER: themselves and the people of their own unit and the units below it - another MANAGER among them as the account
+// information only (I6) - and nobody else. EMPLOYEE: refused (the route says the same). Everybody but the platform identity is confined to their own Organization.
 async function listUsers(actor, query) {
   if (![permissions.SUPER_ADMIN, permissions.ADMIN, permissions.MANAGER].includes(actor?.role)) {
     throw new AppError(403, "FORBIDDEN", "You are not allowed to do this");
   }
   const conditions = [];
-  let visible = null; // a MANAGER's own subtree: the people in it are shown in full - other managers excepted (I6: they are always the limited view)
 
   if (permissions.isSuperAdmin(actor)) {
     conditions.push({ role: permissions.ADMIN });
@@ -229,12 +227,8 @@ async function listUsers(actor, query) {
   }
 
   if (actor.role === permissions.MANAGER) {
-    visible = await getVisibleUnitIds(actor);
-    conditions.push({
-      OR: [{ id: actor.id }, { orgUnitId: { in: visible } }, ...(permissions.MANAGER_SEES_ALL_MANAGERS ? [{ role: permissions.MANAGER }] : [])],
-    });
-    // The other managers are in the list, so a filter by unit must not become a way to learn which unit they work in.
-    if (query.orgUnitId && !visible.includes(query.orgUnitId)) conditions.push({ id: { in: [] } });
+    // In the QUERY, not after it: the page and the total count what the manager may see and nothing else. Every filter below narrows this scope, none can widen it.
+    conditions.push({ OR: [{ id: actor.id }, { orgUnitId: { in: await getVisibleUnitIds(actor) } }] });
   }
   if (query.orgUnitId) conditions.push({ orgUnitId: query.orgUnitId });
   if (query.role) conditions.push({ role: query.role });
@@ -255,16 +249,16 @@ async function listUsers(actor, query) {
     prisma.user.findMany({
       where,
       select: INTERNAL_SELECT,
-      orderBy: { createdAt: "desc" },
+      // The id is the tie-breaker: users that share a createdAt must still have ONE place in the order, or a page repeats rows of the one before and skips others.
+      orderBy: [{ createdAt: "desc" }, { id: "desc" }],
       ...toPrisma(query),
     }),
     prisma.user.count({ where }),
   ]);
 
-  const inSubtree = (user) => user.id === actor.id || (user.orgUnitId !== null && visible.includes(user.orgUnitId));
-  const isOtherManager = (user) => user.id !== actor.id && user.role === permissions.MANAGER; // I6: the limited view, in the subtree or not
+  const isAnotherManagerOfMine = (user) => actor.role === permissions.MANAGER && user.id !== actor.id && user.role === permissions.MANAGER; // I6
   return {
-    data: data.map((user) => (visible && (isOtherManager(user) || !inSubtree(user)) ? limitedView(user) : publicUser(actor, user))),
+    data: data.map((user) => (isAnotherManagerOfMine(user) ? limitedView(user) : publicUser(actor, user))),
     meta: buildMeta(query, total),
   };
 }

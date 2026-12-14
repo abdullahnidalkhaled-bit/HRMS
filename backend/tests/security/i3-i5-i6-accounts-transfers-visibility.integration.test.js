@@ -1,7 +1,8 @@
 // SECURITY VERIFICATION of the approved decisions I3, I5 and I6, through the real app, the services called directly, and the database. Needs TEST_DATABASE_URL (README, "Testing").
 //   I3  an ADMIN manages MANAGER and EMPLOYEE accounts ONLY - never another ADMIN, never a SUPER_ADMIN; ADMIN accounts are the SUPER_ADMIN's.
 //   I5  employee transfers and their histories are CORE capabilities: no optional module gates them, and they stay authorized.
-//   I6  a MANAGER sees ONLY { id, name, email, role, isActive } about OTHER managers of their Organization - no attendance, no unit, no subtree, nothing else, anywhere.
+//   I6  a MANAGER sees ONLY { id, name, email, role, isActive } about the OTHER managers of their own unit and of the units below it - no attendance, no unit, no subtree, nothing else,
+//       anywhere - and NOTHING at all of a manager of an ancestor unit, a sibling unit, another branch or another Organization (absent from lists and totals, 403 by id).
 //
 // INVENTORY, verified in the code (src/modules/*, src/utils/permissions.js) - the endpoints that create / change / activate / deactivate / re-role / re-password / transfer / assign
 // an ACCOUNT, and the verdict for I3:
@@ -13,8 +14,8 @@
 //   POST   /api/auth/forgot-password, /reset-password, /logout   unauthenticated / own account: a reset token goes to the OWNER's mailbox, never to the caller   I3 ok
 //   (units, Organizations, subscriptions, modules, attendance corrections: not accounts)
 // and the endpoints that show user objects to a MANAGER (I6):
-//   GET /api/users, GET /api/users/:id       the other managers: limitedView() - every other manager, in the caller's subtree or not (fixed from 'outside the subtree only': see the test marked LITERAL I6)
-//   GET /api/org-units/:id/managers          the managers of a unit of the caller's OWN subtree: { id, name, email, isActive } (no role: they are all managers)   (observation O1)
+//   GET /api/users, GET /api/users/:id       the other managers OF THE SUBTREE: limitedView(); a manager outside it is not listed and is a 403 by id
+//   GET /api/org-units/:id/managers          the managers of a unit of the caller's OWN subtree: { id, name, email, isActive } (no role: they are all managers) - inside the rule
 //   GET /api/org-units/tree, /:id            units, never users; _count.users is a number
 //   PATCH /api/users/:id                     the one thing a manager may do: { isActive } of an EMPLOYEE of their subtree (the answer is that employee)
 //   GET /api/attendance                      rows of the caller and of the EMPLOYEES of their subtree, each with user { id, name, orgUnitId } (I1)
@@ -508,13 +509,13 @@ describe("I3 / I5 / I6: who administers accounts, what stays core, what a manage
   });
 
   // =====================================================================================================================
-  describe("I6: a MANAGER sees ONLY { id, name, email, role, isActive } of other managers", () => {
+  describe("I6: a MANAGER sees ONLY { id, name, email, role, isActive } of the other managers of their own unit and the units below it - and no other manager at all", () => {
     const list = async (actor, query = "") => {
       const res = await h.req(actor, "get", `/api/users${query}`);
       assert.equal(res.status, 200, `${query}: ${JSON.stringify(res.body)}`);
       return res.body;
     };
-    const OUTSIDE = () => [w.outsiderManager, x.aboveManager, x.emptyManager, x.inactiveManager]; // other managers, NOT in the caller's subtree
+    const OUTSIDE = () => [w.outsiderManager, x.aboveManager, x.emptyManager, x.inactiveManager]; // other managers, NOT in the caller's subtree: another branch, the unit above, no unit at all (an inactive one)
     const INSIDE = () => [x.coManager, x.subManager]; // other managers INSIDE the caller's subtree
     const HIDDEN = ["orgUnitId", "mustChangePassword", "createdAt", "updatedAt", "organizationId", "passwordHash", "tokenVersion", "managedUnits", "subtree", "attendance", "unit", "orgUnit"];
     const assertLimited = (view, user, label) => {
@@ -523,17 +524,17 @@ describe("I3 / I5 / I6: who administers accounts, what stays core, what a manage
       for (const field of HIDDEN) assert.ok(!(field in view), `${label}: ${field}`);
     };
 
-    test("GET /api/users: every manager outside the caller's subtree - active or not - is exactly { id, name, email, role, isActive }; the total counts what the caller may see and nothing else", async () => {
+    test("GET /api/users: every other manager of the caller's subtree is exactly { id, name, email, role, isActive }; every manager outside it - active or not - is ABSENT; the total counts what the caller may see and nothing else", async () => {
       const body = await list(w.manager, "?limit=100");
       const byId = new Map(body.data.map((u) => [u.id, u]));
-      for (const user of OUTSIDE()) assertLimited(byId.get(user.id), user, "list");
-      const visible = [w.manager, w.employee, w.peer, x.teamEmployee, ...INSIDE(), ...OUTSIDE()];
+      for (const user of INSIDE()) assertLimited(byId.get(user.id), user, "list");
+      const visible = [w.manager, w.employee, w.peer, x.teamEmployee, ...INSIDE()];
       assert.deepEqual(body.data.map((u) => u.id).sort(), sortedIds(...visible));
       assert.equal(body.meta.total, visible.length, "no hidden row is counted");
-      for (const hidden of [w.admin, w.superAdmin, w.outsider, x.admin2, x.inactiveAdmin, o.admin, o.manager, o.employee]) assert.ok(!byId.has(hidden.id), `${hidden.id} must not be listed`);
+      for (const hidden of [...OUTSIDE(), w.admin, w.superAdmin, w.outsider, x.admin2, x.inactiveAdmin, o.admin, o.manager, o.employee]) assert.ok(!byId.has(hidden.id), `${hidden.id} must not be listed`);
     });
 
-    test("pagination, role filter, status filter, search by the visible fields and every filter together: other managers stay { id, name, email, role, isActive } on every page, the pages partition the set, the total is constant", async () => {
+    test("pagination, role filter, status filter, search by the visible fields and every filter together: the other managers of the subtree stay { id, name, email, role, isActive } on every page, no manager outside it is on any page or in any total, the pages partition the set, the total is constant", async () => {
       const everyone = new Map();
       for (const limit of [1, 2, 3]) {
         const seen = [];
@@ -550,16 +551,28 @@ describe("I3 / I5 / I6: who administers accounts, what stays core, what a manage
         }
         assert.equal(new Set(seen).size, seen.length, `limit ${limit}: no row twice`);
         assert.equal(seen.length, total, `limit ${limit}: no row missing`);
-        assert.deepEqual([...seen].sort(), sortedIds(w.manager, ...INSIDE(), ...OUTSIDE()), `limit ${limit}: the managers the caller may see, and no other`);
+        assert.deepEqual([...seen].sort(), sortedIds(w.manager, ...INSIDE()), `limit ${limit}: the managers the caller may see, and no other`);
+        assert.equal(total, 3, `limit ${limit}: the caller and the two managers of their subtree - nobody outside it is counted`);
       }
-      for (const user of OUTSIDE()) assertLimited(everyone.get(user.id), user, "paged list");
+      for (const user of INSIDE()) assertLimited(everyone.get(user.id), user, "paged list");
+      for (const user of OUTSIDE()) assert.ok(!everyone.has(user.id), `${user.id} (outside the subtree) is on no page`);
+      // the status is part of the account information - of a manager the caller may see; an inactive manager OUTSIDE the subtree (x.inactiveManager) is not reachable through it
+      const inactiveInside = await h.createUser("MANAGER", x.team.id, { isActive: false });
       const inactive = await list(w.manager, "?isActive=false&role=MANAGER");
-      assert.deepEqual(inactive.data.map((u) => u.id), [x.inactiveManager.id]);
-      assertLimited(inactive.data[0], x.inactiveManager, "inactive filter");
-      for (const user of OUTSIDE()) {
+      assert.deepEqual(inactive.data.map((u) => u.id), [inactiveInside.id], "only the inactive manager of the subtree");
+      assert.equal(inactive.meta.total, 1);
+      assertLimited(inactive.data[0], inactiveInside, "inactive filter");
+      for (const user of INSIDE()) {
         const found = await list(w.manager, `?search=${encodeURIComponent(user.email)}&role=MANAGER&isActive=${user.isActive}`);
         assert.deepEqual(found.data.map((u) => u.id), [user.id], `search by the e-mail of ${user.id}`);
         assertLimited(found.data[0], user, "search");
+      }
+      for (const user of OUTSIDE()) {
+        for (const term of [user.email, user.name]) {
+          const found = await list(w.manager, `?search=${encodeURIComponent(term)}&role=MANAGER&isActive=${user.isActive}&limit=100`);
+          assert.deepEqual(found.data, [], `a manager outside the subtree is not found by "${term}"`);
+          assert.equal(found.meta.total, 0);
+        }
       }
     });
 
@@ -593,11 +606,19 @@ describe("I3 / I5 / I6: who administers accounts, what stays core, what a manage
       assert.deepEqual([other.status, other.body.error.code], [403, "FORBIDDEN"], "another Organization may not be named");
     });
 
-    test("GET /api/users/:id: another manager outside the subtree is { id, name, email, role, isActive }; the same refusals as for anybody else: an administrator 403, another Organization's people and the platform identity 404 like an unknown id", async () => {
-      for (const user of OUTSIDE()) {
+    test("GET /api/users/:id: another manager of the subtree is { id, name, email, role, isActive }; a manager outside it is a 403 - the SAME answer as for an employee outside it or an administrator, naming nobody; another Organization's people and the platform identity are a 404 like an unknown id", async () => {
+      for (const user of INSIDE()) {
         const res = await h.req(w.manager, "get", `/api/users/${user.id}`);
         assert.equal(res.status, 200, JSON.stringify(res.body));
         assertLimited(res.body, user, "single read");
+      }
+      const refusal = shape(await h.req(w.manager, "get", `/api/users/${w.outsider.id}`));
+      assert.deepEqual(refusal.slice(0, 2), [403, "FORBIDDEN"]);
+      for (const user of OUTSIDE()) {
+        const res = await h.req(w.manager, "get", `/api/users/${user.id}`);
+        assert.deepEqual(shape(res), refusal, `${user.id}: a manager outside the subtree is refused like any other person outside it`);
+        assert.deepEqual(errorKeys(res), ["code", "message", "requestId"]);
+        assert.ok(!JSON.stringify(res.body).includes(user.email) && !JSON.stringify(res.body).includes(user.name), "and the refusal shows nothing of them");
       }
       const unknown = shape(await h.req(w.manager, "get", `/api/users/${UNKNOWN_ID}`));
       for (const stranger of [o.manager, o.employee, o.admin, w.superAdmin]) assert.deepEqual(shape(await h.req(w.manager, "get", `/api/users/${stranger.id}`)), unknown, `${stranger.role}`);
@@ -606,8 +627,8 @@ describe("I3 / I5 / I6: who administers accounts, what stays core, what a manage
     });
 
     test("LITERAL I6: another MANAGER INSIDE the caller's own subtree (a co-manager of the unit, the manager of a deeper unit) is ALSO shown as { id, name, email, role, isActive } only - list, single read, role filter and unit filter", async () => {
-      // The decision says "ONLY ... about OTHER MANAGERS of the same organization", without an exception for managers the caller manages. The service shows the people of the caller's
-      // subtree in full (users.service.js: limitedView applies to managers OUTSIDE it) - orgUnitId, mustChangePassword, createdAt, updatedAt of a fellow manager are visible.
+      // The decision says "ONLY ... about OTHER MANAGERS", without an exception for managers the caller manages: the people of the caller's subtree are shown in full - EXCEPT another
+      // manager, whose orgUnitId, mustChangePassword, createdAt and updatedAt stay hidden (this was a deviation, D1, found and fixed by the security finalization).
       const failures = [];
       const check = (view, user, label) => {
         if (!view) return failures.push(`${label}: ${user.id} is missing`);
@@ -734,13 +755,18 @@ describe("I3 / I5 / I6: who administers accounts, what stays core, what a manage
       assert.deepEqual(shape(await h.req(o.manager, "get", `/api/users/${w.manager.id}`)), shape(await h.req(o.manager, "get", `/api/users/${UNKNOWN_ID}`)));
     });
 
-    test("the SERVICES, called directly, return the same views: another manager outside the subtree is { id, name, email, role, isActive }; a FORGED manager (another Organization's id or claim) never mixes Organizations", async () => {
+    test("the SERVICES, called directly, return the same views: another manager of the subtree is { id, name, email, role, isActive }, a manager outside it is absent from the list and refused by id (403); a FORGED manager (another Organization's id or claim) never mixes Organizations", async () => {
       const real = await actorOf(w.manager);
       const listed = await users.listUsers(real, { page: 1, limit: 100 });
       const byId = new Map(listed.data.map((u) => [u.id, u]));
-      for (const user of OUTSIDE()) assertLimited(byId.get(user.id), user, "service list");
-      for (const user of OUTSIDE()) assertLimited(await users.getUser(real, user.id), user, "service getUser");
-      assert.deepEqual(listed.data.map((u) => u.id).sort(), sortedIds(w.manager, w.employee, w.peer, x.teamEmployee, ...INSIDE(), ...OUTSIDE()));
+      for (const user of INSIDE()) assertLimited(byId.get(user.id), user, "service list");
+      for (const user of INSIDE()) assertLimited(await users.getUser(real, user.id), user, "service getUser");
+      assert.deepEqual(listed.data.map((u) => u.id).sort(), sortedIds(w.manager, w.employee, w.peer, x.teamEmployee, ...INSIDE()));
+      assert.equal(listed.meta.total, 6, "the total is the scope, not the Organization");
+      for (const user of OUTSIDE()) {
+        assert.ok(!byId.has(user.id), `${user.id} is not listed`);
+        assert.deepEqual(await outcome(users.getUser(real, user.id)), { status: 403, code: "FORBIDDEN" }, `${user.id}: refused by the service itself, not only by the route`);
+      }
 
       // a manager of this Organization whose claimed Organization is ANOTHER one (the unit and the id are this Organization's): the query is confined to the claim
       const claimsOther = { ...real, organizationId: o.organization.id };
@@ -753,7 +779,8 @@ describe("I3 / I5 / I6: who administers accounts, what stays core, what a manage
       // another Organization's manager claiming this one: this Organization's managers are not theirs to read by claim alone
       const otherClaimsHome = { ...(await actorOf(o.manager)), organizationId: w.organization.id };
       const mixed = await users.listUsers(otherClaimsHome, { page: 1, limit: 100 });
-      assert.ok(mixed.data.every((u) => keys(u).join() === LIMITED_KEYS.join() || u.id === o.manager.id || u.orgUnitId === o.manager.orgUnitId), "the foreign unit is nobody's subtree here: only account information");
+      assert.deepEqual(mixed.data, [], "the foreign unit is nobody's subtree here, and the claimed Organization's managers are not theirs by claim: nobody");
+      assert.equal(mixed.meta.total, 0);
     });
   });
 });

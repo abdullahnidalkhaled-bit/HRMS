@@ -163,7 +163,7 @@ the per-user rate limit (`429 TOO_MANY_REQUESTS`) -> `authorize(roles)` (`403 FO
 - **I1 (manager scope).** The manager's team list is their own sessions plus the sessions of users whose **current role is EMPLOYEE** and which were **recorded in a unit of the manager's current subtree** (the snapshot
   `orgUnitId`, `MANAGER_TEAM_ATTENDANCE_ROLES = [EMPLOYEE]`). A session without a unit snapshot (history) is never a manager's. A transfer moves nothing: the old manager keeps the past, the new one gets only what is recorded
   after. Filtering by `userId` can only narrow the set.
-- **I6** (a manager sees other managers' *account information*) concerns `/api/users`, never attendance.
+- **I6** (a manager sees the *account information* of the other managers of their own unit and of the units below it) concerns `/api/users`, never attendance.
 - Nobody records, closes, corrects or reads attendance "as" someone else: the operations take the authenticated user, and nothing in a body, a query or the URL is believed about who the caller is or which Organization they
   act in.
 

@@ -16,7 +16,7 @@ Contents: [Summary](#summary) · [Permission matrix](#permission-matrix) · [Aut
 
 > **The security finalization came afterwards** (the audit trail's `TRUNCATE` protection, the NUL-byte guard, the verification of the approved decisions I1 to I6 at every layer). The reference is
 > [SECURITY-FINALIZATION.md](SECURITY-FINALIZATION.md) and [AUDIT-PROTECTION.md](AUDIT-PROTECTION.md); **where this document differs on those topics, those documents win** (the statements affected below are marked *Update 2026-12-14*).
-> In particular: I1 to I6 are **approved**; a manager sees every **other** manager as `id, name, email, role, isActive` only, **the managers of their own subtree included**; the NUL-byte `500` is a `400`; the owner's `TRUNCATE` of
+> In particular: I1 to I6 are **approved**; a manager sees the **other managers of their own unit and of the units below it** as `id, name, email, role, isActive` only, and no manager outside that subtree (*Update, Stage B, 2026-12-14: an earlier reading showed every manager of the Organization*); the NUL-byte `500` is a `400`; the owner's `TRUNCATE` of
 > `"AuditLog"` is refused (the owner can still switch the trigger off on purpose).
 
 ## Summary
@@ -30,7 +30,7 @@ Contents: [Summary](#summary) · [Permission matrix](#permission-matrix) · [Aut
    entitlement now also depends on the state of the Organization, the module and the subscription.*
 4. **The accidental check-out.** A session closed by its own check-out within a configurable threshold (default 10 s, inclusive, to the millisecond) is voided: kept as an audit record, excluded from every list and calculation,
    immutable and undeletable; one retry per user and work date.
-5. **The manager** may activate and deactivate the EMPLOYEES of their unit subtree (`PATCH /api/users/:id` with only `isActive`), decided inside one transaction under locks; sees the account information of every other manager.
+5. **The manager** may activate and deactivate the EMPLOYEES of their unit subtree (`PATCH /api/users/:id` with only `isActive`), decided inside one transaction under locks; sees the account information of the other managers of their own unit and of the units below it (decision I6; *the first Phase 10 reading, every manager of the Organization, was corrected on 2026-12-14*).
 6. The database was changed **directly** (no Prisma migrations: they were retired by the owner), after a verified backup, in one transaction with preconditions and postconditions; `schema.prisma`, `db-roles.sql` and the new
    structure snapshot `prisma/schema.sql` were brought equal to it.
 
@@ -50,7 +50,7 @@ Contents: [Summary](#summary) · [Permission matrix](#permission-matrix) · [Aut
 | units and subunits: create, rename, move, deactivate | **no** | yes (the first root unit completes the onboarding) | no | no |
 | manager assignments, employee transfers | **no** | yes | no | no |
 | assignment / transfer histories | **no** | yes | no | transfer history: own only |
-| read users | the ADMIN accounts | all of their Organization | themselves, the unit subtree, other managers' account information | themselves |
+| read users | the ADMIN accounts | all of their Organization | themselves, the unit subtree (the other managers in it as account information only) | themselves |
 | read the unit tree / a unit | **no** | yes | their subtree | their unit |
 | read attendance of others (`GET /api/attendance`) | **no** | all of their Organization, voided with `includeVoided=true` | their own + their subtree's EMPLOYEES' (I1); never voided (I2) | no |
 | read own attendance (`GET /api/attendance/me`) | **no** | **no** | yes; never voided (I2) | yes; own voided with `includeVoided=true` |
@@ -100,7 +100,7 @@ The same facts, as the routes enforce them first (the service then decides what 
   | `assertManagerMayChangeStatusOf(actor, target, data)` | the manager's narrow right (shape and kind of account; the scope is decided in the transaction) |
   | `assertCanAssignManager`, `assertCanTransferEmployee`, `assertCanReadTransfers` | assignments and transfers |
   | `assertCanRecordAttendance`, `assertCanCorrectAttendance`, `assertCanListTeamAttendance`, `voidedAttendanceVisibility` | attendance |
-  | `MANAGER_TEAM_ATTENDANCE_ROLES`, `MANAGER_SEES_ALL_MANAGERS`, `MANAGER_MANAGEABLE_ROLES` (exported); `MANAGER_SEES_VOIDED_ATTENDANCE` (used by `voidedAttendanceVisibility`, not exported) | the isolated interpretations (see [Open decisions](#open-decisions)) |
+  | `MANAGER_TEAM_ATTENDANCE_ROLES`, `MANAGER_MANAGEABLE_ROLES` (exported; `MANAGER_SEES_ALL_MANAGERS` was removed on 2026-12-14: I6 is the manager's subtree, not a switch); `MANAGER_SEES_VOIDED_ATTENDANCE` (used by `voidedAttendanceVisibility`, not exported) | the isolated interpretations (see [Open decisions](#open-decisions)) |
 
   `ADMIN_ROLES` and `isAdministrator` (which lumped SUPER_ADMIN and ADMIN together) no longer exist: a call site that still used them would fail loudly, not silently keep a cross-tenant reach.
   A refusal that is a **decision of the policy** carries an `auditReason` and is written to the audit trail (`USER_UPDATE_DENIED`, `ATTENDANCE_CHECK_IN_DENIED`, ...).
@@ -238,8 +238,8 @@ Audit: `ATTENDANCE_VOIDED` (reason `ACCIDENTAL_CHECK_OUT`) instead of `ATTENDANC
 | `GET /api/organizations` | `isActive`, `search` | also `setupComplete=true\|false`; answers carry `setupCompletedAt`, `setupComplete` |
 | `PATCH/DELETE /api/organizations/:id` | re-activation needed an active unit | needed only once the setup is complete |
 | `POST /api/users` | SUPER_ADMIN created any role | SUPER_ADMIN creates **ADMIN** only; ADMIN creates MANAGER, EMPLOYEE |
-| `GET /api/users` | SUPER_ADMIN: all users; manager: subtree | SUPER_ADMIN: ADMIN accounts only; manager: subtree + other managers' account information |
-| `GET /api/users/:id` | SUPER_ADMIN: any | SUPER_ADMIN: ADMIN / SUPER_ADMIN accounts only (else 404); manager: also another manager's limited view |
+| `GET /api/users` | SUPER_ADMIN: all users; manager: subtree | SUPER_ADMIN: ADMIN accounts only; manager: subtree (the other managers in it as account information only) |
+| `GET /api/users/:id` | SUPER_ADMIN: any | SUPER_ADMIN: ADMIN / SUPER_ADMIN accounts only (else 404); manager: another manager of their subtree as a limited view; a manager outside it is `403` |
 | `PATCH /api/users/:id` | SUPER_ADMIN: any account and role | SUPER_ADMIN: ADMIN accounts, no role change; **manager: `{ isActive }` for an employee of their subtree** |
 | `DELETE /api/users/:id` | SUPER_ADMIN: any | SUPER_ADMIN: ADMIN accounts; ADMIN: MANAGER, EMPLOYEE |
 | `POST/PATCH/DELETE /api/org-units`, `GET /api/org-units/tree`, `GET /api/org-units/:id` | SUPER_ADMIN allowed (named `organizationId`) | SUPER_ADMIN **403**; `organizationId` removed; first root unit completes the setup |
@@ -416,7 +416,7 @@ None of these was settled by guessing: each is implemented as the approved text 
 | I3 | Does ADMIN activation/deactivation cover ADMIN accounts? | **no**: only MANAGER and EMPLOYEE; ADMIN accounts only by the SUPER_ADMIN | `MANAGEABLE_ROLES[ADMIN]` (and `CREATABLE_ROLES[ADMIN]`) in `permissions.js`; the last-ADMIN protection already holds |
 | I4 | Is module activation separate from plan assignment? | **yes**: assigning a plan activates nothing; a SUPER_ADMIN activates | a code change in `setSubscription` (create/enable `OrganizationModule` rows for the plan's modules); the database already keeps the two apart |
 | I5 | Are transfers and the assignment/transfer histories core capabilities? | **yes**: not module-gated | add a module for them and `requireModule(code)` on those routers; today there is none and `Module` has only `ATTENDANCE` |
-| I6 | May a manager see all managers' account information in the Organization? | **yes**, `id, name, email, role, isActive` only; not their unit, not their attendance. *Update 2026-12-14: approved, and made literal: this holds for the managers of the caller's own subtree too, who used to be shown in full ([SECURITY-FINALIZATION.md](SECURITY-FINALIZATION.md#7-deviations-found-and-fixed), D1).* | `MANAGER_SEES_ALL_MANAGERS = true` in `permissions.js`: `false` limits a manager to their subtree again |
+| I6 | Which other managers' account information may a manager see? | the managers of the manager's **own unit** (the unit of their authenticated account; managers of the same unit see one another) and of **every unit below it**: `id, name, email, role, isActive` only; not their unit, not their attendance. A manager of an ancestor, a sibling, another branch or another Organization is not seen (absent from the list and its total; `GET /api/users/:id` is `403`). *Update 2026-12-14 (Stage B): the Phase 10 reading was every manager of the Organization; the owner's latest decision is the subtree, and the constant `MANAGER_SEES_ALL_MANAGERS` that implemented the wider reading was removed. Managers left in a deactivated unit of the subtree stay listed (approved; see [SECURITY-FINALIZATION.md](SECURITY-FINALIZATION.md#7-deviations-found-and-fixed), D5).* | no constant: the scope is `getVisibleUnitIds` (`src/utils/orgTree.js`), shared by every manager-facing read; widening it is a code change in `listUsers` and `assertCanView` |
 
 Other open points:
 

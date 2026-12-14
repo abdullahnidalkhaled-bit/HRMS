@@ -215,12 +215,14 @@ async function getUnit(actor, id) {
 // Organization's; a MANAGER: a unit of their own subtree, so they see their fellow managers); an EMPLOYEE is refused by the route. By default the inactive
 // managers are listed as well, as in GET /api/users: isActive narrows it. It is a separate resource on purpose: GET /api/org-units/:id keeps its contract.
 async function listUnitManagers(actor, id, query) {
-  const unit = await prisma.orgUnit.findFirst({ where: { id, isActive: true, ...permissions.organizationScope(actor) }, select: { id: true } });
+  const scope = permissions.organizationScope(actor);
+  const unit = await prisma.orgUnit.findFirst({ where: { id, isActive: true, ...scope }, select: { id: true } });
   if (!unit) throw new AppError(404, "NOT_FOUND", "Organizational unit not found");
   const visible = await getVisibleUnitIds(actor);
   if (visible && !visible.includes(id)) throw new AppError(403, "FORBIDDEN", "You are not allowed to view this unit");
 
-  const where = { orgUnitId: id, role: "MANAGER", ...(query.isActive !== undefined ? { isActive: query.isActive } : {}) };
+  // The Organization is part of this query too, not only of the unit lookup above: the query isolates the tenant on its own.
+  const where = { orgUnitId: id, role: "MANAGER", ...scope, ...(query.isActive !== undefined ? { isActive: query.isActive } : {}) };
   const [data, total] = await Promise.all([
     prisma.user.findMany({ where, select: { id: true, name: true, email: true, isActive: true }, orderBy: [{ name: "asc" }, { id: "asc" }], ...toPrisma(query) }),
     prisma.user.count({ where }),

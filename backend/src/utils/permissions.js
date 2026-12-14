@@ -10,8 +10,8 @@ const AppError = require("./AppError");
 //                could mean "everything" does not exist.
 //   ADMIN        one Organization, no unit. Everything operational in THAT Organization: MANAGER and EMPLOYEE accounts, units, assignments, transfers, all
 //                attendance. Does not check in or out, and has no power over ADMIN or SUPER_ADMIN accounts.
-//   MANAGER      one Organization, one unit. Checks in and out. Sees the people of the unit subtree (and the account information of the other managers of
-//                the Organization), and may activate / deactivate the EMPLOYEES of that subtree - nothing else.
+//   MANAGER      one Organization, one unit. Checks in and out. Sees the people of the unit subtree (the other managers among them as account information
+//                only), and may activate / deactivate the EMPLOYEES of that subtree - nothing else.
 //   EMPLOYEE     one Organization, one unit. Checks in and out. Their own account and their own attendance.
 const SUPER_ADMIN = "SUPER_ADMIN";
 const ADMIN = "ADMIN";
@@ -39,11 +39,11 @@ const MANAGEABLE_ROLES = {
 // differently changes exactly one line, and nothing else in the code has an opinion about it.
 //   I1  A manager's team attendance: their own sessions, plus the sessions of the EMPLOYEES recorded in their subtree (not of other managers).
 //   I2  A manager sees no voided session, their own included (an employee sees their own, an ADMIN every one of the Organization, a SUPER_ADMIN none).
-//   I6  A manager sees the account information of every MANAGER of the Organization - never another manager's unit or attendance.
 //   The EMPLOYEES a manager may activate and deactivate (only those of their subtree; the rest is refused).
+// I6 is NOT a constant: a manager sees the account information (id, name, email, role, isActive) of the OTHER managers of their own unit and of every unit below it, and of nobody
+// else - the very scope of everything else a manager reads (utils/orgTree.js, getVisibleUnitIds), so there is no switch that could widen it.
 const MANAGER_TEAM_ATTENDANCE_ROLES = [EMPLOYEE];
 const MANAGER_SEES_VOIDED_ATTENDANCE = false;
-const MANAGER_SEES_ALL_MANAGERS = true;
 const MANAGER_MANAGEABLE_ROLES = [EMPLOYEE];
 
 const isSuperAdmin = (actor) => actor?.role === SUPER_ADMIN;
@@ -251,7 +251,6 @@ module.exports = {
   MEMBER_ROLES,
   ORGANIZATION_ROLES,
   MANAGER_TEAM_ATTENDANCE_ROLES,
-  MANAGER_SEES_ALL_MANAGERS,
   MANAGER_MANAGEABLE_ROLES,
   isSuperAdmin,
   isOrganizationAdmin,

@@ -171,16 +171,13 @@ describe("Organization isolation", () => {
   });
 
   describe("a MANAGER and an EMPLOYEE", () => {
-    test("a MANAGER sees the people of their unit subtree and the other MANAGERS of their Organization (account information only): not the other units' employees, and nothing of B", async () => {
+    test("a MANAGER sees the people of their unit subtree and nobody else - not the other units' employees, not the managers of other units - and nothing of B", async () => {
       const list = await h.req(w.manager, "get", "/api/users?limit=100");
-      assert.deepEqual([...ids(list)].sort(), [w.manager.id, w.employee.id, w.peer.id, w.outsiderManager.id].sort());
-      for (const outside of [w.outsider, w.admin]) {
+      assert.deepEqual([...ids(list)].sort(), [w.manager.id, w.employee.id, w.peer.id].sort());
+      assert.equal(list.body.meta.total, 3);
+      for (const outside of [w.outsider, w.outsiderManager, w.admin]) {
         assert.equal((await h.req(w.manager, "get", `/api/users/${outside.id}`)).status, 403, `${outside.role} of the same Organization, outside the subtree`);
       }
-      const colleague = await h.req(w.manager, "get", `/api/users/${w.outsiderManager.id}`);
-      assert.equal(colleague.status, 200, "another manager of the same Organization: their account information");
-      assert.deepEqual(Object.keys(colleague.body).sort(), ["email", "id", "isActive", "name", "role"], "never their unit");
-      assert.equal(colleague.body.role, "MANAGER");
       for (const foreign of [o.employee, o.manager, o.admin, w.superAdmin]) {
         assert.equal((await h.req(w.manager, "get", `/api/users/${foreign.id}`)).status, 404, `${foreign.role}: another Organization (or none) does not exist for them`);
       }
@@ -196,9 +193,8 @@ describe("Organization isolation", () => {
       assert.equal((await h.req(w.admin, "patch", `/api/org-units/${w.units.sales.id}`, { parentId: null })).status, 200);
       const after = await seen();
       assert.ok(!after.includes(w.employee.id) && !after.includes(w.peer.id), "Sales left the subtree: its employees are no longer visible");
-      const listed = await h.req(hqManager, "get", "/api/users?limit=100");
-      const moved = listed.body.data.find((u) => u.id === w.manager.id);
-      assert.deepEqual(Object.keys(moved).sort(), ["email", "id", "isActive", "name", "role"], "the manager of Sales is still listed as a manager of the Organization - but as account information only, no unit");
+      assert.ok(!after.includes(w.manager.id), "the manager of Sales left the subtree with their unit: they are not listed either");
+      assert.equal((await h.req(hqManager, "get", `/api/users/${w.manager.id}`)).status, 403, "and a read by id is refused");
       assert.ok(after.includes(hqManager.id));
     });
 
