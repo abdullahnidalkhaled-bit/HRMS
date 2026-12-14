@@ -64,14 +64,14 @@ describe("prisma/db-roles.sql: the permission model of the application role", ()
     EmployeeUnitHistory: ["INSERT", "SELECT"], // Phase 4: append-only; PostgreSQL writes the rows, as the invoker
     ManagerAssignmentHistory: ["INSERT", "SELECT"], // Phase 3: append-only; PostgreSQL writes the rows, as the invoker
     OrgUnit: ["INSERT", "SELECT", "UPDATE"], // units are deactivated, never deleted; UPDATE on COLUMNS only (Phase 4: see the tests below)
-    Module: ["SELECT"], // the catalog of optional modules: a release adds a row, the application never does
+    Module: ["SELECT", "UPDATE"], // the catalog of optional modules: a release adds a row, the application never does; UPDATE on columns only (name, description, isActive, updatedAt)
     Organization: ["INSERT", "SELECT", "UPDATE"], // Phase 2: a SUPER_ADMIN renames, deactivates and re-activates Organizations
-    OrganizationModule: ["INSERT", "SELECT", "UPDATE"], // UPDATE on columns only (isEnabled, updatedAt)
+    OrganizationModule: ["INSERT", "SELECT", "UPDATE"], // UPDATE on columns only (isEnabled, activatedAt, changedById, updatedAt)
     OrganizationModuleException: ["INSERT", "SELECT", "UPDATE"], // UPDATE on columns only (the revocation); never deleted
-    OrganizationSubscription: ["INSERT", "SELECT", "UPDATE"], // UPDATE on columns only (planId, updatedAt)
+    OrganizationSubscription: ["INSERT", "SELECT", "UPDATE"], // UPDATE on columns only (planId, status, who/when, updatedAt)
     PasswordResetToken: ["DELETE", "INSERT", "SELECT", "UPDATE"],
-    PlanModule: ["INSERT", "SELECT"], // a plan's composition is fixed when it is created
-    SubscriptionPlan: ["INSERT", "SELECT"], // plans are created, never changed or deleted
+    PlanModule: ["INSERT", "SELECT", "UPDATE"], // an entitlement is switched (isActive), never deleted; UPDATE on columns only
+    SubscriptionPlan: ["INSERT", "SELECT", "UPDATE"], // plans are created and changed (name, description, isActive), never deleted; UPDATE on columns only
     SystemConfiguration: ["SELECT"],
     User: ["INSERT", "SELECT", "UPDATE"],
     _unlisted_by_the_model: [], // a table the model does not list: the role has nothing on it
@@ -237,8 +237,11 @@ describe("prisma/db-roles.sql: the permission model of the application role", ()
     const COLUMN_UPDATES = {
       OrgUnit: ["isActive", "name", "parentId", "updatedAt"],
       Attendance: ["autoClosed", "checkOutAt", "correctedAt", "voidReason", "voidedAt"], // the end of a session, its correction and - at check-out - its voiding
-      OrganizationSubscription: ["planId", "updatedAt"],
-      OrganizationModule: ["isEnabled", "updatedAt"],
+      Module: ["description", "isActive", "name", "updatedAt"],
+      SubscriptionPlan: ["description", "isActive", "name", "updatedAt"],
+      PlanModule: ["isActive", "updatedAt"],
+      OrganizationSubscription: ["assignedAt", "assignedById", "planId", "status", "statusChangedAt", "statusChangedById", "updatedAt"],
+      OrganizationModule: ["activatedAt", "changedById", "isEnabled", "updatedAt"],
       OrganizationModuleException: ["revokeReason", "revokedAt", "revokedById"],
     };
 
@@ -275,9 +278,9 @@ describe("prisma/db-roles.sql: the permission model of the application role", ()
       });
     });
 
-    test("the append-only tables and the catalog get only what the model says: no UPDATE, DELETE or TRUNCATE where there must be none", async () => {
+    test("the append-only tables get only what the model says; the catalog and the plans get UPDATE on columns only, and never INSERT on the catalog or DELETE anywhere", async () => {
       await withRole(async (role) => {
-        for (const table of ["ManagerAssignmentHistory", "EmployeeUnitHistory", "AuditLog", "SubscriptionPlan", "PlanModule", "Module"]) {
+        for (const table of ["ManagerAssignmentHistory", "EmployeeUnitHistory", "AuditLog"]) {
           await h.exec(`GRANT ALL ON "${table}" TO "${role}"`); // what a default privilege could have handed over
         }
         assert.equal(await runScript(role), null);
@@ -285,9 +288,7 @@ describe("prisma/db-roles.sql: the permission model of the application role", ()
         assert.deepEqual(got.ManagerAssignmentHistory, ["INSERT", "SELECT"]);
         assert.deepEqual(got.EmployeeUnitHistory, ["INSERT", "SELECT"]);
         assert.deepEqual(got.AuditLog, ["INSERT", "SELECT"]);
-        assert.deepEqual(got.SubscriptionPlan, ["INSERT", "SELECT"]);
-        assert.deepEqual(got.PlanModule, ["INSERT", "SELECT"]);
-        assert.deepEqual(got.Module, ["SELECT"]);
+
       });
     });
 

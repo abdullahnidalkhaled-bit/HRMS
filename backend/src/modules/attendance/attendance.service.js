@@ -4,7 +4,7 @@ const AppError = require("../../utils/AppError");
 const audit = require("../../utils/audit");
 const { getVisibleUnitIds } = require("../../utils/orgTree");
 const permissions = require("../../utils/permissions");
-const { ATTENDANCE, isModuleEffective } = require("../../utils/modules");
+const { ATTENDANCE, assertModuleAvailable } = require("../../utils/modules");
 const { toPrisma, buildMeta } = require("../../utils/pagination");
 const { isStaleAt, autoCheckOutAt, policy } = require("./attendance.rules");
 
@@ -175,11 +175,10 @@ async function checkIn(actor) {
     permissions.assertCanRecordAttendance(actor);
     return prisma.$transaction(async (tx) => {
       const scope = await lockedScope(tx, actor.id);
-      // The route already asked; the module is asked AGAIN here, inside the transaction (a module switched off meanwhile is seen by this statement), and the database asks a
-      // third time for the new session itself (trigger "Attendance_new_session_module_enabled").
-      if (!(await isModuleEffective(tx, scope.organizationId, ATTENDANCE))) {
-        throw permissions.deny(403, "MODULE_NOT_AVAILABLE", "This module is not available to your organization", "MODULE_NOT_AVAILABLE");
-      }
+      // The route already asked; the module is asked AGAIN here, inside the transaction, under the Organization's row lock that lockedScope took (the changes of the subscription
+      // and of the modules lock the same row: one that is in flight is waited for), and the database asks a third time for the new session itself (trigger
+      // "Attendance_new_session_module_enabled"). It fails closed: a failed lookup is an error, never access.
+      await assertModuleAvailable(tx, scope.organizationId, ATTENDANCE);
       let row = await insertSession(tx, scope);
       if (!row) {
         const closed = await closeForgotten(tx, actor.id);
@@ -215,6 +214,9 @@ async function checkOut(actor) {
   return audit.guarded(actor, denied, async () => {
     permissions.assertCanRecordAttendance(actor);
     return prisma.$transaction(async (tx) => {
+      // The module gate again, inside the transaction and under the Organization's row lock (FOR SHARE: the changes of the subscription and of the modules take it FOR NO KEY UPDATE):
+      // a service called directly cannot skip what the route asks, and an operation never runs on a stale answer.
+      await assertModuleAvailable(tx, actor.organizationId, ATTENDANCE, { lock: true });
       // The open session is locked and judged in ONE statement, and closed by the next: a second check-out of the same session waits for the lock, finds it closed and
       // changes nothing (NOT_CHECKED_IN). "void" is true only for a check-out that is NOT the system's closure of a forgotten session, of a session that is not an exempt legacy
       // one, within the threshold (the value the row will hold, rounded as the column holds it: milliseconds), and only while the employee has no voided session for this
@@ -294,9 +296,11 @@ async function correctAttendance(actor, id, { checkOutAt, reason }) {
   if (!target) throw new AppError(404, "NOT_FOUND", "Attendance record not found");
   const denied = { action: "ATTENDANCE_CORRECTION_DENIED", entity: "Attendance", entityId: id, subjectUserId: target.userId };
   await audit.guarded(actor, denied, () => permissions.assertCanCorrectAttendance(actor, target));
+  await audit.guarded(actor, denied, () => assertModuleAvailable(prisma, actor.organizationId, ATTENDANCE)); // an unavailable module blocks every operation of it
   if (target.voidedAt) throw voidedSession();
 
   return prisma.$transaction(async (tx) => {
+    await assertModuleAvailable(tx, actor.organizationId, ATTENDANCE, { lock: true }); // and again in the transaction, under the Organization's row lock
     const now = await databaseClock(tx);
     const current = await tx.attendance.findUnique({ where: { id }, select: { ...ATTENDANCE_SELECT, organizationId: true, voidedAt: true, voidReason: true } });
     if (!current) throw new AppError(404, "NOT_FOUND", "Attendance record not found");
@@ -442,6 +446,7 @@ async function listMine(actor, query) {
   if (!permissions.MEMBER_ROLES.includes(actor?.role)) {
     throw permissions.deny(403, "FORBIDDEN", "You are not allowed to view attendance", "NOT_A_MEMBER");
   }
+  await assertModuleAvailable(prisma, actor.organizationId, ATTENDANCE); // historical reads obey the gate too
   const withVoided = showsVoided(actor, query, "own");
   return findPage({ userId: actor.id, ...voidedCondition(withVoided), ...dateCondition(query) }, query, undefined, withVoided);
 }
@@ -455,6 +460,7 @@ async function listTeam(actor, query) {
 
   conditions.push(permissions.organizationScope(actor)); // the caller's own Organization, from the database user
   if (query.organizationId) permissions.resolveOrganization(actor, query.organizationId); // naming another Organization is refused (403)
+  await assertModuleAvailable(prisma, actor.organizationId, ATTENDANCE); // historical reads obey the gate too (after the role: a role that may not read is told so)
 
   if (actor.role === permissions.MANAGER) {
     // THE APPROVED RULE (Phase 5): a manager sees a session when the unit it was RECORDED in (the snapshot, never altered) is in the manager's CURRENT subtree. So a manager keeps no

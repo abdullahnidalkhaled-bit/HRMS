@@ -28,8 +28,9 @@ const ALLOWED_FIELDS = {
   User: ["name", "email", "role", "isActive", "orgUnitId", "mustChangePassword", "passwordChanged", "sessionsRevoked", "transferId"],
   Organization: ["name", "isActive", "sessionsRevoked", "setupCompletedAt"], // setupCompletedAt: ORGANIZATION_SETUP_COMPLETED (the first unit was created)
   // Subscriptions and modules (Phase 10). Codes, never ids of secrets; the reason of an exception is free text written by a SUPER_ADMIN.
-  SubscriptionPlan: ["code", "name", "moduleCodes"],
-  OrganizationSubscription: ["planCode"], // NULL = no plan
+  Module: ["code", "name", "description", "isActive"], // the catalog: a SUPER_ADMIN changes the name, the description and whether it is offered
+  SubscriptionPlan: ["code", "name", "description", "isActive", "moduleCodes", "moduleCode", "isIncluded"], // moduleCode + isIncluded: one entitlement of the plan switched on or off
+  OrganizationSubscription: ["planCode", "status"], // planCode NULL = no plan; status ACTIVE or SUSPENDED
   OrganizationModule: ["moduleCode", "isEnabled"],
   OrganizationModuleException: ["moduleCode", "reason", "revokeReason"],
   ManagerAssignment: ["unitId"], // the unit a MANAGER was put into (after) and taken out of (before): ManagerAssignmentHistory has the full row

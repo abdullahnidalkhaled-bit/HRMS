@@ -587,8 +587,9 @@ async function createOrganization(name = `Organization ${++counter}`, unitName =
 async function grantModules(db, organizationId) {
   const plan = await db.subscriptionPlan.findUnique({ where: { code: "LEGACY_FULL" } });
   await db.organizationSubscription.create({ data: { organizationId, planId: plan.id } });
-  for (const module of await db.module.findMany()) {
-    await db.organizationModule.create({ data: { organizationId, moduleId: module.id, isEnabled: true } });
+  // only the modules the plan ENTITLES the organization to (an activation of any other is refused by the database: trigger OrganizationModule_activation_requires_entitlement)
+  for (const module of await db.module.findMany({ where: { isActive: true, planModules: { some: { planId: plan.id, isActive: true } } } })) {
+    await db.organizationModule.create({ data: { organizationId, moduleId: module.id, isEnabled: true, activatedAt: new Date() } });
   }
 }
 

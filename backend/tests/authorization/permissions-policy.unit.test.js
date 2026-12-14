@@ -84,6 +84,7 @@ describe("the model of the policy: roles, constants, and what no longer exists",
       "assertCanCreateRole",
       "assertCanListTeamAttendance",
       "assertCanManageAccount",
+      "assertCanReadOwnSubscription",
       "assertCanReadTransfers",
       "assertCanRecordAttendance",
       "assertCanTransferEmployee",
@@ -461,6 +462,13 @@ describe("attendance: who records it, who corrects it, who lists whose, who sees
   test("assertCanCorrectAttendance: not the platform identity, not a manager, not an employee - not even for their own session", () => {
     for (const role of [SUPER_ADMIN, MANAGER, EMPLOYEE]) {
       denied(() => permissions.assertCanCorrectAttendance(actor[role], { organizationId: ORG, userId: actor[role].id }), { status: 403, rule: "NOT_AN_ORGANIZATION_ADMIN" }, role);
+    }
+  });
+
+  test("assertCanReadOwnSubscription: only an ADMIN, and it answers THEIR OWN organization scope (never a parameter); the platform identity, a manager and an employee are refused", () => {
+    assert.deepEqual({ ...permissions.assertCanReadOwnSubscription(actor[ADMIN]) }, { organizationId: actor[ADMIN].organizationId });
+    for (const role of [SUPER_ADMIN, MANAGER, EMPLOYEE]) {
+      denied(() => permissions.assertCanReadOwnSubscription(actor[role]), { status: 403, rule: 'NOT_AN_ORGANIZATION_ADMIN' }, role);
     }
   });
 

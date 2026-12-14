@@ -24,6 +24,8 @@ app.use('/api/auth', require('./modules/auth/auth.routes'));
 app.use('/api/users', require('./modules/employee-transfers/employee-transfers.routes')); // /:id/transfer(s): BEFORE the users router (no router-level middleware: see its routes file)
 app.use('/api/users', require('./modules/users/users.routes'));
 const subscriptions = require('./modules/subscriptions/subscriptions.routes');
+app.use('/api/modules', subscriptions.modulesRouter); // the module catalog (SUPER_ADMIN)
+app.use('/api/subscription', subscriptions.ownRouter); // what an ADMIN may read about their own Organization's subscription and modules
 app.use('/api/subscription-plans', subscriptions.plansRouter);
 app.use('/api/organizations', subscriptions.organizationRouter); // /:id/subscription, /:id/modules...: BEFORE the organizations router (no router-level middleware: see its routes file)
 app.use('/api/organizations', require('./modules/organizations/organizations.routes'));

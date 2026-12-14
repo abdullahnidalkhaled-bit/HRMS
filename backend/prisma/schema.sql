@@ -241,6 +241,19 @@ END
 $$;
 
 --
+-- Name: catalog_code_is_stable(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION catalog_code_is_stable() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+  RAISE EXCEPTION 'The code of a % is its identifier and cannot change', TG_TABLE_NAME
+    USING ERRCODE = '23514', CONSTRAINT = TG_TABLE_NAME || '_code_is_stable';
+END
+$$;
+
+--
 -- Name: employee_unit_history_guard(); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -442,22 +455,60 @@ END
 $$;
 
 --
+-- Name: organization_module_activation_requires_entitlement(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION organization_module_activation_requires_entitlement() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+DECLARE
+  module_code text;
+BEGIN
+  IF NOT NEW."isEnabled" THEN
+    RETURN NEW;
+  END IF;
+  IF TG_OP = 'UPDATE' AND OLD."isEnabled" THEN
+    RETURN NEW;
+  END IF;
+  SELECT m."code" INTO module_code FROM "Module" m WHERE m."id" = NEW."moduleId";
+  IF module_code IS NULL OR NOT "organization_module_entitled"(NEW."organizationId", module_code) THEN
+    RAISE EXCEPTION 'The module cannot be activated: organization % is not entitled to it', NEW."organizationId"
+      USING ERRCODE = '23514', CONSTRAINT = 'OrganizationModule_activation_requires_entitlement';
+  END IF;
+  RETURN NEW;
+END
+$$;
+
+--
 -- Name: organization_module_effective(text, text); Type: FUNCTION; Schema: public; Owner: -
 --
 
 CREATE FUNCTION organization_module_effective(org text, module_code text) RETURNS boolean
     LANGUAGE sql STABLE
     AS $$
+  SELECT "organization_module_entitled"(org, module_code)
+     AND EXISTS (
+       SELECT 1 FROM "Module" m JOIN "OrganizationModule" om ON om."moduleId" = m."id" AND om."organizationId" = org AND om."isEnabled"
+        WHERE m."code" = module_code
+     )
+$$;
+
+--
+-- Name: organization_module_entitled(text, text); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION organization_module_entitled(org text, module_code text) RETURNS boolean
+    LANGUAGE sql STABLE
+    AS $$
   SELECT EXISTS (
     SELECT 1
-      FROM "Module" m
-      JOIN "OrganizationModule" om ON om."moduleId" = m."id" AND om."organizationId" = org AND om."isEnabled"
-     WHERE m."code" = module_code
+      FROM "Organization" o
+      JOIN "Module" m ON m."code" = module_code AND m."isActive"
+      JOIN "OrganizationSubscription" s ON s."organizationId" = o."id" AND s."status" = 'ACTIVE' AND s."planId" IS NOT NULL
+     WHERE o."id" = org AND o."isActive"
        AND (
-         EXISTS (SELECT 1 FROM "OrganizationSubscription" s JOIN "PlanModule" pm ON pm."planId" = s."planId"
-                  WHERE s."organizationId" = org AND pm."moduleId" = m."id")
-         OR EXISTS (SELECT 1 FROM "OrganizationModuleException" e
-                     WHERE e."organizationId" = org AND e."moduleId" = m."id" AND e."revokedAt" IS NULL)
+         EXISTS (SELECT 1 FROM "PlanModule" pm WHERE pm."planId" = s."planId" AND pm."moduleId" = m."id" AND pm."isActive")
+         OR EXISTS (SELECT 1 FROM "OrganizationModuleException" e WHERE e."organizationId" = o."id" AND e."moduleId" = m."id" AND e."revokedAt" IS NULL)
        )
   )
 $$;
@@ -564,6 +615,25 @@ BEGIN
       USING ERRCODE = '23514', CONSTRAINT = 'Organization_setup_requires_active_unit';
   END IF;
   RETURN NULL;
+END
+$$;
+
+--
+-- Name: organization_subscription_requires_active_plan(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION organization_subscription_requires_active_plan() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+  IF NEW."planId" IS NULL OR (TG_OP = 'UPDATE' AND NEW."planId" IS NOT DISTINCT FROM OLD."planId") THEN
+    RETURN NEW;
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM "SubscriptionPlan" WHERE "id" = NEW."planId" AND "isActive") THEN
+    RAISE EXCEPTION 'A subscription plan that is not active cannot be assigned'
+      USING ERRCODE = '23514', CONSTRAINT = 'OrganizationSubscription_plan_must_be_active';
+  END IF;
+  RETURN NEW;
 END
 $$;
 
@@ -856,6 +926,7 @@ CREATE TABLE "Module" (
     description text,
     "createdAt" timestamp(3) without time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
     "updatedAt" timestamp(3) without time zone NOT NULL,
+    "isActive" boolean DEFAULT true NOT NULL,
     CONSTRAINT "Module_code_format_check" CHECK ((code ~ '^[A-Z][A-Z0-9_]{1,63}$'::text))
 );
 
@@ -896,7 +967,10 @@ CREATE TABLE "OrganizationModule" (
     "moduleId" text NOT NULL,
     "isEnabled" boolean DEFAULT false NOT NULL,
     "createdAt" timestamp(3) without time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
-    "updatedAt" timestamp(3) without time zone NOT NULL
+    "updatedAt" timestamp(3) without time zone NOT NULL,
+    "activatedAt" timestamp(3) without time zone,
+    "changedById" text,
+    CONSTRAINT "OrganizationModule_activated_has_time" CHECK (((NOT "isEnabled") OR ("activatedAt" IS NOT NULL)))
 );
 
 --
@@ -926,7 +1000,13 @@ CREATE TABLE "OrganizationSubscription" (
     "organizationId" text NOT NULL,
     "planId" text,
     "createdAt" timestamp(3) without time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
-    "updatedAt" timestamp(3) without time zone NOT NULL
+    "updatedAt" timestamp(3) without time zone NOT NULL,
+    status text DEFAULT 'ACTIVE'::text NOT NULL,
+    "assignedAt" timestamp(3) without time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
+    "assignedById" text,
+    "statusChangedAt" timestamp(3) without time zone,
+    "statusChangedById" text,
+    CONSTRAINT "OrganizationSubscription_status_check" CHECK ((status = ANY (ARRAY['ACTIVE'::text, 'SUSPENDED'::text])))
 );
 
 --
@@ -949,7 +1029,9 @@ CREATE TABLE "PasswordResetToken" (
 CREATE TABLE "PlanModule" (
     "planId" text NOT NULL,
     "moduleId" text NOT NULL,
-    "createdAt" timestamp(3) without time zone DEFAULT CURRENT_TIMESTAMP NOT NULL
+    "createdAt" timestamp(3) without time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
+    "isActive" boolean DEFAULT true NOT NULL,
+    "updatedAt" timestamp(3) without time zone NOT NULL
 );
 
 --
@@ -963,6 +1045,7 @@ CREATE TABLE "SubscriptionPlan" (
     description text,
     "createdAt" timestamp(3) without time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
     "updatedAt" timestamp(3) without time zone NOT NULL,
+    "isActive" boolean DEFAULT true NOT NULL,
     CONSTRAINT "SubscriptionPlan_code_format_check" CHECK ((code ~ '^[A-Z][A-Z0-9_]{1,63}$'::text))
 );
 
@@ -1292,6 +1375,12 @@ CREATE INDEX "OrganizationModuleException_organizationId_moduleId_idx" ON "Organ
 CREATE INDEX "OrganizationModuleException_revokedById_idx" ON "OrganizationModuleException" USING btree ("revokedById");
 
 --
+-- Name: OrganizationModule_changedById_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX "OrganizationModule_changedById_idx" ON "OrganizationModule" USING btree ("changedById");
+
+--
 -- Name: OrganizationModule_moduleId_idx; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -1304,6 +1393,12 @@ CREATE INDEX "OrganizationModule_moduleId_idx" ON "OrganizationModule" USING btr
 CREATE UNIQUE INDEX "OrganizationModule_organizationId_moduleId_key" ON "OrganizationModule" USING btree ("organizationId", "moduleId");
 
 --
+-- Name: OrganizationSubscription_assignedById_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX "OrganizationSubscription_assignedById_idx" ON "OrganizationSubscription" USING btree ("assignedById");
+
+--
 -- Name: OrganizationSubscription_organizationId_key; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -1314,6 +1409,12 @@ CREATE UNIQUE INDEX "OrganizationSubscription_organizationId_key" ON "Organizati
 --
 
 CREATE INDEX "OrganizationSubscription_planId_idx" ON "OrganizationSubscription" USING btree ("planId");
+
+--
+-- Name: OrganizationSubscription_statusChangedById_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX "OrganizationSubscription_statusChangedById_idx" ON "OrganizationSubscription" USING btree ("statusChangedById");
 
 --
 -- Name: PasswordResetToken_tokenHash_key; Type: INDEX; Schema: public; Owner: -
@@ -1448,6 +1549,12 @@ CREATE TRIGGER "ManagerAssignmentHistory_append_only" BEFORE DELETE OR UPDATE ON
 CREATE TRIGGER "ManagerAssignmentHistory_guard" BEFORE INSERT ON "ManagerAssignmentHistory" FOR EACH ROW EXECUTE FUNCTION manager_assignment_history_guard();
 
 --
+-- Name: Module Module_code_is_stable; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER "Module_code_is_stable" BEFORE UPDATE OF code ON "Module" FOR EACH ROW WHEN ((old.code IS DISTINCT FROM new.code)) EXECUTE FUNCTION catalog_code_is_stable();
+
+--
 -- Name: OrgUnit OrgUnit_organization_is_immutable; Type: TRIGGER; Schema: public; Owner: -
 --
 
@@ -1478,6 +1585,18 @@ CREATE TRIGGER "OrgUnit_parent_is_acyclic" BEFORE UPDATE OF "parentId" ON "OrgUn
 CREATE TRIGGER "OrganizationModuleException_guard" BEFORE DELETE OR UPDATE ON "OrganizationModuleException" FOR EACH ROW EXECUTE FUNCTION organization_module_exception_guard();
 
 --
+-- Name: OrganizationModule OrganizationModule_activation_requires_entitlement; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER "OrganizationModule_activation_requires_entitlement" BEFORE INSERT OR UPDATE OF "isEnabled" ON "OrganizationModule" FOR EACH ROW EXECUTE FUNCTION organization_module_activation_requires_entitlement();
+
+--
+-- Name: OrganizationSubscription OrganizationSubscription_plan_must_be_active; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER "OrganizationSubscription_plan_must_be_active" BEFORE INSERT OR UPDATE OF "planId" ON "OrganizationSubscription" FOR EACH ROW EXECUTE FUNCTION organization_subscription_requires_active_plan();
+
+--
 -- Name: Organization Organization_requires_unit; Type: TRIGGER; Schema: public; Owner: -
 --
 
@@ -1500,6 +1619,12 @@ CREATE TRIGGER "Organization_setup_is_one_way" BEFORE UPDATE OF "setupCompletedA
 --
 
 CREATE CONSTRAINT TRIGGER "Organization_setup_requires_active_unit" AFTER UPDATE OF "setupCompletedAt" ON "Organization" DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (((old."setupCompletedAt" IS NULL) AND (new."setupCompletedAt" IS NOT NULL))) EXECUTE FUNCTION organization_setup_requires_active_unit();
+
+--
+-- Name: SubscriptionPlan SubscriptionPlan_code_is_stable; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER "SubscriptionPlan_code_is_stable" BEFORE UPDATE OF code ON "SubscriptionPlan" FOR EACH ROW WHEN ((old.code IS DISTINCT FROM new.code)) EXECUTE FUNCTION catalog_code_is_stable();
 
 --
 -- Name: SystemConfiguration SystemConfiguration_guard; Type: TRIGGER; Schema: public; Owner: -
@@ -1741,6 +1866,13 @@ ALTER TABLE ONLY "OrganizationModuleException"
     ADD CONSTRAINT "OrganizationModuleException_revokedById_fkey" FOREIGN KEY ("revokedById") REFERENCES "User"(id) ON UPDATE CASCADE ON DELETE RESTRICT;
 
 --
+-- Name: OrganizationModule OrganizationModule_changedById_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY "OrganizationModule"
+    ADD CONSTRAINT "OrganizationModule_changedById_fkey" FOREIGN KEY ("changedById") REFERENCES "User"(id) ON UPDATE CASCADE ON DELETE RESTRICT;
+
+--
 -- Name: OrganizationModule OrganizationModule_moduleId_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -1755,6 +1887,13 @@ ALTER TABLE ONLY "OrganizationModule"
     ADD CONSTRAINT "OrganizationModule_organizationId_fkey" FOREIGN KEY ("organizationId") REFERENCES "Organization"(id) ON UPDATE CASCADE ON DELETE RESTRICT;
 
 --
+-- Name: OrganizationSubscription OrganizationSubscription_assignedById_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY "OrganizationSubscription"
+    ADD CONSTRAINT "OrganizationSubscription_assignedById_fkey" FOREIGN KEY ("assignedById") REFERENCES "User"(id) ON UPDATE CASCADE ON DELETE RESTRICT;
+
+--
 -- Name: OrganizationSubscription OrganizationSubscription_organizationId_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -1767,6 +1906,13 @@ ALTER TABLE ONLY "OrganizationSubscription"
 
 ALTER TABLE ONLY "OrganizationSubscription"
     ADD CONSTRAINT "OrganizationSubscription_planId_fkey" FOREIGN KEY ("planId") REFERENCES "SubscriptionPlan"(id) ON UPDATE CASCADE ON DELETE RESTRICT;
+
+--
+-- Name: OrganizationSubscription OrganizationSubscription_statusChangedById_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY "OrganizationSubscription"
+    ADD CONSTRAINT "OrganizationSubscription_statusChangedById_fkey" FOREIGN KEY ("statusChangedById") REFERENCES "User"(id) ON UPDATE CASCADE ON DELETE RESTRICT;
 
 --
 -- Name: PasswordResetToken PasswordResetToken_userId_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
@@ -1823,5 +1969,5 @@ INSERT INTO "Module" ("id", "code", "name", "description", "updatedAt")
   VALUES (gen_random_uuid()::text, 'ATTENDANCE', 'Attendance', 'Check-in, check-out and attendance records', now() AT TIME ZONE 'UTC');
 INSERT INTO "SubscriptionPlan" ("id", "code", "name", "description", "updatedAt")
   VALUES (gen_random_uuid()::text, 'LEGACY_FULL', 'Legacy full access', 'Every optional module. Assigned to the organizations that existed before subscriptions.', now() AT TIME ZONE 'UTC');
-INSERT INTO "PlanModule" ("planId", "moduleId")
-  SELECT p."id", m."id" FROM "SubscriptionPlan" p CROSS JOIN "Module" m WHERE p."code" = 'LEGACY_FULL';
+INSERT INTO "PlanModule" ("planId", "moduleId", "updatedAt")
+  SELECT p."id", m."id", now() AT TIME ZONE 'UTC' FROM "SubscriptionPlan" p CROSS JOIN "Module" m WHERE p."code" = 'LEGACY_FULL';

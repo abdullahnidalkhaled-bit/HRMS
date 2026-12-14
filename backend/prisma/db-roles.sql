@@ -45,11 +45,12 @@
 --                                                          of a session - and (accidental check-out) "voidedAt" and "voidReason", written by the check-out that voids the session (the
 --                                                          trigger "Attendance_void_guard" refuses anything that is not that, and every change to a voided session). The application
 --                                                          role can never change whose session it is, when it started, its day, its zone or its snapshot.
---   "Module"              SELECT                           the catalog of OPTIONAL modules (today ATTENDANCE): a release adds a row, the application never does.
---   "SubscriptionPlan"    SELECT, INSERT                   a SUPER_ADMIN creates plans; a plan is never changed or deleted.
---   "PlanModule"          SELECT, INSERT                   the modules a plan includes, written with the plan: fixed afterwards.
---   "OrganizationSubscription" SELECT, INSERT, UPDATE (columns)  the plan of an Organization: "planId" (and "updatedAt") change; the row is never deleted.
---   "OrganizationModule"  SELECT, INSERT, UPDATE (columns)  whether a SUPER_ADMIN activated a module for an Organization: "isEnabled" (and "updatedAt") change.
+--   "Module"              SELECT, UPDATE (columns)         the catalog of OPTIONAL modules (today ATTENDANCE): a release adds a row, the application never does. A SUPER_ADMIN changes
+--                                                          "name", "description" and "isActive"; the code never changes (trigger) and nothing is deleted.
+--   "SubscriptionPlan"    SELECT, INSERT, UPDATE (columns)  a SUPER_ADMIN creates plans and changes "name", "description" and "isActive"; the code never changes; nothing is deleted.
+--   "PlanModule"          SELECT, INSERT, UPDATE (columns)  the modules a plan includes: an entitlement is switched on and off ("isActive"), never deleted.
+--   "OrganizationSubscription" SELECT, INSERT, UPDATE (columns)  the plan and the state of an Organization's subscription ("planId", "status" and the columns that say when and by whom); never deleted.
+--   "OrganizationModule"  SELECT, INSERT, UPDATE (columns)  whether a SUPER_ADMIN activated a module for an Organization ("isEnabled", "activatedAt", "changedById"); never deleted.
 --   "OrganizationModuleException" SELECT, INSERT, UPDATE (columns)  a grant is a row that is never deleted; "revokedAt", "revokedById" and "revokeReason" are set once (a trigger
 --                                                          refuses every other change).
 --   "ManagerAssignmentHistory" SELECT, INSERT              APPEND-ONLY (Phase 3): the timeline of each manager's unit. PostgreSQL writes the rows (trigger
@@ -92,9 +93,9 @@ DECLARE
     "ManagerAssignmentHistory": "SELECT, INSERT",
     "EmployeeUnitHistory": "SELECT, INSERT",
     "PasswordResetToken": "SELECT, INSERT, UPDATE, DELETE",
-    "Module":             "SELECT",
-    "SubscriptionPlan":   "SELECT, INSERT",
-    "PlanModule":         "SELECT, INSERT",
+    "Module":             "SELECT, UPDATE",
+    "SubscriptionPlan":   "SELECT, INSERT, UPDATE",
+    "PlanModule":         "SELECT, INSERT, UPDATE",
     "OrganizationSubscription": "SELECT, INSERT, UPDATE",
     "OrganizationModule": "SELECT, INSERT, UPDATE",
     "OrganizationModuleException": "SELECT, INSERT, UPDATE"
@@ -103,8 +104,11 @@ DECLARE
   column_updates jsonb := '{
     "OrgUnit": ["name", "parentId", "isActive", "updatedAt"],
     "Attendance": ["checkOutAt", "autoClosed", "correctedAt", "voidedAt", "voidReason"],
-    "OrganizationSubscription": ["planId", "updatedAt"],
-    "OrganizationModule": ["isEnabled", "updatedAt"],
+    "Module": ["name", "description", "isActive", "updatedAt"],
+    "SubscriptionPlan": ["name", "description", "isActive", "updatedAt"],
+    "PlanModule": ["isActive", "updatedAt"],
+    "OrganizationSubscription": ["planId", "status", "assignedAt", "assignedById", "statusChangedAt", "statusChangedById", "updatedAt"],
+    "OrganizationModule": ["isEnabled", "activatedAt", "changedById", "updatedAt"],
     "OrganizationModuleException": ["revokedAt", "revokedById", "revokeReason"]
   }';
   app_oid    oid;

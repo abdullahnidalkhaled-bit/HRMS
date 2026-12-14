@@ -227,6 +227,13 @@ function assertCanListTeamAttendance(actor) {
   }
 }
 
+// What an ADMIN may READ about the subscription and the modules of THEIR OWN Organization (GET /api/subscription), and nothing else: the Organization is the one of the authenticated user
+// (organizationScope), never a parameter. Reading is all: the plan, the activation and the exceptions are changed by a SUPER_ADMIN only (assertPlatformAdmin). Answers the scope.
+function assertCanReadOwnSubscription(actor) {
+  assertOrganizationAdmin(actor);
+  return organizationScope(actor);
+}
+
 // Who may see VOIDED sessions (accidental check-outs), and how far: an ADMIN every one of their Organization, an EMPLOYEE their own, a MANAGER none
 // (MANAGER_SEES_VOIDED_ATTENDANCE, interpretation I2), the platform identity none. Returns "organization", "own" or null.
 function voidedAttendanceVisibility(actor) {
@@ -265,5 +272,6 @@ module.exports = {
   assertCanCorrectAttendance,
   assertCanReadTransfers,
   assertCanListTeamAttendance,
+  assertCanReadOwnSubscription,
   voidedAttendanceVisibility,
 };

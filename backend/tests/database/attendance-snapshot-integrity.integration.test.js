@@ -102,7 +102,9 @@ describe("attendance snapshot integrity (database)", () => {
       await h.exec(`UPDATE "Organization" SET "isActive" = false WHERE "id" = $1`, w.organization.id);
       const organization = await h.failure(insert(rt, mine(w, w.employee)));
       assert.equal(organization?.code, "23514");
-      assert.match(rule(organization), /cannot be recorded in an inactive Organization/);
+      // Two rules refuse it, and the module rule (an inactive organization is not entitled to any module: trigger Attendance_new_session_module_enabled, which fires before the
+      // snapshot guard) answers first; the snapshot guard's own message is the second line of defence. Either way the session is refused (23514) and nothing is recorded.
+      assert.match(rule(organization), /cannot be recorded in an inactive Organization|attendance module is not available/);
       assert.equal(await count(w.employee.id), 0);
     });
 

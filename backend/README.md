@@ -71,7 +71,7 @@ earlier setup left behind), and **verifies** the effective result before it fini
 powerful, owns objects, or has any privilege that is not listed). It is safe to run again, and it must be run again after every
 change that adds a table or a column privilege: nothing depends on `ALTER DEFAULT PRIVILEGES`, so a new table is invisible to the application until the
 model says otherwise. For another role name: `PGOPTIONS="-c hr.app_role=my_role" psql "$MIGRATE_DATABASE_URL" -v ON_ERROR_STOP=1 -f prisma/db-roles.sql`.
-Since Phase 10 it also covers the six subscription and module tables (below).
+Since Phase 10 it also covers the six subscription and module tables (below; the subscription management change of 2026-12-14 widened the column-level UPDATE of five of them: [docs/SUBSCRIPTIONS-AND-MODULES.md](docs/SUBSCRIPTIONS-AND-MODULES.md#2-the-domain-model)).
 
 | Table | Privileges of the application role | Why |
 |---|---|---|
@@ -81,10 +81,11 @@ Since Phase 10 it also covers the six subscription and module tables (below).
 | `Organization` | SELECT, INSERT, UPDATE | INSERT: `POST /api/organizations` and the first-run seed. UPDATE (Phase 2): a SUPER_ADMIN renames, deactivates and re-activates Organizations; since Phase 10 also the one-way completion of the setup (`setupCompletedAt`, by the first unit). The unit and administrator triggers need none of it (they take one advisory lock and only read). **Never DELETE**: an Organization is deactivated |
 | `SystemConfiguration` | SELECT | the business time zone, the snapshot cutover and (Phase 10) the accidental check-out threshold: read by the attendance service, compared with every new session by the database; **changed only by the owner role** |
 | `Attendance` | SELECT, INSERT, UPDATE **on five columns** | attendance history is never deleted. UPDATE is column-level: `checkOutAt`, `autoClosed`, `correctedAt` and, since Phase 10, `voidedAt`, `voidReason` (written only by the check-out that voids an accidental session). **No DELETE**: a voided session is an audit record |
-| `Module` | **SELECT only** | Phase 10: the catalog of optional modules (today `ATTENDANCE`). A release adds a row; the application never does |
-| `SubscriptionPlan`, `PlanModule` | **SELECT, INSERT only** | Phase 10: a SUPER_ADMIN creates a plan together with its modules; a plan is **fixed** afterwards (no UPDATE, no DELETE) |
-| `OrganizationSubscription` | SELECT, INSERT, UPDATE **on two columns** | Phase 10: the plan of an Organization (`planId`, `updatedAt`); the row is never deleted (`planId` NULL = no plan) |
-| `OrganizationModule` | SELECT, INSERT, UPDATE **on two columns** | Phase 10: whether a SUPER_ADMIN activated a module for an Organization (`isEnabled`, `updatedAt`) |
+| `Module` | SELECT, UPDATE **on four columns** | the catalog of optional modules (today `ATTENDANCE`). A release adds a row; the application never does (**no INSERT**). A SUPER_ADMIN changes `name`, `description`, `isActive`, `updatedAt`; the code never changes (trigger `Module_code_is_stable`). **No DELETE** |
+| `SubscriptionPlan` | SELECT, INSERT, UPDATE **on four columns** | a SUPER_ADMIN creates plans and changes `name`, `description`, `isActive`, `updatedAt` (a plan is no longer fixed); the code never changes (trigger `SubscriptionPlan_code_is_stable`). **No DELETE** |
+| `PlanModule` | SELECT, INSERT, UPDATE **on two columns** | an entitlement of a plan is switched on and off (`isActive`, `updatedAt`), never deleted: the pair stays unique |
+| `OrganizationSubscription` | SELECT, INSERT, UPDATE **on seven columns** | the plan and the state of an Organization's subscription: `planId`, `status` (`ACTIVE` / `SUSPENDED`), `assignedAt`, `assignedById`, `statusChangedAt`, `statusChangedById`, `updatedAt`; never deleted (`planId` NULL = no plan) |
+| `OrganizationModule` | SELECT, INSERT, UPDATE **on four columns** | whether a SUPER_ADMIN activated a module for an Organization: `isEnabled`, `activatedAt`, `changedById`, `updatedAt`; never deleted |
 | `OrganizationModuleException` | SELECT, INSERT, UPDATE **on three columns** | Phase 10: a grant is a row that is **never deleted**; only `revokedAt`, `revokedById`, `revokeReason` are set, once (trigger `OrganizationModuleException_guard`) |
 | `AuditLog` | **SELECT, INSERT only** | append-only: **no UPDATE, no DELETE, no TRUNCATE**. The trigger `AuditLog_append_only` refuses them for everybody as well; privilege rule and trigger are two independent layers |
 | `ManagerAssignmentHistory` | **SELECT, INSERT only** | Phase 3, the manager assignment history: append-only exactly like `AuditLog` (privilege rule **and** trigger `ManagerAssignmentHistory_append_only`, both SQLSTATE `42501`). The rows are written by a trigger of `"User"` that runs **as the invoker**, which is why the application role needs INSERT |
@@ -145,7 +146,8 @@ run again and again: every run uses its own names and e-mail addresses. From a t
 prisma/            schema.prisma (the model, kept equal to the database), schema.sql (pg_dump snapshot of the database structure), db-roles.sql (the privileges of
                    the application role), seed.js, bootstrap-super-admin.js. NO migrations: they were retired on purpose (see "Database")
 docs/              PHASE-7-RELEASE-REPORT, PHASE-8-DATABASE-INITIALIZATION, PHASE-10-AUTHORIZATION-AND-DATABASE (reference of the Phase 10 changes),
-                   PHASE-10-APPLIED-CHANGES.sql, PHASE-10-APPLIED-CHANGES-2-VOID-INSERT-GUARD.sql (the records of the SQL applied to hrms-system-db: documentation, not a migration; each refuses a database that already has the change)
+                   PHASE-10-APPLIED-CHANGES.sql, PHASE-10-APPLIED-CHANGES-2-VOID-INSERT-GUARD.sql, SUBSCRIPTIONS-APPLIED-CHANGES.sql (the records of the SQL applied to hrms-system-db: documentation, not a migration; each refuses a database that already has the change),
+                   SUBSCRIPTIONS-AND-MODULES (the reference of subscription and module management)
 postman/           Postman collection and environment (not updated for Phase 10)
 src/
   config/          env validation, Prisma client
@@ -288,7 +290,7 @@ module events (`ORGANIZATION_SUBSCRIPTION_ASSIGNED` / `_CHANGED`, `ORGANIZATION_
 
 Two things the table cannot say in a cell. `organizationScope(SUPER_ADMIN)` **throws** a 403: there is no filter that could mean "everything", so a query for the platform identity cannot be built by
 mistake. And optional modules apply on top: while the Organization is being set up, or when the `ATTENDANCE` module is not available to it, the routes of the table answer 403 (see
-[Onboarding](#onboarding-phase-10) and [Subscriptions and optional modules](#subscriptions-and-optional-modules-phase-10)).
+[Onboarding](#onboarding-phase-10) and [Subscriptions and optional modules](#subscriptions-and-optional-modules-phase-10-completed-by-the-subscription-management-work)).
 
 The role / Organization / unit rule of every account is enforced by PostgreSQL (`User_role_organization_unit_check`):
 SUPER_ADMIN has neither, ADMIN an Organization and no unit, MANAGER and EMPLOYEE both (a legacy INACTIVE one without a unit is
@@ -757,31 +759,46 @@ PostgreSQL backs it: `Organization_setup_is_one_way` (a completed setup never ch
 complete, with the same messages and SQLSTATE as before. The column defaults to the moment of the insert, so a writer that does not know it (a fixture, hand-written SQL) creates an *operational* Organization,
 which must have its unit at once, as before. The Organization that existed (`Qanater`) was backfilled with `setupCompletedAt = createdAt`: nobody was locked out.
 
-### Subscriptions and optional modules (Phase 10)
+### Subscriptions and optional modules (Phase 10, completed by the subscription management work)
+
+The complete reference - the domain model, the effective-entitlement calculation, every lifecycle, every endpoint, the error codes, enforcement, locking, audit and the decisions - is
+[docs/SUBSCRIPTIONS-AND-MODULES.md](docs/SUBSCRIPTIONS-AND-MODULES.md). This is the part a reader of this README needs.
 
 Only **`ATTENDANCE`** is optional. The core capabilities - accounts, organization units, manager assignments with the transfers and histories that belong to them - are always available and are not modules.
 Three separate facts decide whether an Organization can use a module, and **none implies another**:
 
 | Fact | Where | Who changes it |
 |---|---|---|
-| the plan **includes** the module (entitlement) | `SubscriptionPlan`, `PlanModule`, `OrganizationSubscription` | a SUPER_ADMIN (a plan is fixed when created; an Organization is moved to another plan; `planId: null` = no plan) |
-| the module is **activated** for the Organization | `OrganizationModule.isEnabled` | a SUPER_ADMIN alone. Assigning a plan activates nothing |
-| an explicit **exception** entitles it although the plan does not include it | `OrganizationModuleException` (a row per grant, never deleted, revoked once) | a SUPER_ADMIN. It entitles; it does not activate |
+| the plan **includes** the module (entitlement) | `SubscriptionPlan`, `PlanModule` (an entitlement is switched on/off, never deleted), `OrganizationSubscription` (`status` `ACTIVE` / `SUSPENDED`, `planId` NULL = no plan) | a SUPER_ADMIN. A plan is **no longer fixed**: it can be renamed, offered or withdrawn, and its entitlements switched, with an effect at once for every Organization on it |
+| the module is **activated** for the Organization | `OrganizationModule.isEnabled` | a SUPER_ADMIN alone, and **only while the Organization is entitled** (`409` with the reason otherwise). Assigning a plan activates nothing |
+| an explicit **exception** entitles it although the plan does not include it | `OrganizationModuleException` (a row per grant, never deleted, revoked once) | a SUPER_ADMIN. It entitles; it does not activate. **It needs an ACTIVE subscription that has a plan** |
 
-A module is **available** when it is activated **and** entitled (`organization_module_effective(org, code)`, the one definition, used by the API and by the database). A plan that stops including `ATTENDANCE` makes it unavailable at
-once while its activation is kept and comes back with it. An unavailable module blocks **every** operation of its routes - historical reads included - with `403 MODULE_NOT_AVAILABLE`; the data is never deleted and the
-cleanup job (`npm run attendance:close-stale`) is not a request and is not gated. The database repeats it for a new session (trigger `Attendance_new_session_module_enabled`). There is no expiry and no renewal.
-Existing Organizations were moved to the plan `LEGACY_FULL` with `ATTENDANCE` activated; a new one has no plan and nothing activated until a SUPER_ADMIN decides.
+A module is **available** when it is activated **and** entitled. **Two PostgreSQL functions are the only definition** (JavaScript never recomputes it): `organization_module_entitled(org, code)` - the Organization and the module
+are active, the subscription exists, is `ACTIVE` and has a plan, and the plan's entitlement is active or an active exception exists; anything missing means *no* - and
+`organization_module_effective(org, code)` = entitled **and** activated. A plan that stops including `ATTENDANCE`, a suspended subscription, a withdrawn module or a revoked exception makes it unavailable at once while the
+activation is kept; it comes back with the entitlement. An unavailable module blocks **every** operation of its routes - historical reads included - with `403 MODULE_NOT_AVAILABLE`, at three layers: the route
+(`requireModule`, after `authorize`), the services (check-in, check-out, correction and both reads re-check inside the transaction under the Organization row lock) and the database (trigger
+`Attendance_new_session_module_enabled`). If the lookup itself fails the answer is a generic `500 MODULE_CHECK_FAILED`, never access. The data is never deleted and the cleanup job
+(`npm run attendance:close-stale`) is not a request and is not gated. There is no expiry, no renewal and no billing. An **inactive plan** cannot be assigned but leaves the Organizations already on it as they are
+(grandfathered: the decision and the one-line change are in the reference, section 12). Existing Organizations were moved to the plan `LEGACY_FULL` with `ATTENDANCE` activated; a new one has no plan and nothing
+activated until a SUPER_ADMIN decides. The history of a subscription or of an activation is the append-only audit trail.
 
-| Method | Path | What |
-|---|---|---|
-| GET, POST | `/api/subscription-plans` | list the plans; create one `{ code, name, description?, moduleCodes }` (fixed afterwards) |
-| GET, PUT | `/api/organizations/:id/subscription` | read; set `{ planId }` (or `null`) |
-| GET | `/api/organizations/:id/modules` | each module: `entitledByPlan`, the active exception, `enabled`, `effective` |
-| PUT | `/api/organizations/:id/modules/:code` | activate or deactivate `{ isEnabled }` |
-| POST, DELETE | `/api/organizations/:id/modules/:code/exception` | grant `{ reason }` (409 `MODULE_EXCEPTION_EXISTS` if one is active) / revoke `{ reason }` (a JSON body on `DELETE`, on purpose) |
+| Method | Path | Who | What |
+|---|---|---|---|
+| GET, GET, PATCH | `/api/modules`, `/api/modules/:code` | SUPER_ADMIN | the module catalog: list, read, `PATCH { name?, description?, isActive? }` (modules are **not created** through the API; the code never changes) |
+| GET, POST | `/api/subscription-plans` | SUPER_ADMIN | list (`isActive`, `page`, `limit`); create `{ code, name, description?, moduleCodes }` |
+| GET, PATCH | `/api/subscription-plans/:id` | SUPER_ADMIN | read; `PATCH { name?, description?, isActive? }` (never `PUT`/`DELETE`: `404`) |
+| PUT | `/api/subscription-plans/:id/modules/:code` | SUPER_ADMIN | `{ isIncluded }`: switch one entitlement of the plan on/off (never a delete) |
+| GET, PUT, PATCH | `/api/organizations/:id/subscription` | SUPER_ADMIN | read; assign / change / remove `{ planId }` (`null` = no plan; `409 PLAN_INACTIVE`); `PATCH { status, reason }` suspends or reactivates (`404` without a subscription) |
+| GET | `/api/organizations/:id/subscription/history` | SUPER_ADMIN | the audit trail of that subscription (`page`, `limit`) |
+| GET | `/api/organizations/:id/modules` | SUPER_ADMIN | each module: `catalogActive`, `planIncludes`, the active exception, `entitled`, `enabled`, `activatedAt`, `effective` |
+| PUT | `/api/organizations/:id/modules/:code` | SUPER_ADMIN | activate or deactivate `{ isEnabled }`; activating answers `409` `ORGANIZATION_INACTIVE` / `MODULE_INACTIVE` / `SUBSCRIPTION_REQUIRED` / `SUBSCRIPTION_SUSPENDED` / `MODULE_NOT_ENTITLED`; deactivating is always allowed |
+| GET | `/api/organizations/:id/modules/:code/history`, `.../exceptions` | SUPER_ADMIN | the activation history; the exceptions (`status=active|all`) with who, why, when and the revocation |
+| POST, DELETE | `/api/organizations/:id/modules/:code/exception` | SUPER_ADMIN | grant `{ reason }` (409 `MODULE_EXCEPTION_EXISTS` if one is active) / revoke `{ reason }` (a JSON body on `DELETE`, on purpose) |
+| GET | `/api/subscription` | **ADMIN** (own Organization only) | read only: `{ plan: { code, name, moduleCodes }, status, assignedAt, modules: [{ code, name, entitled, enabled, effective }] }` and nothing more; SUPER_ADMIN, MANAGER and EMPLOYEE: `403` |
 
-All of them are SUPER_ADMIN only, audited in the same transaction, and serialized per Organization by its row lock.
+All platform routes are SUPER_ADMIN only, audited in the same transaction (a change that changes nothing writes nothing), and serialized per Organization by its row lock, with one lock order (Organization, plan, module,
+dependents). The SQL that was applied to `hrms-system-db` for this is recorded in [docs/SUBSCRIPTIONS-APPLIED-CHANGES.sql](docs/SUBSCRIPTIONS-APPLIED-CHANGES.sql) (documentation, not a migration).
 
 ### The accidental check-out (Phase 10)
 
@@ -988,7 +1005,7 @@ The objects, grouped by the phase that introduced them. (Each phase created them
 | 3 | `ManagerAssignmentHistory` (append-only, written by the trigger `User_record_manager_assignment`, guarded, same-Organization keys); `OrgUnit_parent_is_acyclic` (no cycle for any writer, same advisory lock as the API) |
 | 4 | `EmployeeUnitHistory` (same pattern, `User_record_employee_unit`, no baseline); `OrgUnit_organization_is_immutable` and the column-level UPDATE on `OrgUnit` |
 | 5 | `Attendance.organizationId` NOT NULL; `SystemConfiguration.attendanceSnapshotsSince`; `Attendance_snapshot_guard` and `Attendance_snapshot_is_immutable`; the column-level UPDATE on `Attendance`; `AuditLog.ipAddress` |
-| 10 | `Organization.setupCompletedAt` and its three triggers; the six subscription and module tables, `organization_module_effective`, `OrganizationModuleException_guard`, `Attendance_new_session_module_enabled`; `Attendance.voidedAt` / `voidReason`, `Attendance_one_void_per_workdate`, `Attendance_void_guard`, `SystemConfiguration.accidentalCheckoutSeconds`; the privileges for all of it. See [the Phase 10 reference](docs/PHASE-10-AUTHORIZATION-AND-DATABASE.md) |
+| 10 | `Organization.setupCompletedAt` and its three triggers; the six subscription and module tables, `organization_module_effective`, `OrganizationModuleException_guard`, `Attendance_new_session_module_enabled`; `Attendance.voidedAt` / `voidReason`, `Attendance_one_void_per_workdate`, `Attendance_void_guard`, `SystemConfiguration.accidentalCheckoutSeconds`; the privileges for all of it. See [the Phase 10 reference](docs/PHASE-10-AUTHORIZATION-AND-DATABASE.md). Subscription management (a third change, 2026-12-14): the status columns above, `organization_module_entitled` (and `organization_module_effective` redefined as entitled AND activated), `catalog_code_is_stable`, `organization_subscription_requires_active_plan`, `organization_module_activation_requires_entitlement` and four triggers; 30 triggers and 33 functions in total |
 
 What `schema.prisma` cannot express (and `prisma migrate diff` therefore cannot see, or lists as "to drop") is summarized in the notes at the end of `prisma/schema.prisma`.
 
@@ -1148,6 +1165,7 @@ diagnostics. PostgreSQL 18 is not tested and not claimed.
 | Phase 2: PostgreSQL's own protection of the last administrators (non-superuser roles, deterministic and free-running races, REPEATABLE READ) | `tests/database/last-privileged-account-protection…` |
 | Phase 2: attendance permissions (SUPER_ADMIN and ADMIN refused; MANAGER and EMPLOYEE allowed) | `tests/attendance/attendance-permissions…` |
 | Phase 10: the suites for the new rules (onboarding, subscriptions and modules, the accidental check-out, the platform identity's exclusion, the manager's status change, tenant isolation) sit in the directories above; what changed in the tests and the harness is in [the Phase 10 reference](docs/PHASE-10-AUTHORIZATION-AND-DATABASE.md#tests); the results of the runs change every time and are not repeated here | `tests/` |
+| Subscription and module management: catalog and plans, the organization lifecycle (assign, change, remove, suspend, activate, exceptions, history), authorization against the four roles, enforcement (route, service, database; fail closed), concurrency, audit atomicity, and the six tables' database integrity | `tests/subscriptions/`, `tests/organizations/subscriptions-modules…`, `tests/database/module-integrity…`, `tests/database/subscription-integrity…`; the files and what they cover are in [docs/SUBSCRIPTIONS-AND-MODULES.md](docs/SUBSCRIPTIONS-AND-MODULES.md#13-test-coverage) |
 | Phase 2: the SUPER_ADMIN bootstrap (service and real script: once, concurrent runs, secrets never printed) | `tests/bootstrap/` |
 | Phase 2: the audit trail (rows, Organization, refusals, no credential, still append-only) | `tests/audit/` |
 | Phase 3: manager assignment (lifecycle, refusals that leave nothing behind, who may, one transaction with the history and the audit row, concurrent assignments and deactivations) | `tests/managers/manager-assignment…` |
@@ -1197,11 +1215,17 @@ All routes except the public ones below require `Authorization: Bearer <token>`.
 | GET | /api/organizations, /api/organizations/:id | SUPER_ADMIN | List (`isActive`, `setupComplete`, `search`, `page`, `limit`), read (with `setupCompletedAt`, `setupComplete`) |
 | PATCH | /api/organizations/:id | SUPER_ADMIN | Rename, deactivate or re-activate (`{ name, isActive }`; re-activation needs an active unit once the setup is complete) |
 | DELETE | /api/organizations/:id | SUPER_ADMIN | Deactivate (never deleted): its people lose access, nothing is touched |
-| GET, POST | /api/subscription-plans | SUPER_ADMIN | List the plans; create one with its modules (a plan is fixed afterwards) (Phase 10, see [Subscriptions and optional modules](#subscriptions-and-optional-modules-phase-10)) |
-| GET, PUT | /api/organizations/:id/subscription | SUPER_ADMIN | An Organization's plan; set it (`{ planId }` or `null`); activates nothing |
-| GET | /api/organizations/:id/modules | SUPER_ADMIN | Each optional module: entitled by plan, active exception, enabled, effective |
-| PUT | /api/organizations/:id/modules/:code | SUPER_ADMIN | Activate or deactivate a module `{ isEnabled }` |
-| POST, DELETE | /api/organizations/:id/modules/:code/exception | SUPER_ADMIN | Grant / revoke an exception `{ reason }` (entitles, never activates) |
+| GET, PATCH | /api/modules, /api/modules/:code | SUPER_ADMIN | The module catalog: list, read, `PATCH { name?, description?, isActive? }` (no creation, the code never changes) (see [Subscriptions and optional modules](#subscriptions-and-optional-modules-phase-10-completed-by-the-subscription-management-work)) |
+| GET, POST | /api/subscription-plans | SUPER_ADMIN | List the plans (`isActive`, `page`, `limit`); create one with its modules |
+| GET, PATCH | /api/subscription-plans/:id | SUPER_ADMIN | Read a plan; rename, describe, offer or withdraw it (`PUT`/`DELETE`: 404; a plan is never deleted) |
+| PUT | /api/subscription-plans/:id/modules/:code | SUPER_ADMIN | Switch one entitlement of a plan on or off `{ isIncluded }` (never a delete) |
+| GET, PUT, PATCH | /api/organizations/:id/subscription | SUPER_ADMIN | An Organization's subscription; assign / change / remove the plan (`{ planId }` or `null`; activates nothing); suspend / reactivate (`{ status, reason }`) |
+| GET | /api/organizations/:id/subscription/history | SUPER_ADMIN | The audit trail of that subscription (`page`, `limit`) |
+| GET | /api/organizations/:id/modules | SUPER_ADMIN | Each optional module: plan includes it, active exception, entitled, enabled, effective |
+| PUT | /api/organizations/:id/modules/:code | SUPER_ADMIN | Activate (needs entitlement: `409` with the reason) or deactivate (always allowed) a module `{ isEnabled }` |
+| GET | /api/organizations/:id/modules/:code/history, /exceptions | SUPER_ADMIN | The activation history; the exceptions of the module, history included |
+| POST, DELETE | /api/organizations/:id/modules/:code/exception | SUPER_ADMIN | Grant / revoke an exception `{ reason }` (entitles while the subscription is active and has a plan, never activates) |
+| GET | /api/subscription | ADMIN (own Organization) | What an ADMIN may read about their own plan and modules (read only; SUPER_ADMIN, MANAGER, EMPLOYEE: 403) |
 | POST | /api/attendance/check-in | MANAGER, EMPLOYEE | Start a work session, recorded with the employee's Organization, unit and zone (SUPER_ADMIN and ADMIN: 403; `403 MODULE_NOT_AVAILABLE` without the module; see [Phase 5](#attendance-rules-historical-snapshots-and-audit-integrity-phase-5)) |
 | POST | /api/attendance/check-out | MANAGER, EMPLOYEE | End the open session; an accidental one (<= the threshold) is voided, the answer says `voided` (SUPER_ADMIN and ADMIN: 403) |
 | GET | /api/attendance/me | MANAGER, EMPLOYEE (SUPER_ADMIN and ADMIN: 403) | Own records, filters `from, to` (YYYY-MM-DD), `includeVoided` (EMPLOYEE only) |
@@ -1216,8 +1240,10 @@ While an Organization is in setup every route except `GET /api/auth/me`, `POST /
   `Attendance` -> `User`. Every `OrgUnit` has an `organizationId` (NOT NULL); a user has one unless they are a `SUPER_ADMIN`.
 - **Phase 10 additions.** `Organization.setupCompletedAt` (NULL = being set up; defaults to the moment of the insert; backfilled with `createdAt`); six tables for subscriptions and modules:
   `Module`, `SubscriptionPlan`, `PlanModule` (plan <-> module), `OrganizationSubscription` (one row per Organization, `planId` nullable), `OrganizationModule` (`isEnabled`, unique per Organization and module),
-  `OrganizationModuleException` (a row per grant, `revokedAt` once); `Attendance.voidedAt` and `voidReason`; `SystemConfiguration.accidentalCheckoutSeconds`. Details in
-  [docs/PHASE-10-AUTHORIZATION-AND-DATABASE.md](docs/PHASE-10-AUTHORIZATION-AND-DATABASE.md).
+  `OrganizationModuleException` (a row per grant, `revokedAt` once); `Attendance.voidedAt` and `voidReason`; `SystemConfiguration.accidentalCheckoutSeconds`. The subscription management change then added the status
+  columns (`Module.isActive`, `SubscriptionPlan.isActive`, `PlanModule.isActive`, `OrganizationSubscription.status` and its who/when columns, `OrganizationModule.activatedAt` / `changedById`), the function
+  `organization_module_entitled` and the triggers `Module_code_is_stable`, `SubscriptionPlan_code_is_stable`, `OrganizationSubscription_plan_must_be_active` and `OrganizationModule_activation_requires_entitlement`. Details in
+  [docs/PHASE-10-AUTHORIZATION-AND-DATABASE.md](docs/PHASE-10-AUTHORIZATION-AND-DATABASE.md) and [docs/SUBSCRIPTIONS-AND-MODULES.md](docs/SUBSCRIPTIONS-AND-MODULES.md).
   Composite foreign keys `(parentId, organizationId)` and `(orgUnitId, organizationId)` make it impossible to nest a unit under
   a unit of another Organization or to put a user in a unit of another Organization, whatever the application does.
 - Role rules, enforced by the CHECK `User_role_organization_unit_check`: `SUPER_ADMIN` has no Organization and no unit; `ADMIN` has

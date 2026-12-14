@@ -1,7 +1,7 @@
 const prisma = require("../config/db");
 const AppError = require("../utils/AppError");
 const asyncHandler = require("../utils/asyncHandler");
-const { isModuleEffective } = require("../utils/modules");
+const { assertModuleAvailable } = require("../utils/modules");
 
 // Usage: router.get('/', authenticate, authorize('ADMIN'), requireModule('ATTENDANCE'), handler)
 //
@@ -14,8 +14,7 @@ module.exports = (code) =>
   asyncHandler(async (req, res, next) => {
     const organizationId = req.user?.organizationId;
     if (!organizationId) throw new AppError(403, "FORBIDDEN", "You are not allowed to do this");
-    if (!(await isModuleEffective(prisma, organizationId, code))) {
-      throw new AppError(403, "MODULE_NOT_AVAILABLE", "This module is not available to your organization");
-    }
+    // Fails CLOSED (utils/modules.js): not available -> 403 MODULE_NOT_AVAILABLE; the lookup itself failing -> the failure is logged safely and answered 500, never access.
+    await assertModuleAvailable(prisma, organizationId, code);
     next();
   });

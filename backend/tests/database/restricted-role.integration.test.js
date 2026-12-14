@@ -25,9 +25,9 @@ const MODEL = {
   User: ["SELECT", "INSERT", "UPDATE"],
   // Phase 10: subscriptions and optional modules. The catalog is read-only for the application, a plan is created and fixed, the Organization's subscription / activation / exceptions are
   // written by a SUPER_ADMIN (UPDATE on columns only, see "the column-level UPDATE" below) and nothing here is ever deleted.
-  Module: ["SELECT"],
-  SubscriptionPlan: ["SELECT", "INSERT"],
-  PlanModule: ["SELECT", "INSERT"],
+  Module: ["SELECT", "UPDATE"], // columns only: name, description, isActive, updatedAt (never the code, never an INSERT: the catalog is managed by releases)
+  SubscriptionPlan: ["SELECT", "INSERT", "UPDATE"], // columns only: name, description, isActive, updatedAt
+  PlanModule: ["SELECT", "INSERT", "UPDATE"], // columns only: isActive, updatedAt (an entitlement is switched, never deleted)
   OrganizationSubscription: ["SELECT", "INSERT", "UPDATE"],
   OrganizationModule: ["SELECT", "INSERT", "UPDATE"],
   OrganizationModuleException: ["SELECT", "INSERT", "UPDATE"],
@@ -116,13 +116,25 @@ describe("the application runs as a restricted database role", () => {
 
     test("no column-level privilege adds anything, no sequence is reachable, and the role cannot create objects in the schema", async () => {
       // the tables whose rows are never changed by the application have no UPDATE on ANY column (a column grant would not show as a table privilege)
-      const neverUpdated = ["AuditLog", "ManagerAssignmentHistory", "EmployeeUnitHistory", "Module", "SubscriptionPlan", "PlanModule"];
+      const neverUpdated = ["AuditLog", "ManagerAssignmentHistory", "EmployeeUnitHistory"];
       const [columns] = await h.sql(
         `SELECT count(*)::int AS n FROM information_schema.column_privileges WHERE grantee = $1 AND table_schema = current_schema() AND table_name = ANY($2::text[]) AND privilege_type = 'UPDATE'`,
         role,
         neverUpdated,
       );
-      assert.equal(columns.n, 0, "no UPDATE on any column of an append-only table or of the catalog");
+      assert.equal(columns.n, 0, "no UPDATE on any column of an append-only table");
+      // the catalog and the plans change ONLY in the columns of the model (never the code, never an id, never who/when it was created)
+      const COLUMN_UPDATES = {
+        Module: ["description", "isActive", "name", "updatedAt"],
+        SubscriptionPlan: ["description", "isActive", "name", "updatedAt"],
+        PlanModule: ["isActive", "updatedAt"],
+        OrganizationSubscription: ["assignedAt", "assignedById", "planId", "status", "statusChangedAt", "statusChangedById", "updatedAt"],
+        OrganizationModule: ["activatedAt", "changedById", "isEnabled", "updatedAt"],
+      };
+      for (const [table, expected] of Object.entries(COLUMN_UPDATES)) {
+        const got = await h.sql(`SELECT column_name AS c FROM information_schema.column_privileges WHERE grantee = $1 AND table_schema = current_schema() AND table_name = $2 AND privilege_type = 'UPDATE' ORDER BY 1`, role, table);
+        assert.deepEqual(got.map((r) => r.c), expected, `${table}: UPDATE on exactly the modelled columns`);
+      }
       const [sequences] = await h.sql(`SELECT count(*)::int AS n FROM pg_sequence q JOIN pg_class c ON c.oid = q.seqrelid WHERE c.relnamespace = current_schema()::regnamespace AND has_sequence_privilege($1, c.oid, 'USAGE, SELECT, UPDATE')`, role);
       assert.equal(sequences.n, 0, "no sequence is reachable");
       const [schema] = await h.sql(`SELECT has_schema_privilege($1, current_schema(), 'USAGE') AS usage, has_schema_privilege($1, current_schema(), 'CREATE') AS "create"`, role);

@@ -25,7 +25,7 @@ async function ensureInstallationOrganization(client = prisma) {
     if (plan) {
       await tx.organizationSubscription.create({ data: { organizationId: organization.id, planId: plan.id } });
       for (const module of await tx.module.findMany({ select: { id: true } })) {
-        await tx.organizationModule.create({ data: { organizationId: organization.id, moduleId: module.id, isEnabled: true } });
+        await tx.organizationModule.create({ data: { organizationId: organization.id, moduleId: module.id, isEnabled: true, activatedAt: new Date() } });
       }
     }
     return organization.id;

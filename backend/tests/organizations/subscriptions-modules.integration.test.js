@@ -133,8 +133,12 @@ describe("subscription plans and modules", () => {
       const full = (await createPlan(["ATTENDANCE"], "WITH_ATTENDANCE")).body;
       assert.deepEqual([bare.code, bare.moduleCodes, bare.description], ["BARE_CORE", [], "Only the core capabilities"]);
       assert.deepEqual(full.moduleCodes, ["ATTENDANCE"]);
-      const list = (await h.req(sa(), "get", "/api/subscription-plans")).body.data;
+      const listed = (await h.req(sa(), "get", "/api/subscription-plans")).body;
+      const list = listed.data;
       assert.deepEqual(list.map((p) => p.code), ["BARE_CORE", "LEGACY_FULL", "WITH_ATTENDANCE"]);
+      assert.equal(listed.meta.total, 3, "the list is paginated");
+      assert.deepEqual([bare.isActive, full.isActive], [true, true], "a new plan is offered");
+      assert.deepEqual(full.entitlements, [{ code: "ATTENDANCE", isActive: true }]);
       assert.deepEqual(list.find((p) => p.code === "LEGACY_FULL").moduleCodes, ["ATTENDANCE"], "the plan that existing Organizations keep");
     });
 
@@ -166,21 +170,24 @@ describe("subscription plans and modules", () => {
       }
     });
 
-    test("a plan is IMMUTABLE: the API has no way to change or delete one (404), and the application role cannot either (42501) - nor can anybody delete what an Organization points at", async () => {
+    test("a plan is NEVER DELETED and its code never changes: the API has no PUT or DELETE for one (404), the application role cannot delete or re-code it (42501) - nor can anybody delete what an Organization points at", async () => {
       const plan = (await createPlan(["ATTENDANCE"], "FIXED_PLAN")).body;
-      for (const [method, body] of [["put", { name: "Changed", moduleCodes: [] }], ["patch", { name: "Changed" }], ["delete", undefined]]) {
+      // a plan is described and offered or withdrawn (PATCH, see the plans file), never replaced or removed
+      for (const [method, body] of [["put", { name: "Changed", moduleCodes: [] }], ["delete", undefined]]) {
         assert.equal((await h.req(sa(), method, `/api/subscription-plans/${plan.id}`, body)).status, 404, method);
       }
       const rt = h.runtimeClient("plans");
       for (const statement of [
-        `UPDATE "SubscriptionPlan" SET "name" = 'Changed' WHERE "id" = $1`,
+        `UPDATE "SubscriptionPlan" SET "code" = 'OTHER_CODE' WHERE "id" = $1`, // the code is an identifier: not a column it may change
+        `UPDATE "SubscriptionPlan" SET "createdAt" = now() WHERE "id" = $1`,
         `DELETE FROM "SubscriptionPlan" WHERE "id" = $1`,
         `DELETE FROM "PlanModule" WHERE "planId" = $1`,
-        `UPDATE "PlanModule" SET "moduleId" = "moduleId" WHERE "planId" = $1`,
+        `UPDATE "PlanModule" SET "moduleId" = "moduleId" WHERE "planId" = $1`, // an entitlement is switched on and off, never re-pointed
       ]) {
         assert.equal((await h.failure(rt.$executeRawUnsafe(statement, plan.id)))?.code, "42501", statement);
       }
-      assert.equal((await h.ctx.prisma.subscriptionPlan.findUnique({ where: { id: plan.id } })).name, "Plan FIXED_PLAN");
+      const stored = await h.ctx.prisma.subscriptionPlan.findUnique({ where: { id: plan.id } });
+      assert.deepEqual([stored.name, stored.code], ["Plan FIXED_PLAN", "FIXED_PLAN"]);
       // an Organization on it: the foreign key keeps the plan even for the owner role
       const company = await bareOrganization("Fixed Plan Co");
       await assign(company.organization.id, plan.id);
@@ -200,7 +207,10 @@ describe("subscription plans and modules", () => {
       const company = await bareOrganization();
       const subscription = (await h.req(sa(), "get", `/api/organizations/${company.organization.id}/subscription`)).body;
       assert.equal(subscription.plan, null);
-      assert.deepEqual(subscription.modules, [{ code: "ATTENDANCE", name: "Attendance", entitledByPlan: false, activeException: null, entitled: false, enabled: false, effective: false }]);
+      assert.equal(subscription.status, null, "no subscription row at all");
+      assert.deepEqual(subscription.modules, [
+        { code: "ATTENDANCE", name: "Attendance", catalogActive: true, planIncludes: false, activeException: null, entitled: false, enabled: false, activatedAt: null, effective: false },
+      ]);
     });
 
     test("assigning a plan that INCLUDES attendance entitles the Organization and nothing more: attendance stays unavailable until a SUPER_ADMIN activates it", async () => {
@@ -209,26 +219,62 @@ describe("subscription plans and modules", () => {
       const assigned = await assign(company.organization.id, plan.id);
       assert.equal(assigned.status, 200, JSON.stringify(assigned.body));
       assert.equal(assigned.body.plan.code, plan.code);
-      assert.deepEqual(assigned.body.modules[0], { code: "ATTENDANCE", name: "Attendance", entitledByPlan: true, activeException: null, entitled: true, enabled: false, effective: false });
+      assert.equal(assigned.body.status, "ACTIVE", "a first assignment creates an ACTIVE subscription");
+      assert.deepEqual([assigned.body.assignedBy.id, assigned.body.assignedAt instanceof Date || typeof assigned.body.assignedAt === "string"], [sa().id, true], "who and when");
+      assert.deepEqual(assigned.body.modules[0], { code: "ATTENDANCE", name: "Attendance", catalogActive: true, planIncludes: true, activeException: null, entitled: true, enabled: false, activatedAt: null, effective: false });
       assert.equal(await count("OrganizationModule", `"organizationId" = '${company.organization.id}'`), 0, "no activation row was written by the assignment");
       const refused = await checkIn(company.employee);
       assert.equal(refused.status, 403);
       assert.equal(refused.body.error.code, "MODULE_NOT_AVAILABLE");
 
       assert.equal((await enable(company.organization.id, true)).status, 200);
-      assert.equal((await modulesOf(company.organization.id)).effective, true);
+      const activated = await modulesOf(company.organization.id);
+      assert.deepEqual([activated.effective, activated.enabled, activated.activatedAt !== null], [true, true, true]);
+      const stored = await h.ctx.prisma.organizationModule.findFirst({ where: { organizationId: company.organization.id } });
+      assert.equal(stored.changedById, sa().id, "the activation records who made it");
       assert.equal((await checkIn(company.employee)).status, 201, "now attendance works");
     });
 
-    test("activating a module the plan does NOT include entitles nothing: it stays unavailable, with the activation recorded", async () => {
+    test("activating a module the plan does NOT include is refused (409 MODULE_NOT_ENTITLED): nothing is written, it stays unavailable - and only an exception makes it possible", async () => {
       const company = await bareOrganization();
+      const id = company.organization.id;
       const plan = (await createPlan([])).body;
-      await assign(company.organization.id, plan.id);
-      const switched = await enable(company.organization.id, true);
-      assert.equal(switched.status, 200);
-      assert.deepEqual([switched.body.enabled, switched.body.entitled, switched.body.effective], [true, false, false]);
+      await assign(id, plan.id);
+      const auditBefore = await count("AuditLog", `"entity" = 'OrganizationModule'`);
+      const refused = await enable(id, true);
+      assert.equal(refused.status, 409, JSON.stringify(refused.body));
+      assert.equal(refused.body.error.code, "MODULE_NOT_ENTITLED");
+      assert.equal(await count("OrganizationModule", `"organizationId" = '${id}'`), 0, "no activation row was written");
+      assert.equal(await count("AuditLog", `"entity" = 'OrganizationModule'`), auditBefore, "and none audited");
       assert.equal((await checkIn(company.employee)).body.error.code, "MODULE_NOT_AVAILABLE");
-      assert.equal(await effective(company.organization.id), false);
+      assert.equal(await effective(id), false);
+      // the database refuses it for every writer too (the owner role included)
+      const direct = await h.failure(h.exec(`INSERT INTO "OrganizationModule" ("id", "organizationId", "moduleId", "isEnabled", "activatedAt", "updatedAt") SELECT gen_random_uuid()::text, $1, "id", true, now(), now() FROM "Module" WHERE "code" = 'ATTENDANCE'`, id));
+      assert.equal(direct?.code, "23514");
+      // an exception ENTITLES (it activates nothing); then, and only then, the activation is accepted
+      assert.equal((await grant(id)).status, 201);
+      assert.deepEqual([(await modulesOf(id)).entitled, (await modulesOf(id)).enabled], [true, false]);
+      assert.equal((await enable(id, true)).status, 200);
+      assert.equal(await effective(id), true);
+    });
+
+    test("the refusal names the reason: no subscription or no plan, a suspended subscription, an inactive organization - each its own 409", async () => {
+      const bare = await bareOrganization("Refusals Co");
+      const noSubscription = await enable(bare.organization.id, true);
+      assert.deepEqual([noSubscription.status, noSubscription.body.error.code], [409, "SUBSCRIPTION_REQUIRED"]);
+      const withPlan = (await createPlan(["ATTENDANCE"])).body;
+      await assign(bare.organization.id, withPlan.id);
+      await assign(bare.organization.id, null);
+      assert.equal((await enable(bare.organization.id, true)).body.error.code, "SUBSCRIPTION_REQUIRED", "a subscription row without a plan is no subscription");
+      await assign(bare.organization.id, withPlan.id);
+      const suspended = await h.req(sa(), "patch", `/api/organizations/${bare.organization.id}/subscription`, { status: "SUSPENDED", reason: "Payment dispute, pending review" });
+      assert.equal(suspended.status, 200, JSON.stringify(suspended.body));
+      assert.deepEqual([(await enable(bare.organization.id, true)).status, (await enable(bare.organization.id, true)).body.error.code], [409, "SUBSCRIPTION_SUSPENDED"]);
+      await h.req(sa(), "patch", `/api/organizations/${bare.organization.id}/subscription`, { status: "ACTIVE", reason: "Dispute resolved" });
+      await h.exec(`UPDATE "Organization" SET "isActive" = false WHERE "id" = $1`, bare.organization.id);
+      assert.deepEqual([(await enable(bare.organization.id, true)).status, (await enable(bare.organization.id, true)).body.error.code], [409, "ORGANIZATION_INACTIVE"]);
+      await h.exec(`UPDATE "Organization" SET "isActive" = true WHERE "id" = $1`, bare.organization.id);
+      assert.equal((await enable(bare.organization.id, true)).status, 200, "entitled again: the activation is accepted");
     });
 
     test("deactivating takes attendance away at once, and re-activating brings it back", async () => {
@@ -259,7 +305,7 @@ describe("subscription plans and modules", () => {
       assert.deepEqual(rows.map((r) => [r.action, r.before.planCode, r.after.planCode]), [
         ["ORGANIZATION_SUBSCRIPTION_ASSIGNED", null, first.code],
         ["ORGANIZATION_SUBSCRIPTION_CHANGED", first.code, second.code],
-        ["ORGANIZATION_SUBSCRIPTION_CHANGED", second.code, null],
+        ["ORGANIZATION_SUBSCRIPTION_REMOVED", second.code, null],
       ]);
       assert.equal(await count("OrganizationSubscription", `"organizationId" = '${company.organization.id}'`), 1, "one subscription row per Organization, ever");
     });
@@ -302,15 +348,19 @@ describe("subscription plans and modules", () => {
             const company = await bareOrganization(`Truth ${planState} ${activationState} ${exceptionState}`);
             const id = company.organization.id;
             await assign(id, (await createPlan(planState === "in-plan" ? ["ATTENDANCE"] : [])).body.id);
+            // A module is ACTIVATED only while the organization is entitled to it, so a state "activated without entitlement" is reached the way it arises in life: activated while an
+            // exception entitled it, which is then revoked (the activation is KEPT). `exception` states keep it.
+            const needsExceptionToActivate = planState === "not-in-plan" && activationState !== "never-activated";
+            if (exceptionState === "exception" || needsExceptionToActivate) assert.equal((await grant(id)).status, 201);
             if (activationState !== "never-activated") {
-              await enable(id, true);
-              if (activationState === "deactivated") await enable(id, false);
+              assert.equal((await enable(id, true)).status, 200);
+              if (activationState === "deactivated") assert.equal((await enable(id, false)).status, 200);
             }
-            if (exceptionState === "exception") assert.equal((await grant(id)).status, 201);
+            if (exceptionState === "no-exception" && needsExceptionToActivate) assert.equal((await revoke(id)).status, 200);
 
             const m = await modulesOf(id);
             assert.deepEqual(
-              [m.entitledByPlan, Boolean(m.activeException), m.entitled, m.enabled, m.effective],
+              [m.planIncludes, Boolean(m.activeException), m.entitled, m.enabled, m.effective],
               [planState === "in-plan", exceptionState === "exception", planState === "in-plan" || exceptionState === "exception", activationState === "activated", expected],
             );
             assert.equal(await effective(id), expected, "the database function says the same");
@@ -324,15 +374,22 @@ describe("subscription plans and modules", () => {
   });
 
   describe("exceptions", () => {
-    test("an exception ENTITLES without activating: with no plan and no activation the module stays unavailable; once a SUPER_ADMIN activates it, it is available", async () => {
+    test("an exception ENTITLES without activating: on a plan that lacks the module it makes the module entitled, still unavailable until a SUPER_ADMIN activates it - and without a subscription that has a plan it grants NOTHING (fails closed)", async () => {
       const company = await bareOrganization();
       const id = company.organization.id;
       const granted = await grant(id, "Pilot customer: attendance for 2026");
       assert.equal(granted.status, 201, JSON.stringify(granted.body));
       assert.deepEqual([granted.body.moduleCode, granted.body.reason], ["ATTENDANCE", "Pilot customer: attendance for 2026"]);
-      assert.deepEqual([(await modulesOf(id)).entitled, (await modulesOf(id)).enabled, (await modulesOf(id)).effective], [true, false, false]);
-      assert.equal((await checkIn(company.employee)).body.error.code, "MODULE_NOT_AVAILABLE");
-      await enable(id, true);
+      // no subscription at all: the exception is recorded, and entitles nothing
+      let m = await modulesOf(id);
+      assert.deepEqual([m.activeException !== null, m.entitled, m.enabled, m.effective], [true, false, false, false]);
+      assert.equal((await enable(id, true)).body.error.code, "SUBSCRIPTION_REQUIRED");
+      // a subscription whose plan does NOT include the module: now the exception entitles
+      await assign(id, (await createPlan([])).body.id);
+      m = await modulesOf(id);
+      assert.deepEqual([m.planIncludes, m.entitled, m.enabled, m.effective], [false, true, false, false]);
+      assert.equal((await checkIn(company.employee)).body.error.code, "MODULE_NOT_AVAILABLE", "entitled is not activated");
+      assert.equal((await enable(id, true)).status, 200);
       assert.equal((await checkIn(company.employee)).status, 201);
     });
 
@@ -351,8 +408,9 @@ describe("subscription plans and modules", () => {
     test("revoking ends the entitlement but the row STAYS (who, when, why), a second revocation is 404, and a new grant is a new row", async () => {
       const company = await bareOrganization();
       const id = company.organization.id;
-      await enable(id, true);
+      await assign(id, (await createPlan([])).body.id); // a subscription whose plan lacks the module: the exception is what entitles it
       const granted = (await grant(id)).body;
+      assert.equal((await enable(id, true)).status, 200, "entitled by the exception: the activation is accepted");
       assert.equal(await effective(id), true);
       const revoked = await revoke(id, "The pilot ended on schedule");
       assert.equal(revoked.status, 200, JSON.stringify(revoked.body));
@@ -523,7 +581,9 @@ describe("subscription plans and modules", () => {
       const company = await bareOrganization("Atomic Co");
       const id = company.organization.id;
       const plan = (await createPlan(["ATTENDANCE"], "ATOMIC_PLAN")).body;
-      await enable(id, true);
+      // an entitled, ACTIVATED organization on another plan: so that each operation below is a real change (a change that changes nothing writes - and audits - nothing)
+      await assign(id, (await createPlan(["ATTENDANCE"], "ATOMIC_BASE")).body.id);
+      assert.equal((await enable(id, true)).status, 200);
       const operations = [
         ["assign a plan", () => assign(id, plan.id)],
         ["deactivate the module", () => enable(id, false)],

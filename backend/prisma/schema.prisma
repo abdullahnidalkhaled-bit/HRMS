@@ -100,6 +100,10 @@ model User {
   // The module exceptions this user (a SUPER_ADMIN) granted and revoked.
   moduleExceptionsGranted OrganizationModuleException[] @relation("ModuleExceptionGrantedBy")
   moduleExceptionsRevoked OrganizationModuleException[] @relation("ModuleExceptionRevokedBy")
+  // The subscriptions this user (a SUPER_ADMIN) assigned and changed the status of, and the module activations they changed.
+  subscriptionsAssigned     OrganizationSubscription[] @relation("SubscriptionAssignedBy")
+  subscriptionStatusChanges OrganizationSubscription[] @relation("SubscriptionStatusChangedBy")
+  moduleActivationsChanged  OrganizationModule[]       @relation("ModuleChangedBy")
   // Raised by every security-sensitive change (password change or reset, role change, deactivation, logout).
   // A token carries the version it was issued with, so raising it revokes every older token at once.
   tokenVersion        Int                  @default(0)
@@ -276,12 +280,15 @@ model SystemConfiguration {
 // Three SEPARATE facts decide whether an Organization can use an OPTIONAL module (today only ATTENDANCE; the core capabilities - accounts, organization
 // units, manager assignments - are always available and have no row): the plan ENTITLES it (PlanModule) or an exception does (OrganizationModuleException),
 // and a SUPER_ADMIN has ACTIVATED it (OrganizationModule). Assigning a plan activates nothing; an exception entitles without activating. The SQL function
-// "organization_module_effective" is the one definition of "available". No expiry, no renewal. Nothing here is ever deleted.
+// "organization_module_effective" is the one definition of "available": entitled ("organization_module_entitled": the organization and the module are active, the subscription is ACTIVE
+// and has a plan, and the plan's entitlement is active or an exception is) AND activated. Missing anything fails closed. No expiry, no renewal, no billing. Nothing here is ever deleted.
 model Module {
   id          String   @id @default(uuid())
   code        String   @unique // e.g. ATTENDANCE (CHECK: upper case, digits, underscore)
   name        String
   description String?
+  // Catalog status: a module that is not active is available to nobody, at once. The code is its identifier and never changes (trigger "Module_code_is_stable").
+  isActive    Boolean  @default(true)
   planModules PlanModule[]
   organizationModules OrganizationModule[]
   exceptions  OrganizationModuleException[]
@@ -291,38 +298,53 @@ model Module {
 
 model SubscriptionPlan {
   id          String   @id @default(uuid())
-  code        String   @unique
+  code        String   @unique // never changes (trigger "SubscriptionPlan_code_is_stable")
   name        String
   description String?
+  // An inactive plan cannot be assigned (trigger "OrganizationSubscription_plan_must_be_active"); the organizations already on it keep what it entitles them to until moved.
+  isActive    Boolean  @default(true)
   modules     PlanModule[]
   subscriptions OrganizationSubscription[]
   createdAt   DateTime @default(now())
   updatedAt   DateTime @updatedAt
 }
 
-// The optional modules a plan includes. A plan's composition is fixed when it is created (the application role can only SELECT and INSERT here).
+// The optional modules a plan includes. The pair is unique and never deleted: an entitlement is switched on and off (isActive), and the history is the audit trail.
 model PlanModule {
   planId    String
   plan      SubscriptionPlan @relation(fields: [planId], references: [id], onDelete: Restrict)
   moduleId  String
   module    Module           @relation(fields: [moduleId], references: [id], onDelete: Restrict)
+  isActive  Boolean          @default(true)
   createdAt DateTime         @default(now())
+  updatedAt DateTime         @updatedAt
 
   @@id([planId, moduleId])
   @@index([moduleId])
 }
 
-// The plan of an Organization: at most one row per Organization; planId NULL = no plan. The Organizations that existed before subscriptions were put on LEGACY_FULL.
+// The subscription of an Organization: at most one row per Organization; planId NULL = no plan (which entitles nothing). status is ACTIVE or SUSPENDED (CHECK): a suspended
+// subscription makes every optional module unavailable, exceptions included. The Organizations that existed before subscriptions were put on LEGACY_FULL. The history of the
+// subscription (every assignment, change and status change, with before and after) is the append-only audit trail, not a second table.
 model OrganizationSubscription {
   id             String            @id @default(uuid())
   organizationId String            @unique
   organization   Organization      @relation(fields: [organizationId], references: [id], onDelete: Restrict)
   planId         String?
   plan           SubscriptionPlan? @relation(fields: [planId], references: [id], onDelete: Restrict)
+  status         String            @default("ACTIVE")
+  assignedAt     DateTime          @default(now()) // when the CURRENT plan was assigned
+  assignedById   String?
+  assignedBy     User?             @relation("SubscriptionAssignedBy", fields: [assignedById], references: [id], onDelete: Restrict)
+  statusChangedAt DateTime?
+  statusChangedById String?
+  statusChangedBy User?            @relation("SubscriptionStatusChangedBy", fields: [statusChangedById], references: [id], onDelete: Restrict)
   createdAt      DateTime          @default(now())
   updatedAt      DateTime          @updatedAt
 
   @@index([planId])
+  @@index([assignedById])
+  @@index([statusChangedById])
 }
 
 // Whether an Organization has ACTIVATED a module. Only a SUPER_ADMIN changes it; it is KEPT when the plan stops including the module.
@@ -333,11 +355,17 @@ model OrganizationModule {
   moduleId       String
   module         Module       @relation(fields: [moduleId], references: [id], onDelete: Restrict)
   isEnabled      Boolean      @default(false)
+  // The time of the LAST activation (kept when the module is switched off) and who last changed the activation. A module is activated only for an organization that is
+  // entitled to it (trigger "OrganizationModule_activation_requires_entitlement"); switching it off is always allowed.
+  activatedAt    DateTime?
+  changedById    String?
+  changedBy      User?        @relation("ModuleChangedBy", fields: [changedById], references: [id], onDelete: Restrict)
   createdAt      DateTime     @default(now())
   updatedAt      DateTime     @updatedAt
 
   @@unique([organizationId, moduleId])
   @@index([moduleId])
+  @@index([changedById])
 }
 
 // An explicit exception: the Organization is ENTITLED to a module that its plan does not include (it activates nothing). Each grant is a row that is never
@@ -436,6 +464,13 @@ model OrganizationModuleException {
 //                                         "OrganizationModuleException_guard"    trigger: never deleted; revoked once, nothing else changes
 //                                         "organization_module_effective"(org, code)  SQL function: ACTIVATED and (in the plan or excepted)
 //                                         "Attendance_new_session_module_enabled"  trigger: a NEW session needs the ATTENDANCE module
+//   subscription_management               "OrganizationSubscription_status_check", "OrganizationModule_activated_has_time"   CHECKs
+//                                         "organization_module_entitled"(org, code)   SQL function: the organization and the module are active, the subscription is ACTIVE with a plan,
+//                                                                                 and the plan's entitlement is active or an active exception grants it; "organization_module_effective"
+//                                                                                 = entitled AND activated
+//                                         "Module_code_is_stable", "SubscriptionPlan_code_is_stable"   triggers: a catalog code never changes
+//                                         "OrganizationSubscription_plan_must_be_active"   trigger: only an active plan can be assigned
+//                                         "OrganizationModule_activation_requires_entitlement"   trigger: a module is activated only for an entitled organization
 //   attendance_accidental_checkout        "Attendance_one_session_per_workdate" now also excludes voided sessions; "Attendance_one_void_per_workdate" unique, partial: one voided
 //                                         session per user and work date; "Attendance_void_columns_together", "Attendance_void_reason_check",
 //                                         "Attendance_void_is_a_plain_closed_session", "SystemConfiguration_accidental_checkout_range"   CHECKs
