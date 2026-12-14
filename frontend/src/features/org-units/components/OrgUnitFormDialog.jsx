@@ -19,13 +19,13 @@ import { findNode, subtreeIds } from '@/utils/tree'
 const schema = z.object({ name: unitNameField, parentId: z.string() })
 
 /**
- * Create (POST /org-units) or edit (PATCH /org-units/:id, rename and/or move) a unit. SUPER_ADMIN and ADMIN.
- * A ROOT unit belongs to an Organization. An ADMIN's is their own (never sent); a SUPER_ADMIN has none, so the page passes the one they chose
- * (`organizationId`) and it is sent with a new root unit. A child unit takes its parent's Organization, so nothing is sent for it.
+ * Create (POST /org-units) or edit (PATCH /org-units/:id, rename and/or move) a unit. ADMIN only (the platform identity has no units).
+ * The Organization of a unit is the ADMIN's own, so the body never names one. While the Organization is still in setup the first unit must be a root unit
+ * (the backend answers 409 ORGANIZATION_SETUP_REQUIRES_ROOT_UNIT otherwise) and creating it completes the setup.
  * `parentId` of a new unit starts as the unit it is created under. When editing, the unit itself and everything below it
  * are not offered as parents: the backend refuses a unit as its own parent or under its own descendant (INVALID_HIERARCHY).
  */
-export function OrgUnitFormDialog({ open, onOpenChange, unit, defaultParentId = '', organizationId = '', tree, flat, onSaved }) {
+export function OrgUnitFormDialog({ open, onOpenChange, unit, defaultParentId = '', tree, flat, onSaved }) {
   const { t } = useTranslation()
   const create = useCreateOrgUnit()
   const update = useUpdateOrgUnit()
@@ -71,7 +71,7 @@ export function OrgUnitFormDialog({ open, onOpenChange, unit, defaultParentId = 
 
     if (!isEdit) {
       create.mutate(
-        { name: values.name, parentId, ...(!parentId && organizationId ? { organizationId } : {}) },
+        { name: values.name, parentId },
         {
           onSuccess: (created) => {
             toast.success(t('organization.createdToast', { name: created.name }))

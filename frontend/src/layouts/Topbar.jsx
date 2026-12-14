@@ -14,13 +14,16 @@ import {
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu'
 import { useAuth } from '@/contexts/AuthContext'
+import { titleKeyFor } from './navigation'
 
 function Breadcrumb() {
   const { t } = useTranslation()
+  const { user } = useAuth()
   const matches = useMatches()
   const current = [...matches].reverse().find((match) => match.handle?.titleKey)
   if (!current) return null
-  const { titleKey, groupKey } = current.handle
+  const { groupKey } = current.handle
+  const titleKey = titleKeyFor(current.handle, user?.role)
 
   return (
     <nav aria-label={t('nav.breadcrumb')} className="min-w-0">

@@ -147,14 +147,23 @@ export const makeSession = (overrides = {}) => ({
   ...overrides,
 })
 
-export const makeOrganization = (overrides = {}) => ({
-  id: uid('org'),
-  name: 'Acme',
-  isActive: true,
-  createdAt: '2026-01-01T00:00:00.000Z',
-  updatedAt: '2026-01-01T00:00:00.000Z',
-  ...overrides,
-})
+// An Organization is born IN SETUP (no unit yet): `setupCompletedAt` is null and `setupComplete` false until its first unit exists. A fixture is complete unless a test says otherwise,
+// and passing only one of the two keeps them consistent.
+export const makeOrganization = (overrides = {}) => {
+  const setupCompletedAt =
+    'setupCompletedAt' in overrides ? overrides.setupCompletedAt : overrides.setupComplete === false ? null : '2026-01-01T00:00:00.000Z'
+  const { setupComplete: _ignored, ...rest } = overrides
+  return {
+    id: uid('org'),
+    name: 'Acme',
+    isActive: true,
+    createdAt: '2026-01-01T00:00:00.000Z',
+    updatedAt: '2026-01-01T00:00:00.000Z',
+    ...rest,
+    setupCompletedAt,
+    setupComplete: setupCompletedAt !== null,
+  }
+}
 
 export const pageOf = (items, { page = 1, limit = 20, total = items.length } = {}) => ({
   data: items,

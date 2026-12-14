@@ -32,13 +32,18 @@ export function getErrorMessage(error) {
   return error.message || i18n.t('errors.UNKNOWN')
 }
 
-export const isForbidden = (error) => error instanceof ApiError && error.status === 403 && error.code !== 'PASSWORD_CHANGE_REQUIRED'
+// A 403 that is not a plain "your role may not do this" has a meaning of its own, and a page must say THAT: the organization is still in setup, the module is not
+// available to it, or the user has to choose a new password first.
+export const isModuleUnavailable = (error) => error instanceof ApiError && error.status === 403 && error.code === 'MODULE_NOT_AVAILABLE'
+export const isSetupRequired = (error) => error instanceof ApiError && error.status === 403 && error.code === 'ORGANIZATION_SETUP_REQUIRED'
+export const isForbidden = (error) =>
+  error instanceof ApiError && error.status === 403 && error.code !== 'PASSWORD_CHANGE_REQUIRED' && !isModuleUnavailable(error) && !isSetupRequired(error)
 export const isNotFound = (error) => error instanceof ApiError && error.status === 404
 export const isNetworkError = (error) =>
   error instanceof ApiError && ['NETWORK_ERROR', 'TIMEOUT', 'SERVICE_UNAVAILABLE'].includes(error.code)
 
-/** 403 / 404: "you may not (or can no longer) see this". */
-export const isAccessError = (error) => isForbidden(error) || isNotFound(error)
+/** 403 / 404 (and the two specific 403s above): "you may not (or can no longer) see this". */
+export const isAccessError = (error) => isForbidden(error) || isNotFound(error) || isModuleUnavailable(error) || isSetupRequired(error)
 
 /**
  * Should a failed query replace what is on screen? Normally data that is already loaded stays visible beside a failed refresh. But an

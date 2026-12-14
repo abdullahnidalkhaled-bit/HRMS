@@ -19,10 +19,10 @@ const schema = z.object({ managerId: z.string().min(1, 'validation.managerRequir
 
 /**
  * From a unit's page: choose which MANAGER takes this unit (PUT /managers/:id/assignment). A manager belongs to exactly one unit, so
- * this MOVES them here from wherever they were; the history records it. Only active managers of the unit's Organization are offered
+ * this MOVES them here from wherever they were; the history records it. Only active managers of the ADMIN's Organization are offered
  * by the picker (the backend refuses an inactive one with 409 MANAGER_INACTIVE and anything but a MANAGER with 400 NOT_A_MANAGER).
  */
-export function AssignManagerToUnitDialog({ unit, organizationId, open, onOpenChange }) {
+export function AssignManagerToUnitDialog({ unit, open, onOpenChange }) {
   const { t } = useTranslation()
   const assign = useAssignManager()
   const [serverError, setServerError] = useState(null)
@@ -86,7 +86,7 @@ export function AssignManagerToUnitDialog({ unit, organizationId, open, onOpenCh
                     value={field.value}
                     onChange={field.onChange}
                     placeholder={t('assignments.chooseManager')}
-                    filters={{ role: 'MANAGER', isActive: true, organizationId }}
+                    filters={{ role: 'MANAGER', isActive: true }}
                   />
                 )}
               />

@@ -7,12 +7,13 @@ import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip
 import { useAuth } from '@/contexts/AuthContext'
 import { usePermissions } from '@/hooks/usePermissions'
 import { cn } from '@/lib/utils'
-import { NAVIGATION } from './navigation'
+import { NAVIGATION, titleKeyFor } from './navigation'
 
 function NavItem({ item, collapsed, onNavigate }) {
   const { t } = useTranslation()
+  const { role } = usePermissions()
   const Icon = item.icon
-  const label = t(item.labelKey)
+  const label = t(titleKeyFor(item, role))
 
   const link = (
     <NavLink
@@ -56,11 +57,12 @@ function NavItem({ item, collapsed, onNavigate }) {
 export function SidebarContent({ collapsed = false, onToggleCollapse, onNavigate }) {
   const { t } = useTranslation()
   const { user } = useAuth()
-  const { can } = usePermissions()
+  const { can, hasModule } = usePermissions()
 
+  // an item is offered to a role that may use it AND, for an optional module's page, only while the organization has that module
   const groups = NAVIGATION.map((group) => ({
     ...group,
-    items: group.items.filter((item) => !item.ability || can(item.ability)),
+    items: group.items.filter((item) => (!item.ability || can(item.ability)) && (!item.module || hasModule(item.module))),
   })).filter((group) => group.items.length > 0)
 
   return (

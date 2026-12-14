@@ -66,12 +66,17 @@ export const api = axios.create({
 })
 
 // ---- hooks the AuthProvider registers (kept out of this module so it has no React dependency) --------------------
-const handlers = { unauthorized: null, passwordChangeRequired: null }
+const handlers = { unauthorized: null, passwordChangeRequired: null, sessionStale: null }
 
-export function registerAuthHandlers({ onUnauthorized, onPasswordChangeRequired }) {
+export function registerAuthHandlers({ onUnauthorized, onPasswordChangeRequired, onSessionStale }) {
   handlers.unauthorized = onUnauthorized ?? null
   handlers.passwordChangeRequired = onPasswordChangeRequired ?? null
+  handlers.sessionStale = onSessionStale ?? null
 }
+
+// What the session says about the organization (its setup, its modules) comes from GET /auth/me and can go stale while the app is open: an administrator of the platform
+// activates or withdraws a module, or the organization's first unit is created. These two refusals mean exactly that, so the AuthProvider re-reads the session.
+const SESSION_STATE_CODES = new Set(['MODULE_NOT_AVAILABLE', 'ORGANIZATION_SETUP_REQUIRED'])
 
 api.interceptors.request.use((config) => {
   const token = sessionStore.getToken()
@@ -90,6 +95,7 @@ api.interceptors.response.use(
       handlers.unauthorized?.(apiError)
     }
     if (apiError.code === 'PASSWORD_CHANGE_REQUIRED') handlers.passwordChangeRequired?.(apiError)
+    if (SESSION_STATE_CODES.has(apiError.code) && !error.config?.anonymous && sessionStore.getToken()) handlers.sessionStale?.(apiError)
 
     return Promise.reject(apiError)
   },

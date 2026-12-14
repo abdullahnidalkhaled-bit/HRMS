@@ -4,7 +4,10 @@ import { api } from './apiClient'
 export const login = ({ email, password }) =>
   api.post('/auth/login', { email, password }, { anonymous: true }).then((res) => res.data)
 
-// GET /api/auth/me -> { user: { id, role, orgUnitId, isActive, mustChangePassword } }  (no name / e-mail)
+// GET /api/auth/me -> { user: { id, role, orgUnitId, isActive, mustChangePassword, organization, modules } }  (no name / e-mail)
+//   organization: { setupComplete } for somebody who belongs to an Organization (false: its first unit does not exist yet), null for the platform identity (SUPER_ADMIN)
+//   modules: the codes of the OPTIONAL modules effectively available to the Organization (entitled AND activated), sorted; [] for the platform identity.
+//   Core capabilities are not modules and are not listed. It is for the interface's navigation only: every operation checks it again.
 export const me = () => api.get('/auth/me').then((res) => res.data.user)
 
 // POST /api/auth/logout -> 204. Revokes EVERY token of the user (all devices).

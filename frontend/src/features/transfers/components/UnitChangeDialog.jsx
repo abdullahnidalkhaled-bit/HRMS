@@ -13,7 +13,6 @@ import { Textarea } from '@/components/ui/textarea'
 import { UnitSelect } from '@/features/org-units/components/UnitSelect'
 import { useUnitDirectory } from '@/features/org-units/hooks'
 import { useAssignManager, useTransferEmployee } from '@/features/transfers/hooks'
-import { usePermissions } from '@/hooks/usePermissions'
 import { applyServerFieldErrors, getErrorMessage } from '@/utils/errors'
 import { optionalReason, reasonField } from '@/utils/schemas'
 
@@ -36,13 +35,11 @@ const KINDS = {
  */
 export function UnitChangeDialog({ kind, person, open, onOpenChange }) {
   const { t } = useTranslation()
-  const { isSuperAdmin } = usePermissions()
   const config = KINDS[kind]
   const mutation = config.useMutate()
   const [serverError, setServerError] = useState(null)
 
-  // a SUPER_ADMIN reads the tree of the PERSON's Organization (their own tree is every Organization mixed together)
-  const units = useUnitDirectory(isSuperAdmin ? person?.organizationId : undefined, { enabled: open && Boolean(person) })
+  const units = useUnitDirectory({ enabled: open && Boolean(person) })
   const exclude = useMemo(() => new Set(person?.orgUnitId ? [person.orgUnitId] : []), [person])
 
   const {

@@ -3,7 +3,7 @@ import { creatableRoles, roleHasUnit, switchableRoles } from '@/utils/permission
 import { emailField, nameField, passwordField, withPasswordConfirmation } from '@/utils/schemas'
 
 // POST /api/users: name, email, password, role (default EMPLOYEE), orgUnitId, organizationId. Unknown fields are refused.
-// The role choices depend on the actor (an ADMIN creates MANAGER and EMPLOYEE; a SUPER_ADMIN also ADMIN), and what else is required
+// The role choices depend on the actor (an ADMIN creates MANAGER and EMPLOYEE; a SUPER_ADMIN creates ADMIN only), and what else is required
 // depends on the role: a MANAGER / EMPLOYEE needs a unit, an ADMIN needs an Organization and has no unit.
 export const createUserSchema = (actorRole) =>
   z

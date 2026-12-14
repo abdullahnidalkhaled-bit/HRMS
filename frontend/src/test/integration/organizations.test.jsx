@@ -2,8 +2,8 @@ import { screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { describe, expect, test } from 'vitest'
 import { createFakeApi, fail, makeNode, makeOrganization, makeUser, pageOf, reply } from '../fakeApi'
-import { renderApp } from '../render'
-import { stubShell } from '../stubs'
+import { operationalCalls, renderApp } from '../render'
+import { stubShell, unitDetail } from '../stubs'
 
 const SUPER = { role: 'SUPER_ADMIN', orgUnitId: null }
 const acme = makeOrganization({ id: 'org-acme', name: 'Acme' })
@@ -12,10 +12,6 @@ const globex = makeOrganization({ id: 'org-globex', name: 'Globex', isActive: fa
 const openRowMenu = async (user, name) => {
   const trigger = (await screen.findAllByRole('button', { name: new RegExp(`actions for ${name}`, 'i') }))[0]
   await user.click(trigger)
-}
-const choose = async (user, comboName, optionName) => {
-  await user.click(screen.getByRole('combobox', { name: comboName }))
-  await user.click(await screen.findByRole('option', { name: optionName }))
 }
 
 describe('Organizations (SUPER_ADMIN)', () => {
@@ -30,19 +26,20 @@ describe('Organizations (SUPER_ADMIN)', () => {
     expect(api.callsTo('GET', '/organizations')[0].query).toMatchObject({ page: '1', limit: '20' })
   })
 
-  test('creating one sends the backend\'s contract: the Organization, its first unit and its first ADMIN, in ONE request', async () => {
+  test('creating one sends the backend\'s strict contract: the Organization and its first ADMIN in ONE request, and NO unit (it is born in setup)', async () => {
     const api = stubShell(createFakeApi())
     api.get('/organizations', () => pageOf([]))
     api.post('/organizations', ({ body }) =>
-      reply(201, { ...makeOrganization({ id: 'org-new', name: body.name }), unit: { id: 'u1', name: body.unitName }, admin: { id: 'a1', name: body.admin.name, email: body.admin.email, role: 'ADMIN', isActive: true, orgUnitId: null, mustChangePassword: true } }),
+      reply(201, { ...makeOrganization({ id: 'org-new', name: body.name, setupComplete: false }), admin: { id: 'a1', name: body.admin.name, email: body.admin.email, role: 'ADMIN', isActive: true, orgUnitId: null, mustChangePassword: true } }),
     )
     renderApp({ route: '/organizations', session: SUPER, api })
 
     const user = userEvent.setup()
     await user.click((await screen.findAllByRole('button', { name: /new organization/i }))[0])
     const dialog = await screen.findByRole('dialog')
+    expect(within(dialog).queryByLabelText(/first unit|unit name/i)).not.toBeInTheDocument() // the unit is the administrator's to create
+    expect(within(dialog).getByText(/creates its first unit after signing in/i)).toBeInTheDocument()
     await user.type(within(dialog).getByLabelText(/^name/i), 'Initech')
-    await user.type(within(dialog).getByLabelText(/first unit/i), 'Head Office')
     await user.type(within(dialog).getByLabelText(/full name/i), 'Ada Admin')
     await user.type(within(dialog).getByLabelText(/email address/i), 'ADA@Initech.com')
     await user.type(within(dialog).getByLabelText(/initial password/i), 'Passw0rd1')
@@ -51,7 +48,6 @@ describe('Organizations (SUPER_ADMIN)', () => {
     await waitFor(() => expect(api.callsTo('POST', '/organizations')).toHaveLength(1))
     expect(api.callsTo('POST', '/organizations')[0].body).toEqual({
       name: 'Initech',
-      unitName: 'Head Office',
       admin: { name: 'Ada Admin', email: 'ada@initech.com', password: 'Passw0rd1' }, // the e-mail is normalized like the backend does
     })
     expect(await screen.findByText(/“Initech” was created with Ada Admin/i)).toBeInTheDocument()
@@ -67,7 +63,6 @@ describe('Organizations (SUPER_ADMIN)', () => {
     await user.click((await screen.findAllByRole('button', { name: /new organization/i }))[0])
     const dialog = await screen.findByRole('dialog')
     await user.type(within(dialog).getByLabelText(/^name/i), 'Initech')
-    await user.type(within(dialog).getByLabelText(/first unit/i), 'Head Office')
     await user.type(within(dialog).getByLabelText(/full name/i), 'Ada Admin')
     await user.type(within(dialog).getByLabelText(/email address/i), 'ada@initech.com')
     await user.type(within(dialog).getByLabelText(/initial password/i), 'Passw0rd1')
@@ -87,7 +82,6 @@ describe('Organizations (SUPER_ADMIN)', () => {
     await user.click((await screen.findAllByRole('button', { name: /new organization/i }))[0])
     const dialog = await screen.findByRole('dialog')
     await user.type(within(dialog).getByLabelText(/^name/i), 'Initech')
-    await user.type(within(dialog).getByLabelText(/first unit/i), 'HQ')
     await user.type(within(dialog).getByLabelText(/full name/i), 'Ada Admin')
     await user.type(within(dialog).getByLabelText(/email address/i), 'ada@initech.com')
     await user.type(within(dialog).getByLabelText(/initial password/i), 'Passw0rd1')
@@ -146,7 +140,7 @@ describe('Organizations (SUPER_ADMIN)', () => {
     expect(screen.getAllByText('Inactive').length).toBeGreaterThan(0) // still inactive: only the backend can change that
   })
 
-  test('the details page shows the Organization, its administrators and the way into its units, people and attendance', async () => {
+  test('the details page shows the Organization and its administrators, and leads to nothing operational: no units, people or attendance of it, and no request for them', async () => {
     const api = stubShell(createFakeApi())
     api.get('/organizations/:id', ({ params }) => (params.id === 'org-acme' ? acme : fail(404, 'NOT_FOUND', 'Organization not found')))
     api.get('/users', ({ query }) => {
@@ -157,9 +151,9 @@ describe('Organizations (SUPER_ADMIN)', () => {
 
     expect(await screen.findByRole('heading', { level: 1, name: 'Acme' })).toBeInTheDocument()
     expect(await screen.findByText('Ada Admin')).toBeInTheDocument()
-    expect(screen.getByRole('link', { name: /^units$/i })).toHaveAttribute('href', '/organization?org=org-acme')
-    expect(screen.getByRole('link', { name: /^people$/i })).toHaveAttribute('href', '/users?org=org-acme')
-    expect(screen.getByRole('link', { name: /^attendance$/i })).toHaveAttribute('href', '/attendance/team?org=org-acme')
+    for (const name of [/^units$/i, /^people$/i, /^attendance$/i]) expect(screen.queryByRole('link', { name })).not.toBeInTheDocument()
+    expect(screen.getAllByRole('link').filter((link) => /[?&]org=/.test(link.getAttribute('href')))).toEqual([]) // nothing opens another screen "in" this Organization
+    expect(operationalCalls(api)).toEqual([])
   })
 
   test('an unknown Organization is a not-found state, not a blank page', async () => {
@@ -202,30 +196,21 @@ describe('Organization isolation in what the UI asks for', () => {
     expect(screen.queryByText('Everyone')).not.toBeInTheDocument()
   })
 
-  test('a SUPER_ADMIN\'s unit tree is requested per Organization, never as the mix of all of them, when choosing where something goes', async () => {
+  test('the platform identity has no unit structure: /organization is denied and no operational request is made, with or without an Organization named', async () => {
     const api = stubShell(createFakeApi())
     api.get('/organizations', () => pageOf([acme, globex]))
-    api.get('/org-units/tree', ({ query }) => (query.organizationId === 'org-acme' ? [makeNode('unit-a', 'Acme HQ')] : [makeNode('unit-g', 'Globex HQ')]))
-    api.get('/org-units/:id', ({ params }) => ({ id: params.id, name: params.id === 'unit-a' ? 'Acme HQ' : 'Globex HQ', parentId: null, createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z', parent: null, _count: { children: 0, users: 0 } }))
-    renderApp({ route: '/organization', session: SUPER, api })
+    renderApp({ route: '/organization?org=org-acme', session: SUPER, api })
 
-    expect((await screen.findAllByText('Acme HQ')).length).toBeGreaterThan(0)
-    // the structure page asked for the first Organization's tree - not for the unscoped mix
-    expect(api.callsTo('GET', '/org-units/tree').every((c) => c.query.organizationId === 'org-acme')).toBe(true)
-
-    const user = userEvent.setup()
-    await choose(user, /organization/i, /globex/i)
-    expect((await screen.findAllByText('Globex HQ')).length).toBeGreaterThan(0)
-    expect(screen.queryAllByText('Acme HQ')).toHaveLength(0) // nothing of the previous Organization stays on screen
+    expect((await screen.findAllByText(/access denied/i)).length).toBeGreaterThan(0)
+    expect(operationalCalls(api)).toEqual([])
   })
 
-  test('a SUPER_ADMIN creating a ROOT unit sends the Organization they chose (they have none of their own); a child unit does not', async () => {
+  test('an ADMIN creating a ROOT unit sends the name and parentId and NEVER an organizationId (the Organization is the caller\'s own)', async () => {
     const api = stubShell(createFakeApi())
-    api.get('/organizations', () => pageOf([acme]))
     api.get('/org-units/tree', () => [makeNode('unit-a', 'Acme HQ')])
-    api.get('/org-units/:id', () => ({ id: 'unit-a', name: 'Acme HQ', parentId: null, createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z', parent: null, _count: { children: 0, users: 0 } }))
+    api.get('/org-units/:id', () => unitDetail('unit-a', 'Acme HQ'))
     api.post('/org-units', ({ body }) => reply(201, { id: 'unit-new', name: body.name, parentId: body.parentId ?? null, createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z' }))
-    renderApp({ route: '/organization', session: SUPER, api })
+    renderApp({ route: '/organization', session: { role: 'ADMIN', orgUnitId: null }, api })
 
     const user = userEvent.setup()
     await user.click((await screen.findAllByRole('button', { name: /new unit/i }))[0])
@@ -234,6 +219,7 @@ describe('Organization isolation in what the UI asks for', () => {
     await user.click(within(dialog).getByRole('button', { name: /create/i }))
 
     await waitFor(() => expect(api.callsTo('POST', '/org-units')).toHaveLength(1))
-    expect(api.callsTo('POST', '/org-units')[0].body).toEqual({ name: 'Research', parentId: null, organizationId: 'org-acme' })
+    expect(api.callsTo('POST', '/org-units')[0].body).toEqual({ name: 'Research', parentId: null })
+    expect(api.calls.filter((c) => c.path.startsWith('/org-units') && 'organizationId' in c.query)).toEqual([]) // the tree is parameterless too
   })
 })

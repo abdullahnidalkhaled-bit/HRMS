@@ -1,19 +1,21 @@
-import { useRef } from 'react'
-import { CalendarCheck, Loader2, LogIn, LogOut, Timer } from 'lucide-react'
+import { useRef, useState } from 'react'
+import { CalendarCheck, Loader2, LogIn, LogOut, Timer, X } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 import { ErrorState } from '@/components/common/States'
+import { Alert } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
 import { Skeleton } from '@/components/ui/skeleton'
 import { useLocale } from '@/contexts/LocaleContext'
 import { attendanceErrorMessage } from '@/features/attendance/errors'
 import { useCheckIn, useCheckOut, useCurrentSession } from '@/features/attendance/hooks'
-import { attendanceState } from '@/features/attendance/utils'
+import { attendanceState, interpretCheckOut } from '@/features/attendance/utils'
 import { useNow } from '@/hooks/useNow'
 import { usePermissions } from '@/hooks/usePermissions'
 import { cn } from '@/lib/utils'
 import { sessionZone, workDateOf } from '@/utils/dates'
 import { formatClock, formatTime, formatYmd } from '@/utils/format'
+import { ATTENDANCE_MODULE } from '@/utils/modules'
 
 /**
  * "Am I checked in?" with the check-in / check-out actions of the signed-in user (POST /attendance/check-in|check-out).
@@ -26,12 +28,15 @@ import { formatClock, formatTime, formatYmd } from '@/utils/format'
 export function AttendanceStatusCard({ className, stacked = false }) {
   const { t } = useTranslation()
   const { lang } = useLocale()
-  const { can } = usePermissions()
-  const allowed = can('attendance:record')
+  const { can, hasModule } = usePermissions()
+  // Check-in and check-out are the ATTENDANCE module's: without it the card is not shown and nothing is requested. The dashboards already leave it out; this keeps any other
+  // place that mounts it (and a session that goes stale while it is open) from asking the backend for something it will refuse.
+  const allowed = can('attendance:record') && hasModule(ATTENDANCE_MODULE)
   const current = useCurrentSession({ enabled: allowed })
   const checkIn = useCheckIn()
   const checkOut = useCheckOut()
   const submitting = useRef(false) // a second click before React re-renders must not send a second request
+  const [voidedNotice, setVoidedNotice] = useState(false) // the last check-out was voided by the backend: said until the next action or a dismissal
 
   const session = current.data
   const state = attendanceState(session)
@@ -54,11 +59,27 @@ export function AttendanceStatusCard({ className, stacked = false }) {
     })
   }
 
-  const onCheckIn = () => run(checkIn, { onSuccess: () => toast.success(t('attendance.checkedInToast')) })
+  const onCheckIn = () => {
+    setVoidedNotice(false)
+    run(checkIn, { onSuccess: () => toast.success(t('attendance.checkedInToast')) })
+  }
 
+  // The answer is interpreted BEFORE anything is shown: a check-out the backend voided (it came too soon after the check-in) is not a completed check-out, whatever
+  // shape the answer has for this role. The attendance queries are refreshed by the hook either way, so the card follows the backend's state (no open session; the
+  // voided one is excluded from the list), never a stale "checked out".
   const onCheckOut = () =>
     run(checkOut, {
-      onSuccess: (closed) => (closed.autoClosed ? toast.warning(t('attendance.autoClosedToast')) : toast.success(t('attendance.checkedOutToast'))),
+      onSuccess: (answer) => {
+        const outcome = interpretCheckOut(answer)
+        if (outcome.kind === 'voided') {
+          setVoidedNotice(true)
+          toast.warning(t('attendance.voided.message'))
+        } else if (outcome.kind === 'autoClosed') {
+          toast.warning(t('attendance.autoClosedToast'))
+        } else {
+          toast.success(t('attendance.checkedOutToast'))
+        }
+      },
     })
 
   let content
@@ -134,6 +155,19 @@ export function AttendanceStatusCard({ className, stacked = false }) {
         <Timer className="size-4 text-muted-foreground" aria-hidden="true" />
         {t('attendance.myStatus')}
       </h2>
+      {voidedNotice && (
+        <Alert variant="warning" title={t('attendance.voided.title')} className="mb-4">
+          <div className="flex items-start justify-between gap-3">
+            <div className="space-y-1">
+              <p>{t('attendance.voided.message')}</p>
+              <p className="text-muted-foreground">{t('attendance.voided.retry')}</p>
+            </div>
+            <Button type="button" variant="ghost" size="icon" className="-my-1 shrink-0" onClick={() => setVoidedNotice(false)} aria-label={t('attendance.voided.dismiss')}>
+              <X className="size-4" aria-hidden="true" />
+            </Button>
+          </div>
+        </Alert>
+      )}
       {content}
     </section>
   )

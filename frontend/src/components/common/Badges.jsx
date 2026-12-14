@@ -39,6 +39,16 @@ export function ActiveBadge({ active }) {
   )
 }
 
+/** Whether an Organization has finished its setup (its first unit exists). Both states say it in words. */
+export function SetupBadge({ complete }) {
+  const { t } = useTranslation()
+  return (
+    <Pill tone={complete ? 'success' : 'warning'} dot>
+      {complete ? t('organizations.setupComplete') : t('organizations.setupPending')}
+    </Pill>
+  )
+}
+
 const roleTone = { SUPER_ADMIN: 'teal', ADMIN: 'navy', MANAGER: 'info', EMPLOYEE: 'neutral' }
 
 export function RoleBadge({ role }) {

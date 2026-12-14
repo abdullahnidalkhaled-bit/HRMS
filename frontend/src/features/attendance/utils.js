@@ -17,6 +17,19 @@ export function attendanceState(lastSession, now = new Date()) {
 }
 
 /**
+ * What a POST /attendance/check-out answer means. The answer depends on the ROLE and on what the backend decided:
+ *   voided: true   the check-out came so soon after the check-in that the backend VOIDED that session (kept for audit, excluded from every list and total): there is no
+ *                  open session afterwards and one retry is allowed. A MANAGER receives exactly `{ voided: true }` (no session fields at all); an EMPLOYEE also receives the
+ *                  voided session, which must never be shown. This is NOT a completed check-out.
+ *   otherwise      the session, closed (`voided: false`), possibly by the system when it had been forgotten (`autoClosed`).
+ * `voided` is read FIRST and the session only for an ordinary answer, so a shape without session fields cannot break the caller.
+ */
+export function interpretCheckOut(response) {
+  if (response?.voided === true) return { kind: 'voided' }
+  return { kind: response?.autoClosed ? 'autoClosed' : 'closed', session: response }
+}
+
+/**
  * Statistics computed from attendance records (the backend has no statistics endpoint).
  * Only CLOSED sessions add worked time: an open session has no end yet.
  */

@@ -33,9 +33,9 @@ const blank = { name: '', email: '', password: '', role: 'EMPLOYEE', orgUnitId: 
 /**
  * Create (POST /users) or edit (PATCH /users/:id) an account. SUPER_ADMIN and ADMIN only.
  *
- * Create: the roles offered are the ones the actor may create (an ADMIN: MANAGER, EMPLOYEE; a SUPER_ADMIN also ADMIN). A MANAGER or EMPLOYEE
- * is placed in a unit (their first placement; the backend records it); an ADMIN belongs to an Organization and to no unit. A SUPER_ADMIN has
- * no Organization of their own, so they choose one - it decides which units are offered.
+ * Create: the roles offered are the ones the actor may create (an ADMIN: MANAGER, EMPLOYEE; a SUPER_ADMIN: ADMIN only). A MANAGER or EMPLOYEE
+ * is placed in a unit of the ADMIN's own tree (their first placement; the backend records it); an ADMIN belongs to an Organization and to no unit.
+ * A SUPER_ADMIN has no Organization of their own and no units to look at: they create the administrator of an Organization they choose.
  *
  * Edit: name, e-mail and (MANAGER <-> EMPLOYEE) role. The unit is shown and NOT editable here: it changes through "Transfer" (EMPLOYEE) or
  * "Assign to a unit" (MANAGER), which record who, when and why. An administrator cannot change their own role (the backend answers 400).
@@ -65,15 +65,12 @@ export function UserFormDialog({ open, onOpenChange, user, defaultOrganizationId
   } = useForm({ resolver: zodResolver(schema), defaultValues: blank })
   const password = useWatch({ control, name: 'password' }) // drives the live password checklist
   const role = useWatch({ control, name: 'role' })
-  const organizationId = useWatch({ control, name: 'organizationId' })
 
-  // A SUPER_ADMIN names the Organization; the units offered are that Organization's. Everybody else gets their own tree.
+  // A SUPER_ADMIN creates ADMIN accounts and names their Organization; an ADMIN creates people of a unit of their own tree (a SUPER_ADMIN has no tree at all).
   const organizations = useOrganizationDirectory({ enabled: open && !isEdit && isSuperAdmin })
   const needsUnit = !isEdit && roleHasUnit(role)
-  const units = useUnitDirectory(isSuperAdmin ? organizationId || undefined : undefined, {
-    enabled: open && needsUnit && (!isSuperAdmin || Boolean(organizationId)),
-  })
-  const editUnits = useUnitDirectory(isSuperAdmin ? user?.organizationId : undefined, { enabled: open && isEdit && roleHasUnit(user?.role) })
+  const units = useUnitDirectory({ enabled: open && needsUnit })
+  const editUnits = useUnitDirectory({ enabled: open && isEdit && roleHasUnit(user?.role) })
 
   useEffect(() => {
     if (!open) return
@@ -132,13 +129,16 @@ export function UserFormDialog({ open, onOpenChange, user, defaultOrganizationId
   }
 
   const roleOptions = roleChoices.map((value) => ({ value, label: t(`roles.${value}`) }))
+  const forAdministrator = !isEdit && isSuperAdmin // the platform identity creates administrators and nothing else
 
   return (
     <Dialog open={open} onOpenChange={(next) => !pending && setOpen(next)}>
       <DialogContent className="max-h-[92svh] overflow-y-auto sm:max-w-xl">
         <DialogHeader>
-          <DialogTitle>{isEdit ? t('users.editTitle') : t('users.createTitle')}</DialogTitle>
-          <DialogDescription>{isEdit ? t('users.editDescription', { name: user.name }) : t('users.createDescription')}</DialogDescription>
+          <DialogTitle>{isEdit ? t('users.editTitle') : t(forAdministrator ? 'users.createAdministratorTitle' : 'users.createTitle')}</DialogTitle>
+          <DialogDescription>
+            {isEdit ? t('users.editDescription', { name: user.name }) : t(forAdministrator ? 'users.createAdministratorDescription' : 'users.createDescription')}
+          </DialogDescription>
         </DialogHeader>
 
         {serverError && <Alert variant="destructive">{serverError}</Alert>}
@@ -194,7 +194,7 @@ export function UserFormDialog({ open, onOpenChange, user, defaultOrganizationId
 
           {/* ---- create: where the account belongs ---- */}
           {!isEdit && isSuperAdmin && (
-            <Field label={t('users.organization')} error={errors.organizationId} hint={role === 'ADMIN' ? t('users.organizationHintAdmin') : t('users.organizationHintUnit')} required>
+            <Field label={t('users.organization')} error={errors.organizationId} hint={t('users.organizationHintAdmin')} required>
               {(props) => (
                 <Controller
                   control={control}
@@ -204,10 +204,7 @@ export function UserFormDialog({ open, onOpenChange, user, defaultOrganizationId
                       {...props}
                       organizations={organizations.items}
                       value={field.value}
-                      onChange={(next) => {
-                        field.onChange(next)
-                        setValue('orgUnitId', '') // the units belong to the Organization: a unit of another one would be refused
-                      }}
+                      onChange={field.onChange}
                       placeholder={organizations.isLoading ? t('common.loading') : t('users.chooseOrganization')}
                     />
                   )}
@@ -217,7 +214,7 @@ export function UserFormDialog({ open, onOpenChange, user, defaultOrganizationId
           )}
 
           {needsUnit && (
-            <Field label={t('users.orgUnit')} error={errors.orgUnitId} hint={isSuperAdmin && !organizationId ? t('users.chooseOrganizationFirst') : undefined} required>
+            <Field label={t('users.orgUnit')} error={errors.orgUnitId} required>
               {(props) => (
                 <Controller
                   control={control}
@@ -228,7 +225,6 @@ export function UserFormDialog({ open, onOpenChange, user, defaultOrganizationId
                       units={units.flat}
                       value={field.value}
                       onChange={field.onChange}
-                      disabled={isSuperAdmin && !organizationId}
                       placeholder={units.isLoading ? t('common.loading') : t('users.chooseUnit')}
                     />
                   )}
@@ -257,7 +253,7 @@ export function UserFormDialog({ open, onOpenChange, user, defaultOrganizationId
           </Button>
           <Button type="submit" form="user-form" disabled={pending}>
             {pending && <Loader2 className="size-4 animate-spin" aria-hidden="true" />}
-            {isEdit ? t('common.saveChanges') : t('users.createAction')}
+            {isEdit ? t('common.saveChanges') : t(forAdministrator ? 'users.createAdministratorAction' : 'users.createAction')}
           </Button>
         </DialogFooter>
       </DialogContent>

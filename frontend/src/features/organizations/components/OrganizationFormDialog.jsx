@@ -14,20 +14,19 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { Input } from '@/components/ui/input'
 import { useCreateOrganization, useUpdateOrganization } from '@/features/organizations/hooks'
 import { getErrorMessage } from '@/utils/errors'
-import { emailField, nameField, organizationNameField, passwordField, unitNameField } from '@/utils/schemas'
+import { emailField, nameField, organizationNameField, passwordField } from '@/utils/schemas'
 
-// POST /api/organizations { name, unitName, admin: { name, email, password } }: the Organization, its first (root) unit and its first
-// ADMIN are created together or not at all. The backend names the failing field "admin.email" etc.; the form calls them adminEmail...
+// POST /api/organizations { name, admin: { name, email, password } } (strict: NO unit): the Organization and its first ADMIN are created together or not at all, and
+// the Organization starts in SETUP - its ADMIN creates the first unit. The backend names the failing field "admin.email" etc.; the form calls them adminEmail...
 const createSchema = z.object({
   name: organizationNameField,
-  unitName: unitNameField,
   adminName: nameField,
   adminEmail: emailField,
   adminPassword: passwordField,
 })
 const editSchema = z.object({ name: organizationNameField })
 
-const SERVER_FIELDS = { name: 'name', unitName: 'unitName', 'admin.name': 'adminName', 'admin.email': 'adminEmail', 'admin.password': 'adminPassword' }
+const SERVER_FIELDS = { name: 'name', 'admin.name': 'adminName', 'admin.email': 'adminEmail', 'admin.password': 'adminPassword' }
 
 /** Create (POST /organizations) or rename (PATCH /organizations/:id { name }) an Organization. SUPER_ADMIN only. */
 export function OrganizationFormDialog({ open, onOpenChange, organization, onSaved }) {
@@ -47,12 +46,12 @@ export function OrganizationFormDialog({ open, onOpenChange, organization, onSav
     formState: { errors },
   } = useForm({
     resolver: zodResolver(isEdit ? editSchema : createSchema),
-    defaultValues: { name: '', unitName: '', adminName: '', adminEmail: '', adminPassword: '' },
+    defaultValues: { name: '', adminName: '', adminEmail: '', adminPassword: '' },
   })
   const password = useWatch({ control, name: 'adminPassword' })
 
   useEffect(() => {
-    if (open) reset({ name: organization?.name ?? '', unitName: '', adminName: '', adminEmail: '', adminPassword: '' })
+    if (open) reset({ name: organization?.name ?? '', adminName: '', adminEmail: '', adminPassword: '' })
   }, [open, organization, reset])
 
   const setOpen = (next) => {
@@ -84,7 +83,7 @@ export function OrganizationFormDialog({ open, onOpenChange, organization, onSav
 
     if (!isEdit) {
       create.mutate(
-        { name: values.name, unitName: values.unitName, admin: { name: values.adminName, email: values.adminEmail, password: values.adminPassword } },
+        { name: values.name, admin: { name: values.adminName, email: values.adminEmail, password: values.adminPassword } },
         {
           onSuccess: (created) => {
             toast.success(t('organizations.createdToast', { name: created.name, admin: created.admin.name }))
@@ -131,10 +130,6 @@ export function OrganizationFormDialog({ open, onOpenChange, organization, onSav
 
           {!isEdit && (
             <>
-              <Field label={t('organizations.firstUnit')} error={errors.unitName} hint={t('organizations.firstUnitHint')} required className="sm:col-span-2">
-                {(props) => <Input {...props} {...register('unitName')} maxLength={100} autoComplete="off" />}
-              </Field>
-
               <fieldset className="grid gap-4 rounded-lg border p-4 sm:col-span-2 sm:grid-cols-2">
                 <legend className="px-1 text-sm font-semibold">{t('organizations.firstAdmin')}</legend>
                 <p className="text-xs text-muted-foreground sm:col-span-2">{t('organizations.firstAdminHint')}</p>

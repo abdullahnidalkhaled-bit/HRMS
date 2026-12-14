@@ -1,10 +1,10 @@
 import { api, cleanParams } from './apiClient'
 
-// Manager assignments (PUT /api/managers/:id/assignment, GET /api/managers/:id/assignments): SUPER_ADMIN and ADMIN only. The manager's
+// Manager assignments (PUT /api/managers/:id/assignment, GET /api/managers/:id/assignments): ADMIN only (every route answers anybody else 403). The manager's
 // unit is NEVER changed through a generic user update: this is the dedicated contract, and it writes the history in the same transaction.
 
 // AssignmentRow = { id, managerId, previousUnitId|null, newUnitId, effectiveAt, actorId|null, reason|null, createdAt,
-//                   previousUnit: { id, name }|null, newUnit: { id, name }, organizationId? (SUPER_ADMIN only) }
+//                   previousUnit: { id, name }|null, newUnit: { id, name } }
 //   `previousUnit` is null for the first assignment. Names are the CURRENT names. `actorId` is only an id.
 
 // PUT /api/managers/:id/assignment  body: { orgUnitId, reason? (3-500 after trimming; omit it, '' is a 400) }

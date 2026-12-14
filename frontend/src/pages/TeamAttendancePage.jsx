@@ -12,9 +12,6 @@ import { SummaryTiles } from '@/features/attendance/components/SummaryTiles'
 import { useTeamAttendance, useTeamAttendanceAll } from '@/features/attendance/hooks'
 import { summarizeSessions } from '@/features/attendance/utils'
 import { useUnitDirectory } from '@/features/org-units/hooks'
-import { InactiveOrganizationNotice } from '@/features/organizations/components/InactiveOrganizationNotice'
-import { OrganizationSelect } from '@/features/organizations/components/OrganizationSelect'
-import { useOrganizationScope } from '@/features/organizations/useOrganizationScope'
 import { UserPicker } from '@/features/users/components/UserPicker'
 import { useListParams } from '@/hooks/useListParams'
 import { usePermissions } from '@/hooks/usePermissions'
@@ -23,19 +20,18 @@ import { showsQueryError } from '@/utils/errors'
 
 export default function TeamAttendancePage() {
   const { t } = useTranslation()
-  const { can, isSuperAdmin, isManager } = usePermissions()
+  const { can, isManager } = usePermissions()
 
   const today = todayYmd()
-  const { page, limit, filters, set, hasFilters } = useListParams(['from', 'to', 'user', 'org'])
-  const scope = useOrganizationScope(filters.org) // a SUPER_ADMIN may narrow to one Organization; everybody else gets their own
-  const units = useUnitDirectory(scope.organizationId || undefined) // names of the units sessions were RECORDED in
+  const { page, limit, filters, set, hasFilters } = useListParams(['from', 'to', 'user'])
+  const units = useUnitDirectory() // names of the units sessions were RECORDED in
   const [correcting, setCorrecting] = useState(null)
 
   // default range: today
   const from = filters.from || today
   const to = filters.to || today
 
-  const query = { from, to, userId: filters.user, organizationId: scope.organizationId || undefined }
+  const query = { from, to, userId: filters.user } // the backend scopes it: an ADMIN's Organization, a MANAGER's own sessions and their subtree's employees
   const list = useTeamAttendance({ ...query, page, limit })
   const all = useTeamAttendanceAll(query)
   const summary = summarizeSessions(all.data?.items ?? [])
@@ -43,33 +39,19 @@ export default function TeamAttendancePage() {
 
   return (
     <>
-      <PageHeader title={t('attendance.teamTitle')} description={isManager ? t('attendance.teamSubtitleManager') : isSuperAdmin ? t('attendance.teamSubtitleSuperAdmin') : t('attendance.teamSubtitleAdmin')} />
+      <PageHeader title={t('attendance.teamTitle')} description={isManager ? t('attendance.teamSubtitleManager') : t('attendance.teamSubtitleAdmin')} />
 
-      <InactiveOrganizationNotice organization={scope.organization} />
       {isManager && <Alert variant="info">{t('attendance.managerScopeNote')}</Alert>}
 
       <div className="space-y-4 rounded-xl border bg-card p-4 shadow-card">
-        <div className={`grid gap-4 ${isSuperAdmin ? 'lg:grid-cols-[minmax(0,1fr)_minmax(0,16rem)_minmax(0,18rem)]' : 'lg:grid-cols-[minmax(0,1fr)_minmax(0,22rem)]'} lg:items-end`}>
+        <div className="grid gap-4 lg:grid-cols-[minmax(0,1fr)_minmax(0,22rem)] lg:items-end">
           <DateRangeFilter from={from} to={to} onChange={(range) => set(range)} />
-          {isSuperAdmin && (
-            <div className="grid gap-1.5">
-              <Label>{t('users.organization')}</Label>
-              <OrganizationSelect
-                organizations={scope.directory.items}
-                value={scope.organizationId}
-                onChange={(org) => set({ org, user: '' })}
-                emptyLabel={t('users.allOrganizations')}
-                aria-label={t('users.organization')}
-              />
-            </div>
-          )}
           <div className="grid gap-1.5">
             <Label>{t('attendance.employee')}</Label>
             <UserPicker
               value={filters.user}
               onChange={(user) => set({ user })}
               placeholder={t('attendance.allEmployees')}
-              filters={{ organizationId: scope.organizationId || undefined }}
             />
           </div>
         </div>

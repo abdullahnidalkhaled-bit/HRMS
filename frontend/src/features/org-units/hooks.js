@@ -1,20 +1,23 @@
 import { useMemo } from 'react'
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { usePermissions } from '@/hooks/usePermissions'
 import { qk } from '@/lib/queryClient'
 import * as orgUnitsService from '@/services/orgUnits.service'
 import { flattenTree, indexUnits } from '@/utils/tree'
 
 /**
- * The org tree the backend lets this user see (ADMIN: their Organization, MANAGER: own subtree, EMPLOYEE: own unit).
- * A SUPER_ADMIN passes `organizationId` to read one Organization's tree; without it the backend mixes every Organization's roots,
- * which is fine for looking a unit's NAME up but must never be used to choose where something goes.
+ * The org tree the backend lets this user see (ADMIN: their Organization, MANAGER: own subtree, EMPLOYEE: own unit). The platform identity (SUPER_ADMIN) has no units and the
+ * backend answers it 403, so the request is not even made for a role without the ability: every caller is covered here, not one by one.
  */
-export function useOrgTree(organizationId, options) {
+export function useOrgTree(options = {}) {
+  const { can } = usePermissions()
+  const { enabled = true, ...rest } = options
   return useQuery({
-    queryKey: qk.orgUnits.tree(organizationId),
-    queryFn: () => orgUnitsService.tree({ organizationId }),
+    queryKey: qk.orgUnits.tree(),
+    queryFn: orgUnitsService.tree,
     staleTime: 60_000,
-    ...options,
+    ...rest,
+    enabled: enabled && can('orgUnits:view'),
   })
 }
 
@@ -22,8 +25,8 @@ export function useOrgTree(organizationId, options) {
  * The tree, flattened, with a lookup by id: for names in tables and options in selects. Only ACTIVE units are in it (the backend
  * exposes no inactive unit), so `byId.get(id)` being undefined means "not an active unit you can see", never "no unit".
  */
-export function useUnitDirectory(organizationId, options) {
-  const query = useOrgTree(organizationId, options)
+export function useUnitDirectory(options) {
+  const query = useOrgTree(options)
   const flat = useMemo(() => (query.data ? flattenTree(query.data) : []), [query.data])
   const byId = useMemo(() => indexUnits(flat), [flat])
   return { ...query, tree: query.data ?? [], flat, byId }

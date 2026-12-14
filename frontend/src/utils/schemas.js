@@ -46,6 +46,9 @@ export const optionalReason = (value) => {
   return text === '' ? undefined : text
 }
 
+/** A MANDATORY reason (suspending a subscription, granting or revoking a module exception): 3-500 characters after trimming, sent trimmed. */
+export const requiredReasonField = z.string().trim().min(1, 'validation.required').min(3, 'validation.reasonMin').max(500, 'validation.reasonMax')
+
 /** `confirm` must equal `password` (shown on the confirmation field). */
 export const withPasswordConfirmation = (schema, passwordKey = 'password') =>
   schema.refine((data) => data[passwordKey] === data.confirm, { path: ['confirm'], message: 'validation.passwordMismatch' })

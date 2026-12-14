@@ -16,9 +16,6 @@ import { useLocale } from '@/contexts/LocaleContext'
 import { OrgTree } from '@/features/org-units/components/OrgTree'
 import { OrgUnitFormDialog } from '@/features/org-units/components/OrgUnitFormDialog'
 import { useDeactivateOrgUnit, useOrgUnit, useUnitDirectory, useUnitManagers } from '@/features/org-units/hooks'
-import { InactiveOrganizationNotice } from '@/features/organizations/components/InactiveOrganizationNotice'
-import { OrganizationSelect } from '@/features/organizations/components/OrganizationSelect'
-import { useOrganizationScope } from '@/features/organizations/useOrganizationScope'
 import { AssignManagerToUnitDialog } from '@/features/transfers/components/AssignManagerToUnitDialog'
 import { useUserCount, useUsers } from '@/features/users/hooks'
 import { usePermissions } from '@/hooks/usePermissions'
@@ -37,10 +34,10 @@ function Stat({ label, value }) {
   )
 }
 
-function UnitMembers({ unitId, organizationId }) {
+function UnitMembers({ unitId }) {
   const { t } = useTranslation()
   const [page, setPage] = useState(1) // UnitDetails is keyed by unit, so this starts at page 1 for every unit
-  const members = useUsers({ orgUnitId: unitId, organizationId: organizationId || undefined, page, limit: 8 })
+  const members = useUsers({ orgUnitId: unitId, page, limit: 8 })
 
   return (
     <section aria-labelledby="members-title" className="space-y-3">
@@ -125,13 +122,13 @@ function UnitManagers({ unitId, canAssign, onAssign }) {
   )
 }
 
-function UnitDetails({ unitId, node, organizationId, canManage, canMembers, canManagers, canAssign, onSelect, onEdit, onAddChild, onDeactivate, onAssign }) {
+function UnitDetails({ unitId, node, canManage, canMembers, canManagers, canAssign, onSelect, onEdit, onAddChild, onDeactivate, onAssign }) {
   const { t } = useTranslation()
   const { lang } = useLocale()
   const unit = useOrgUnit(unitId)
   // What the backend refuses a deactivation for: ACTIVE children and ACTIVE accounts. (`_count.users` also counts inactive former
   // employees, who do NOT block it, so it is not used for this.) The active accounts come from the users list the viewer is allowed to read.
-  const active = useUserCount({ orgUnitId: unitId, isActive: true, organizationId: organizationId || undefined }, { enabled: canMembers })
+  const active = useUserCount({ orgUnitId: unitId, isActive: true }, { enabled: canMembers })
   const n = (v) => formatNumber(v, lang)
 
   if (unit.isLoading) return <Skeleton className="h-64 w-full rounded-xl" />
@@ -223,22 +220,19 @@ function UnitDetails({ unitId, node, organizationId, canManage, canMembers, canM
       )}
 
       {canManagers && <UnitManagers unitId={unitId} canAssign={canAssign} onAssign={() => onAssign(data)} />}
-      {canMembers ? <UnitMembers unitId={unitId} organizationId={organizationId} /> : <p className="text-sm text-muted-foreground">{t('organization.membersHidden')}</p>}
+      {canMembers ? <UnitMembers unitId={unitId} /> : <p className="text-sm text-muted-foreground">{t('organization.membersHidden')}</p>}
     </div>
   )
 }
 
 export default function OrganizationPage() {
   const { t } = useTranslation()
-  const { can, isSuperAdmin } = usePermissions()
+  const { can } = usePermissions()
   const canManage = can('orgUnits:manage')
   const deactivate = useDeactivateOrgUnit()
 
   const [params, setParams] = useSearchParams()
-  // A SUPER_ADMIN belongs to no Organization and the backend mixes every Organization's units when none is named: they choose one here.
-  const scope = useOrganizationScope(params.get('org'), { required: true })
-  const treeReady = !isSuperAdmin || Boolean(scope.organizationId)
-  const directory = useUnitDirectory(scope.organizationId || undefined, { enabled: treeReady })
+  const directory = useUnitDirectory() // the caller's own tree: an ADMIN's Organization, a MANAGER's subtree, an EMPLOYEE's unit
   const [search, setSearch] = useState('')
   const [expandedOverride, setExpandedOverride] = useState(null) // null = the default expansion below
   const [form, setForm] = useState({ open: false, unit: null, parentId: '' })
@@ -268,11 +262,6 @@ export default function OrganizationPage() {
     if (unit?.parentId) updateExpanded((open) => open.add(unit.parentId))
   }
 
-  const chooseOrganization = (org) => {
-    setExpandedOverride(null)
-    setParams(org ? { org } : {}, { replace: true })
-  }
-
   const toggle = (id) =>
     updateExpanded((open) => {
       if (open.has(id)) open.delete(id)
@@ -288,7 +277,7 @@ export default function OrganizationPage() {
       onSuccess: () => {
         toast.success(t('organization.deactivatedToast', { name: deactivating.name }))
         if (deactivating.parentId) select(deactivating.parentId)
-        else setParams(scope.organizationId ? { org: scope.organizationId } : {}, { replace: true })
+        else setParams({}, { replace: true })
         setDeactivating(null)
       },
       onError: (error) => {
@@ -297,8 +286,7 @@ export default function OrganizationPage() {
       },
     })
 
-  const loading = scope.pending || directory.isLoading
-  const noOrganizations = isSuperAdmin && !scope.pending && scope.directory.items.length === 0
+  const loading = directory.isLoading
 
   return (
     <>
@@ -306,34 +294,16 @@ export default function OrganizationPage() {
         title={t('organization.title')}
         description={canManage ? t('organization.subtitleAdmin') : t('organization.subtitleScoped')}
         actions={
-          <>
-            {isSuperAdmin && scope.directory.items.length > 0 && (
-              <div className="w-64">
-                <OrganizationSelect
-                  organizations={scope.directory.items}
-                  value={scope.organizationId}
-                  onChange={chooseOrganization}
-                  aria-label={t('users.organization')}
-                />
-              </div>
-            )}
-            {canManage && treeReady && (
-              <Button onClick={() => setForm({ open: true, unit: null, parentId: '' })}>
-                <Plus className="size-4" aria-hidden="true" />
-                {t('organization.newUnit')}
-              </Button>
-            )}
-          </>
+          canManage && (
+            <Button onClick={() => setForm({ open: true, unit: null, parentId: '' })}>
+              <Plus className="size-4" aria-hidden="true" />
+              {t('organization.newUnit')}
+            </Button>
+          )
         }
       />
 
-      <InactiveOrganizationNotice organization={scope.organization} />
-
-      {noOrganizations ? (
-        <div className="rounded-xl border bg-card shadow-card">
-          <EmptyState title={t('organization.noOrganizationsTitle')} description={t('organization.noOrganizationsText')} />
-        </div>
-      ) : loading ? (
+      {loading ? (
         <div className="grid gap-4 lg:grid-cols-[minmax(0,2fr)_minmax(0,3fr)]">
           <Skeleton className="h-96 rounded-xl" />
           <Skeleton className="h-96 rounded-xl" />
@@ -381,7 +351,6 @@ export default function OrganizationPage() {
                 key={selectedId}
                 unitId={selectedId}
                 node={selectedNode}
-                organizationId={scope.organizationId}
                 canManage={canManage}
                 canMembers={can('orgUnits:members')}
                 canManagers={can('orgUnits:managers')}
@@ -406,7 +375,6 @@ export default function OrganizationPage() {
             onOpenChange={(open) => setForm((s) => ({ ...s, open }))}
             unit={form.unit}
             defaultParentId={form.parentId}
-            organizationId={scope.organizationId}
             tree={tree}
             flat={flat}
             onSaved={(saved) => {
@@ -426,7 +394,7 @@ export default function OrganizationPage() {
             onConfirm={confirmDeactivate}
           />
           {can('managers:assign') && (
-            <AssignManagerToUnitDialog unit={assigning} organizationId={scope.organizationId || undefined} open={Boolean(assigning)} onOpenChange={(open) => !open && setAssigning(null)} />
+            <AssignManagerToUnitDialog unit={assigning} open={Boolean(assigning)} onOpenChange={(open) => !open && setAssigning(null)} />
           )}
         </>
       )}

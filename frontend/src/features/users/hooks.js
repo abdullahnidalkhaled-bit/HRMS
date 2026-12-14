@@ -1,4 +1,5 @@
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { buildEmployeeStatusPayload } from '@/features/users/payloads'
 import { qk } from '@/lib/queryClient'
 import * as usersService from '@/services/users.service'
 
@@ -46,4 +47,17 @@ export function useUpdateUser() {
 export function useDeactivateUser() {
   const refresh = useRefreshUsers()
   return useMutation({ mutationFn: usersService.deactivate, onSuccess: refresh })
+}
+
+/**
+ * A MANAGER activating or deactivating an EMPLOYEE of their subtree: PATCH /users/:id with { isActive } only, both ways (DELETE is for administrators). Whatever the
+ * answer, the lists are reloaded: a refusal (403 the employee left the subtree, 404 the account is gone) means what the screen shows is out of date.
+ */
+export function useSetEmployeeStatus() {
+  const refresh = useRefreshUsers()
+  return useMutation({
+    mutationFn: ({ id, isActive }) => usersService.update(id, buildEmployeeStatusPayload(isActive)),
+    onSuccess: refresh,
+    onError: () => refresh(),
+  })
 }

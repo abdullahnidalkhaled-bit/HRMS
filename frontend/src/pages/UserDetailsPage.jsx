@@ -27,7 +27,8 @@ import { useUser } from '@/features/users/hooks'
 import { usePermissions } from '@/hooks/usePermissions'
 import { showsQueryError } from '@/utils/errors'
 import { formatDateTime } from '@/utils/format'
-import { canManageAccount, roleHasUnit } from '@/utils/permissions'
+import { ATTENDANCE_MODULE } from '@/utils/modules'
+import { canManageAccount, canSetEmployeeStatus, canViewAttendanceOf, isLimitedUserRecord } from '@/utils/permissions'
 
 function Detail({ label, children }) {
   return (
@@ -43,12 +44,12 @@ export default function UserDetailsPage() {
   const { t } = useTranslation()
   const { lang } = useLocale()
   const { user: me } = useAuth()
-  const { can, role: myRole, isSuperAdmin } = usePermissions()
+  const { can, role: myRole, isSuperAdmin, hasModule } = usePermissions()
   const query = useUser(id)
   const user = query.data
 
-  // A SUPER_ADMIN reads the tree (and the name) of the account's Organization; everybody else the one the backend gives them.
-  const units = useUnitDirectory(isSuperAdmin ? user?.organizationId : undefined, { enabled: query.isSuccess && (!isSuperAdmin || Boolean(user?.organizationId)) })
+  // The unit names come from the caller's own tree (an ADMIN's, a MANAGER's subtree); the platform identity has none and no request is made.
+  const units = useUnitDirectory({ enabled: query.isSuccess })
   const organization = useOrganization(user?.organizationId, { enabled: isSuperAdmin && Boolean(user?.organizationId) })
 
   const [editing, setEditing] = useState(false)
@@ -60,16 +61,18 @@ export default function UserDetailsPage() {
   const [historyPage, setHistoryPage] = useState(1)
 
   const isSelf = id === me.id
-  const hasAttendance = Boolean(user) && roleHasUnit(user.role)
+  // Attendance history is the ATTENDANCE module's: while the organization does not have it, the section is not shown and nothing is requested (the rest of the page is core).
+  // A manager is not shown the attendance of ANOTHER manager (the record they see is the limited one): nothing is requested for it either.
+  const hasAttendance = Boolean(user) && canViewAttendanceOf(me, user) && hasModule(ATTENDANCE_MODULE)
   const attendance = useTeamAttendance(
     { userId: id, page: attendancePage, limit: 10 },
-    { enabled: can('attendance:team') && query.isSuccess && hasAttendance },
+    { enabled: query.isSuccess && hasAttendance },
   )
 
   const back = (
     <Link to={can('users:list') ? '/users' : '/'} className="mb-3 inline-flex items-center gap-1.5 rounded text-sm text-muted-foreground hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring">
       <ArrowLeft className="rtl-flip size-4" aria-hidden="true" />
-      {can('users:list') ? t('users.backToList') : t('common.backToDashboard')}
+      {can('users:list') ? t(isSuperAdmin ? 'users.backToAdministrators' : 'users.backToList') : t('common.backToDashboard')}
     </Link>
   )
 
@@ -100,6 +103,9 @@ export default function UserDetailsPage() {
   const showTransfers = user.role === 'EMPLOYEE' && (can('employees:transfer') || isSelf)
   const showAssignments = user.role === 'MANAGER' && can('managers:assign')
   const inactiveEmployee = can('employees:transfer') && user.role === 'EMPLOYEE' && !user.isActive
+  // activate / deactivate: an administrator's for the accounts they manage, a MANAGER's for an EMPLOYEE (never for themselves)
+  const canSetStatus = (canManage && !isSelf) || canSetEmployeeStatus(me, user)
+  const limited = isLimitedUserRecord(user) // another manager seen by a manager: only id, name, e-mail, role and status
 
   return (
     <>
@@ -133,13 +139,13 @@ export default function UserDetailsPage() {
                     {t('users.resetPassword')}
                   </Button>
                 )}
-                {!isSelf && (
-                  <Button variant={user.isActive ? 'outline' : 'default'} className={user.isActive ? 'text-destructive hover:text-destructive' : undefined} onClick={() => setChangingStatus(true)}>
-                    {user.isActive ? <UserX className="size-4" aria-hidden="true" /> : <UserCheck className="size-4" aria-hidden="true" />}
-                    {user.isActive ? t('users.deactivate') : t('users.activate')}
-                  </Button>
-                )}
               </>
+            )}
+            {canSetStatus && (
+              <Button variant={user.isActive ? 'outline' : 'default'} className={user.isActive ? 'text-destructive hover:text-destructive' : undefined} onClick={() => setChangingStatus(true)}>
+                {user.isActive ? <UserX className="size-4" aria-hidden="true" /> : <UserCheck className="size-4" aria-hidden="true" />}
+                {user.isActive ? t('users.deactivate') : t('users.activate')}
+              </Button>
             )}
           </>
         }
@@ -170,13 +176,16 @@ export default function UserDetailsPage() {
               {user.organizationId ? (organization.data?.name ?? (organization.isLoading ? '…' : t('users.organizationUnavailable'))) : t('users.noOrganization')}
             </Detail>
           )}
-          <Detail label={t('users.orgUnit')}>
-            <UnitName unitId={user.orgUnitId} role={user.role} unitsById={units.byId} loading={units.isLoading} />
-          </Detail>
+          {!isSuperAdmin && ( // the platform identity looks at administrators and itself: accounts that have no unit
+            <Detail label={t('users.orgUnit')}>
+              <UnitName unitId={user.orgUnitId} role={user.role} unitsById={units.byId} loading={units.isLoading} />
+            </Detail>
+          )}
           <Detail label={t('common.created')}>{formatDateTime(user.createdAt, lang)}</Detail>
           <Detail label={t('common.updated')}>{formatDateTime(user.updatedAt, lang)}</Detail>
         </dl>
         {inactiveEmployee && <p className="mt-5 text-sm text-muted-foreground">{t('transfers.inactiveEmployee')}</p>}
+        {limited && <p className="mt-5 text-sm text-muted-foreground">{t('users.limitedRecordNote')}</p>}
         {isSelf && (
           <p className="mt-5 text-sm text-muted-foreground">
             <Link to="/profile" className="font-medium text-brand hover:underline">
@@ -204,7 +213,7 @@ export default function UserDetailsPage() {
         </section>
       )}
 
-      {can('attendance:team') && hasAttendance && (
+      {hasAttendance && (
         <section className="space-y-3" aria-labelledby="history-title">
           <h2 id="history-title" className="text-base font-semibold">
             {t('users.attendanceHistory')}
@@ -234,9 +243,9 @@ export default function UserDetailsPage() {
         <>
           <UserFormDialog key={user.id} open={editing} user={user} onOpenChange={setEditing} />
           <ResetPasswordDialog user={user} open={resetting} onOpenChange={setResetting} />
-          <UserStatusDialog user={user} open={changingStatus} onOpenChange={setChangingStatus} />
         </>
       )}
+      {canSetStatus && <UserStatusDialog user={user} open={changingStatus} onOpenChange={setChangingStatus} />}
       {(canTransfer || canAssign) && <UnitChangeDialog kind={user.role === 'MANAGER' ? 'assign' : 'transfer'} person={user} open={changingUnit} onOpenChange={setChangingUnit} />}
       <CorrectAttendanceDialog
         session={correcting ? { ...correcting, user: { id: user.id, name: user.name, orgUnitId: user.orgUnitId } } : null}

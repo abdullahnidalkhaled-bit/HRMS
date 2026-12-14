@@ -7,7 +7,7 @@ import { roleHasUnit, switchableRoles } from '@/utils/permissions'
  * POST /api/users.
  *   - a MANAGER / EMPLOYEE carries `orgUnitId` (the initial placement; the backend records it in the matching history) and never
  *     `organizationId` (it is the unit's);
- *   - an ADMIN carries `organizationId` (only a SUPER_ADMIN creates one) and NO unit.
+ *   - an ADMIN carries `organizationId` (only a SUPER_ADMIN creates one, and creates nothing else) and NO unit.
  */
 export function buildCreateUserPayload(values) {
   const body = { name: values.name, email: values.email, password: values.password, role: values.role }
@@ -38,4 +38,13 @@ export function buildUpdateUserPayload(user, values, { isSelf = false } = {}) {
  */
 export function buildActivatePayload({ chosenUnitId } = {}) {
   return chosenUnitId ? { isActive: true, orgUnitId: chosenUnitId } : { isActive: true }
+}
+
+/**
+ * PATCH /api/users/:id for a MANAGER activating or deactivating an EMPLOYEE of their subtree: `{ isActive }` and NOTHING else, in both directions (any other field is 403,
+ * and a manager never deactivates through DELETE, which is for administrators). A unit is never sent: if the employee's unit is no longer active the backend answers 400
+ * INVALID_ORG_UNIT and an administrator has to place the employee.
+ */
+export function buildEmployeeStatusPayload(isActive) {
+  return { isActive: Boolean(isActive) }
 }

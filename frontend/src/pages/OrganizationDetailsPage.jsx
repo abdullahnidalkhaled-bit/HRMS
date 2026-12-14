@@ -1,8 +1,8 @@
 import { useState } from 'react'
 import { Link, useParams } from 'react-router-dom'
-import { ArrowLeft, CalendarClock, Network, Pencil, Plus, Power, Users } from 'lucide-react'
+import { ArrowLeft, Pencil, Plus, Power } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
-import { ActiveBadge } from '@/components/common/Badges'
+import { ActiveBadge, SetupBadge } from '@/components/common/Badges'
 import { PageHeader } from '@/components/common/PageHeader'
 import { Pagination } from '@/components/common/Pagination'
 import { EmptyState, ErrorState } from '@/components/common/States'
@@ -13,7 +13,9 @@ import { useLocale } from '@/contexts/LocaleContext'
 import { InactiveOrganizationNotice } from '@/features/organizations/components/InactiveOrganizationNotice'
 import { OrganizationFormDialog } from '@/features/organizations/components/OrganizationFormDialog'
 import { OrganizationStatusDialog } from '@/features/organizations/components/OrganizationStatusDialog'
+import { SetupPendingNotice } from '@/features/organizations/components/SetupPendingNotice'
 import { useOrganization } from '@/features/organizations/hooks'
+import { OrganizationSubscriptionSection } from '@/features/subscriptions/components/OrganizationSubscriptionSection'
 import { UserFormDialog } from '@/features/users/components/UserFormDialog'
 import { useUsers } from '@/features/users/hooks'
 import { showsQueryError } from '@/utils/errors'
@@ -28,7 +30,10 @@ function Detail({ label, children }) {
   )
 }
 
-/** One Organization (GET /api/organizations/:id): its record, its administrators, and the way into its units, people and attendance. SUPER_ADMIN only. */
+/**
+ * One Organization (GET /api/organizations/:id): its record, its setup state and its administrators. SUPER_ADMIN only. Its units, people and attendance are the business
+ * of its own administrators: the platform identity cannot open them, so nothing here leads to them.
+ */
 export default function OrganizationDetailsPage() {
   const { id } = useParams()
   const { t } = useTranslation()
@@ -68,13 +73,17 @@ export default function OrganizationDetailsPage() {
   }
 
   const organization = query.data
-  const scoped = `?org=${organization.id}`
 
   return (
     <>
       <PageHeader
         title={organization.name}
-        description={<ActiveBadge active={organization.isActive} />}
+        description={
+          <span className="flex flex-wrap items-center gap-2">
+            <ActiveBadge active={organization.isActive} />
+            <SetupBadge complete={organization.setupComplete} />
+          </span>
+        }
         actions={
           <>
             <Button variant="outline" onClick={() => setRenaming(true)}>
@@ -92,6 +101,7 @@ export default function OrganizationDetailsPage() {
       </PageHeader>
 
       <InactiveOrganizationNotice organization={organization} />
+      <SetupPendingNotice organization={organization} />
 
       <section className="rounded-xl border bg-card p-5 shadow-card" aria-labelledby="organization-title">
         <h2 id="organization-title" className="mb-4 text-base font-semibold">
@@ -102,29 +112,15 @@ export default function OrganizationDetailsPage() {
           <Detail label={t('common.status')}>
             <ActiveBadge active={organization.isActive} />
           </Detail>
+          <Detail label={t('organizations.setupState')}>
+            <SetupBadge complete={organization.setupComplete} />
+          </Detail>
+          <Detail label={t('organizations.setupCompletedOn')}>
+            {organization.setupCompletedAt ? formatDateTime(organization.setupCompletedAt, lang) : t('organizations.setupNotYet')}
+          </Detail>
           <Detail label={t('common.created')}>{formatDateTime(organization.createdAt, lang)}</Detail>
           <Detail label={t('common.updated')}>{formatDateTime(organization.updatedAt, lang)}</Detail>
         </dl>
-        <div className="mt-5 flex flex-wrap gap-2">
-          <Button asChild variant="outline" size="sm">
-            <Link to={`/organization${scoped}`}>
-              <Network className="size-4" aria-hidden="true" />
-              {t('organizations.openUnits')}
-            </Link>
-          </Button>
-          <Button asChild variant="outline" size="sm">
-            <Link to={`/users${scoped}`}>
-              <Users className="size-4" aria-hidden="true" />
-              {t('organizations.openUsers')}
-            </Link>
-          </Button>
-          <Button asChild variant="outline" size="sm">
-            <Link to={`/attendance/team${scoped}`}>
-              <CalendarClock className="size-4" aria-hidden="true" />
-              {t('organizations.openAttendance')}
-            </Link>
-          </Button>
-        </div>
       </section>
 
       <section className="space-y-3" aria-labelledby="admins-title">
@@ -167,6 +163,8 @@ export default function OrganizationDetailsPage() {
           </>
         )}
       </section>
+
+      <OrganizationSubscriptionSection organization={organization} />
 
       <OrganizationFormDialog open={renaming} organization={organization} onOpenChange={setRenaming} />
       <OrganizationStatusDialog organization={organization} open={changingStatus} onOpenChange={setChangingStatus} />

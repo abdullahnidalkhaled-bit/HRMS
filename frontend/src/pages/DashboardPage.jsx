@@ -4,6 +4,7 @@ import { useAuth } from '@/contexts/AuthContext'
 import { useLocale } from '@/contexts/LocaleContext'
 import AdminDashboard from '@/features/dashboard/AdminDashboard'
 import EmployeeDashboard from '@/features/dashboard/EmployeeDashboard'
+import PlatformDashboard from '@/features/dashboard/PlatformDashboard'
 import { usePermissions } from '@/hooks/usePermissions'
 import { COMPANY_TIMEZONE, todayYmd } from '@/utils/dates'
 import { formatYmd } from '@/utils/format'
@@ -20,17 +21,17 @@ export default function DashboardPage() {
   const { lang } = useLocale()
   const { user } = useAuth()
   const { isSuperAdmin, isAdmin, can } = usePermissions()
-  const overview = can('users:list') // SUPER_ADMIN, ADMIN and MANAGER get the system / company / team overview
+  const overview = can('users:list') // ADMIN and MANAGER get the company / team overview; the platform identity has its own
 
   return (
     <>
       <PageHeader
         title={t(greetingKey(), { name: user.name.split(/\s+/)[0] })}
         description={`${formatYmd(todayYmd(), lang, { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' })} · ${
-          overview ? (isSuperAdmin ? t('dashboard.scopeSystem') : isAdmin ? t('dashboard.scopeCompany') : t('dashboard.scopeTeam')) : t('dashboard.scopePersonal')
+          isSuperAdmin ? t('dashboard.scopePlatform') : overview ? (isAdmin ? t('dashboard.scopeCompany') : t('dashboard.scopeTeam')) : t('dashboard.scopePersonal')
         }`}
       />
-      {overview ? <AdminDashboard /> : <EmployeeDashboard />}
+      {isSuperAdmin ? <PlatformDashboard /> : overview ? <AdminDashboard /> : <EmployeeDashboard />}
     </>
   )
 }

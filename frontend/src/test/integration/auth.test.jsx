@@ -16,7 +16,9 @@ describe('signing in', () => {
       expect(body).toEqual({ email: 'eve@example.com', password: 'Passw0rd1' })
       return { token: 'jwt-1', user: { id: 'user-eve', name: 'Eve Employee', email: 'eve@example.com', role: 'EMPLOYEE', mustChangePassword: false } }
     })
-    api.get('/auth/me', () => ({ user: { id: 'user-eve', role: 'EMPLOYEE', orgUnitId: 'unit-sales', isActive: true, mustChangePassword: false } }))
+    api.get('/auth/me', () => ({
+      user: { id: 'user-eve', role: 'EMPLOYEE', orgUnitId: 'unit-sales', isActive: true, mustChangePassword: false, organization: { setupComplete: true }, modules: ['ATTENDANCE'] },
+    }))
     renderApp({ route: '/login', api })
 
     const user = userEvent.setup()
@@ -26,8 +28,14 @@ describe('signing in', () => {
 
     expect(await screen.findByRole('heading', { level: 1, name: /eve/i })).toBeInTheDocument()
     expect(sessionStore.getToken()).toBe('jwt-1')
-    // the login answer has no unit: the session also took /auth/me, which does
-    expect(sessionStore.get().user).toMatchObject({ id: 'user-eve', role: 'EMPLOYEE', orgUnitId: 'unit-sales' })
+    // the login answer has no unit and no organization state: the session also took /auth/me, which has both
+    expect(sessionStore.get().user).toMatchObject({
+      id: 'user-eve',
+      role: 'EMPLOYEE',
+      orgUnitId: 'unit-sales',
+      organization: { setupComplete: true },
+      modules: ['ATTENDANCE'],
+    })
   })
 
   test('wrong credentials are shown as the backend\'s single "invalid email or password" answer, and nobody is signed in', async () => {
@@ -61,8 +69,9 @@ describe('signing in', () => {
 
 describe('navigation shows each role exactly what the backend lets it use', () => {
   const cases = [
-    { role: 'SUPER_ADMIN', has: ['Dashboard', 'Organizations', 'Users', 'Org structure', 'Team attendance', 'My profile', 'Settings'], lacks: ['My attendance'] },
-    { role: 'ADMIN', has: ['Dashboard', 'Users', 'Org structure', 'Team attendance'], lacks: ['Organizations', 'My attendance'] },
+    // the platform identity manages Organizations and the people who administer them, and has nothing operational: no units, no attendance, no "Users"
+    { role: 'SUPER_ADMIN', has: ['Dashboard', 'Organizations', 'Administrators', 'My profile', 'Settings'], lacks: ['Users', 'Org structure', 'Team attendance', 'My attendance'] },
+    { role: 'ADMIN', has: ['Dashboard', 'Users', 'Org structure', 'Team attendance'], lacks: ['Organizations', 'Administrators', 'My attendance'] },
     { role: 'MANAGER', has: ['Dashboard', 'Users', 'Org structure', 'My attendance', 'Team attendance'], lacks: ['Organizations'] },
     { role: 'EMPLOYEE', has: ['Dashboard', 'Org structure', 'My attendance'], lacks: ['Organizations', 'Users', 'Team attendance'] },
   ]
@@ -92,6 +101,8 @@ describe('routes the role may not open', () => {
     ['EMPLOYEE', '/organizations', 'GET', '/organizations'],
     ['ADMIN', '/attendance', 'GET', '/attendance/me'],
     ['SUPER_ADMIN', '/attendance', 'GET', '/attendance/me'],
+    ['SUPER_ADMIN', '/attendance/team', 'GET', '/attendance'],
+    ['SUPER_ADMIN', '/organization', 'GET', '/org-units/tree'],
   ])('%s opening %s sees access denied and the page makes no data request', async (role, route, method, path) => {
     const api = stubShell(createFakeApi())
     renderApp({ route, session: { role, orgUnitId: role === 'ADMIN' || role === 'SUPER_ADMIN' ? null : 'unit-sales' }, api })

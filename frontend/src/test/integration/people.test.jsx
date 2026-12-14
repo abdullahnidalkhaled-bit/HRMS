@@ -1,8 +1,8 @@
 import { screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { describe, expect, test } from 'vitest'
-import { createFakeApi, fail, makeNode, makeOrganization, makeUser, pageOf, reply } from '../fakeApi'
-import { renderApp } from '../render'
+import { createFakeApi, fail, makeOrganization, makeUser, pageOf, reply } from '../fakeApi'
+import { operationalCalls, renderApp } from '../render'
 import { stubShell, tree } from '../stubs'
 
 const ADMIN = { role: 'ADMIN', orgUnitId: null }
@@ -89,48 +89,30 @@ describe('creating an account', () => {
     expect(within(dialog).getByLabelText(/full name/i)).toHaveValue('New Person') // the form survives
   })
 
-  test('a SUPER_ADMIN may create an ADMIN: the Organization is chosen, there is NO unit, and the body carries organizationId', async () => {
+  test('a SUPER_ADMIN creates an ADMIN and nothing else: no role to choose, the Organization is chosen, there is NO unit and no unit is even asked for', async () => {
     const api = peopleApi()
     api.get('/organizations', () => pageOf([makeOrganization({ id: 'org-acme', name: 'Acme' })]))
     api.post('/users', ({ body }) => reply(201, makeUser({ ...body, id: 'new-admin', role: 'ADMIN', mustChangePassword: true })))
     renderApp({ route: '/users', session: SUPER, api })
     const user = userEvent.setup()
-    await user.click((await screen.findAllByRole('button', { name: /add user/i }))[0])
+    await user.click((await screen.findAllByRole('button', { name: /add administrator/i }))[0])
     const dialog = await screen.findByRole('dialog')
-    expect(await optionsOf(user, dialog, /^role/i)).toEqual(['Administrator', 'Manager', 'Employee'])
-    await choose(user, dialog, /^role/i, 'Administrator')
+    expect(within(dialog).getByRole('heading', { name: /add an administrator/i })).toBeInTheDocument()
+    expect(within(dialog).queryByRole('combobox', { name: /^role/i })).not.toBeInTheDocument() // nothing to choose between
+    expect(within(dialog).getByText('Administrator')).toBeInTheDocument()
     expect(within(dialog).queryByRole('combobox', { name: /organizational unit/i })).not.toBeInTheDocument()
     await user.type(within(dialog).getByLabelText(/full name/i), 'New Admin')
     await user.type(within(dialog).getByLabelText(/email address/i), 'admin2@example.com')
     await user.type(within(dialog).getByLabelText(/initial password/i), 'Passw0rd1')
     await choose(user, dialog, /^organization(?!al)/i, 'Acme')
-    await user.click(within(dialog).getByRole('button', { name: /create user/i }))
+    await user.click(within(dialog).getByRole('button', { name: /create administrator/i }))
 
     await waitFor(() => expect(api.callsTo('POST', '/users')).toHaveLength(1))
     const body = api.callsTo('POST', '/users')[0].body
     expect(body).toEqual({ name: 'New Admin', email: 'admin2@example.com', password: 'Passw0rd1', role: 'ADMIN', organizationId: 'org-acme' })
     expect(body).not.toHaveProperty('orgUnitId')
     expect(await screen.findByText(/must change the password you set/i)).toBeInTheDocument()
-  })
-
-  test('a SUPER_ADMIN creating an employee picks the Organization only to choose the unit: that Organization\'s tree is requested and organizationId is NOT sent', async () => {
-    const api = peopleApi()
-    api.get('/organizations', () => pageOf([makeOrganization({ id: 'org-acme', name: 'Acme' })]))
-    api.get('/org-units/tree', ({ query }) => (query.organizationId === 'org-acme' ? [makeNode('unit-acme', 'Acme HQ')] : []))
-    api.post('/users', ({ body }) => reply(201, makeUser({ ...body, id: 'new-1' })))
-    renderApp({ route: '/users', session: SUPER, api })
-    const user = userEvent.setup()
-    await user.click((await screen.findAllByRole('button', { name: /add user/i }))[0])
-    const dialog = await screen.findByRole('dialog')
-    await user.type(within(dialog).getByLabelText(/full name/i), 'New Person')
-    await user.type(within(dialog).getByLabelText(/email address/i), 'p@example.com')
-    await user.type(within(dialog).getByLabelText(/initial password/i), 'Passw0rd1')
-    await choose(user, dialog, /^organization(?!al)/i, 'Acme') // not "Organizational unit"
-    await choose(user, dialog, /organizational unit/i, 'Acme HQ')
-    await user.click(within(dialog).getByRole('button', { name: /create user/i }))
-
-    await waitFor(() => expect(api.callsTo('POST', '/users')).toHaveLength(1))
-    expect(api.callsTo('POST', '/users')[0].body).toEqual({ name: 'New Person', email: 'p@example.com', password: 'Passw0rd1', role: 'EMPLOYEE', orgUnitId: 'unit-acme' })
+    expect(operationalCalls(api)).toEqual([]) // the platform identity never reads a unit tree
   })
 })
 
@@ -244,7 +226,7 @@ describe('editing and deactivating accounts', () => {
 })
 
 describe('what a MANAGER and an EMPLOYEE are not offered', () => {
-  test('a MANAGER sees the people of their tree but no way to add, edit, reset or deactivate anybody', async () => {
+  test('a MANAGER sees the people of their tree but no way to add, edit or reset anybody; the only action is to activate / deactivate an EMPLOYEE (see manager-experience.test.jsx)', async () => {
     const api = peopleApi([employee])
     renderApp({ route: '/users', session: { role: 'MANAGER', orgUnitId: 'unit-hq' }, api })
     expect((await screen.findAllByText('Eve Employee')).length).toBeGreaterThan(0)
@@ -252,15 +234,17 @@ describe('what a MANAGER and an EMPLOYEE are not offered', () => {
     const user = userEvent.setup()
     await user.click((await screen.findAllByRole('button', { name: /actions for eve employee/i }))[0])
     expect(await screen.findByRole('menuitem', { name: /view details/i })).toBeInTheDocument()
-    expect(screen.queryByRole('menuitem', { name: /^edit$|reset password|deactivate/i })).not.toBeInTheDocument()
+    expect(screen.queryByRole('menuitem', { name: /^edit$|reset password/i })).not.toBeInTheDocument()
+    expect(screen.getByRole('menuitem', { name: /^deactivate$/i })).toBeInTheDocument() // for an EMPLOYEE of their tree, and nothing more
   })
 
-  test('on an employee\'s page a MANAGER has no Transfer, no Edit and no history of unit changes', async () => {
+  test('on an employee\'s page a MANAGER has no Transfer, no Edit and no history of unit changes (only activate / deactivate)', async () => {
     const api = peopleApi()
     api.get('/users/:id', () => employee)
     renderApp({ route: '/users/emp-1', session: { role: 'MANAGER', orgUnitId: 'unit-hq' }, api })
     expect(await screen.findByRole('heading', { level: 1, name: 'Eve Employee' })).toBeInTheDocument()
-    for (const name of [/^transfer$/i, /^edit$/i, /assign to a unit/i, /deactivate/i, /reset password/i]) expect(screen.queryByRole('button', { name })).not.toBeInTheDocument()
+    for (const name of [/^transfer$/i, /^edit$/i, /assign to a unit/i, /reset password/i]) expect(screen.queryByRole('button', { name })).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /^deactivate$/i })).toBeInTheDocument()
     expect(screen.queryByRole('heading', { name: /transfer history/i })).not.toBeInTheDocument()
     expect(api.calls.some((c) => c.path.endsWith('/transfers'))).toBe(false)
   })

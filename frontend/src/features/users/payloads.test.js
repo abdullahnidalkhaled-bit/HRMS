@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'vitest'
-import { buildActivatePayload, buildCreateUserPayload, buildUpdateUserPayload } from './payloads'
+import { buildActivatePayload, buildCreateUserPayload, buildEmployeeStatusPayload, buildUpdateUserPayload } from './payloads'
 import { createUserSchema, editUserSchema } from './schemas'
 
 const valid = { name: 'Ann Lee', email: 'ann@example.com', password: 'Passw0rdOK', role: 'EMPLOYEE', orgUnitId: 'unit-1', organizationId: '' }
@@ -86,5 +86,18 @@ describe('re-activation body', () => {
   test('sends the unit only when one had to be chosen (the old one was deactivated)', () => {
     expect(buildActivatePayload()).toEqual({ isActive: true })
     expect(buildActivatePayload({ chosenUnitId: 'unit-9' })).toEqual({ isActive: true, orgUnitId: 'unit-9' })
+  })
+})
+
+describe("a manager's activation / deactivation body", () => {
+  test('is { isActive } and nothing else, in both directions', () => {
+    expect(buildEmployeeStatusPayload(false)).toEqual({ isActive: false })
+    expect(buildEmployeeStatusPayload(true)).toEqual({ isActive: true })
+    expect(Object.keys(buildEmployeeStatusPayload(true))).toEqual(['isActive'])
+  })
+
+  test('always a boolean, so the strict backend validation never sees anything else', () => {
+    expect(buildEmployeeStatusPayload(undefined)).toEqual({ isActive: false })
+    expect(buildEmployeeStatusPayload('yes')).toEqual({ isActive: true })
   })
 })

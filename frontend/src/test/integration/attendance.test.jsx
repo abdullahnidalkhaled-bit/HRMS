@@ -2,8 +2,8 @@ import { fireEvent, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { describe, expect, test } from 'vitest'
 import { todayYmd } from '@/utils/dates'
-import { createFakeApi, fail, makeNode, makeOrganization, makeSession, makeUser, pageOf, reply } from '../fakeApi'
-import { renderApp } from '../render'
+import { createFakeApi, fail, makeNode, makeSession, makeUser, pageOf, reply } from '../fakeApi'
+import { operationalCalls, renderApp } from '../render'
 import { stubShell } from '../stubs'
 
 const EMPLOYEE = { role: 'EMPLOYEE', orgUnitId: 'unit-sales' }
@@ -245,18 +245,20 @@ describe('the team attendance', () => {
     expect(screen.queryByText('Hidden Hank')).not.toBeInTheDocument()
   })
 
-  test('an ADMIN never names an Organization; a SUPER_ADMIN narrows to one and the request says which', async () => {
-    const adminApi = teamApi([rowOf('r1', 'Eve Employee')])
-    const view = renderApp({ route: '/attendance/team', session: ADMIN, api: adminApi })
+  test('an ADMIN never names an Organization: the team request carries no organizationId', async () => {
+    const api = teamApi([rowOf('r1', 'Eve Employee')])
+    renderApp({ route: '/attendance/team', session: ADMIN, api })
     await screen.findAllByText('Eve Employee')
-    expect(adminApi.callsTo('GET', '/attendance').every((c) => !('organizationId' in c.query))).toBe(true)
-    view.unmount()
+    expect(api.callsTo('GET', '/attendance').length).toBeGreaterThan(0)
+    expect(api.callsTo('GET', '/attendance').every((c) => !('organizationId' in c.query))).toBe(true)
+  })
 
-    const superApi = teamApi([rowOf('r1', 'Eve Employee')])
-    superApi.get('/organizations', () => pageOf([makeOrganization({ id: 'org-acme', name: 'Acme' })]))
-    renderApp({ route: '/attendance/team?org=org-acme', session: SUPER, api: superApi })
-    await screen.findAllByText('Eve Employee')
-    await waitFor(() => expect(superApi.callsTo('GET', '/attendance').some((c) => c.query.organizationId === 'org-acme')).toBe(true))
+  test.each(['/attendance/team', '/attendance'])('the platform identity has no attendance: %s is denied (even through the address bar) and no operational request is made', async (route) => {
+    const api = teamApi([rowOf('r1', 'Eve Employee')])
+    renderApp({ route, session: SUPER, api })
+    expect((await screen.findAllByText(/access denied/i)).length).toBeGreaterThan(0)
+    expect(screen.queryByText('Eve Employee')).not.toBeInTheDocument()
+    expect(operationalCalls(api)).toEqual([])
   })
 
   test('a 403 on the team list is an access-denied state and the rows loaded before it are gone', async () => {
@@ -291,10 +293,10 @@ describe('correcting a check-out', () => {
   }
   const setTime = (dialog, value) => fireEvent.change(within(dialog).getByLabelText(/new check-out time/i), { target: { value } })
 
-  test.each([['ADMIN', ADMIN], ['SUPER_ADMIN', SUPER]])('a %s can correct: the time is read in the SESSION\'s zone and sent as an instant with a reason', async (_role, session) => {
+  test('an ADMIN can correct: the time is read in the SESSION\'s zone and sent as an instant with a reason', async () => {
     const api = correctionApi()
     api.patch('/attendance/:id', ({ params, body }) => makeSession({ id: params.id, checkOutAt: body.checkOutAt, correctedAt: new Date().toISOString() }))
-    renderApp({ route: '/attendance/team', session, api })
+    renderApp({ route: '/attendance/team', session: ADMIN, api })
     const user = userEvent.setup()
     const dialog = await openDialog(user)
     expect(within(dialog).getByText(/\(Asia\/Riyadh\)/)).toBeInTheDocument()

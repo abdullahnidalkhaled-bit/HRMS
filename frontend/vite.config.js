@@ -1,3 +1,4 @@
+import os from 'node:os'
 import path from 'node:path'
 import { defineConfig, loadEnv } from 'vite'
 import react from '@vitejs/plugin-react'
@@ -28,6 +29,9 @@ export default defineConfig(({ mode }) => {
       css: false,
       restoreMocks: true,
       testTimeout: 20_000, // a test drives a lazily loaded page through real user events
+      // Each integration file mounts the whole app and pays for transforming its lazily loaded pages. With one worker per logical CPU the files starve each other and the FIRST
+      // lookup of a test intermittently outruns asyncUtilTimeout (every file passes on its own): a third of the CPUs keeps the timeouts meaningful instead of raising them.
+      maxWorkers: Math.max(2, Math.floor(os.cpus().length / 3)),
     },
   }
 })

@@ -2,7 +2,7 @@ import { AlertTriangle, Inbox, Lock, RefreshCw, SearchX, ServerCrash, WifiOff } 
 import { useTranslation } from 'react-i18next'
 import { Button } from '@/components/ui/button'
 import { cn } from '@/lib/utils'
-import { getErrorMessage, isForbidden, isNetworkError } from '@/utils/errors'
+import { getErrorMessage, isForbidden, isModuleUnavailable, isNetworkError, isSetupRequired } from '@/utils/errors'
 
 function StateShell({ icon: Icon, tone = 'muted', title, description, children, className, compact }) {
   const tones = {
@@ -63,6 +63,31 @@ export function AccessDenied({ description, compact, className, children }) {
 }
 
 /**
+ * The organization has no access to an OPTIONAL module (not entitled to it, or not activated): a state of the ORGANIZATION, not a refusal of the user's role, so it is not
+ * "access denied". `onCheckAgain` re-reads the session (the module may have been switched on since); `checked` says the answer came back unchanged. Nothing is requested
+ * from the module's own endpoints while this is shown.
+ */
+export function ModuleUnavailable({ text, stillText, checkAgainLabel, checkingLabel, onCheckAgain, checking = false, checked = false, compact, className, children }) {
+  const { t } = useTranslation()
+  return (
+    <StateShell icon={Lock} tone="warning" title={t('states.moduleUnavailableTitle')} description={text} compact={compact} className={className}>
+      {checked && !checking && stillText && (
+        <p role="status" className="text-xs text-muted-foreground">
+          {stillText}
+        </p>
+      )}
+      {onCheckAgain && (
+        <Button variant="outline" size="sm" onClick={onCheckAgain} disabled={checking}>
+          <RefreshCw className={cn('size-4', checking && 'animate-spin')} aria-hidden="true" />
+          {checking ? checkingLabel : checkAgainLabel}
+        </Button>
+      )}
+      {children}
+    </StateShell>
+  )
+}
+
+/**
  * A failed request. Picks the right presentation: access denied (403), server unreachable, or the translated message
  * of the backend's error code, with the request id the user can quote to support.
  */
@@ -71,12 +96,14 @@ export function ErrorState({ error, onRetry, retrying, compact, className }) {
 
   if (isForbidden(error)) return <AccessDenied compact={compact} className={className} />
 
+  // Two 403s are not "access denied" but a state of the organization: say which one, in the backend's own terms (the translated message of its code).
+  const refusal = isModuleUnavailable(error) ? 'moduleUnavailable' : isSetupRequired(error) ? 'setupRequired' : null
   const network = isNetworkError(error)
   return (
     <StateShell
-      icon={network ? WifiOff : error?.status >= 500 ? ServerCrash : AlertTriangle}
-      tone="danger"
-      title={network ? t('states.networkTitle') : t('states.errorTitle')}
+      icon={refusal ? Lock : network ? WifiOff : error?.status >= 500 ? ServerCrash : AlertTriangle}
+      tone={refusal ? 'warning' : 'danger'}
+      title={refusal ? t(`states.${refusal}Title`) : network ? t('states.networkTitle') : t('states.errorTitle')}
       description={getErrorMessage(error)}
       compact={compact}
       className={className}

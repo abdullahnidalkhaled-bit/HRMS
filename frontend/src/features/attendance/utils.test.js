@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'vitest'
 import { makeSession } from '@/test/fakeApi'
-import { attendanceState, hoursPerDay, recordedUnit, summarizeSessions } from './utils'
+import { attendanceState, hoursPerDay, interpretCheckOut, recordedUnit, summarizeSessions } from './utils'
 
 const NOW = new Date('2026-12-09T12:00:00.000Z')
 const closedToday = makeSession({ workDate: '2026-12-09T00:00:00.000Z', checkInAt: '2026-12-09T08:00:00.000Z', checkOutAt: '2026-12-09T10:00:00.000Z' })
@@ -72,5 +72,36 @@ describe('summaries', () => {
       { day: '2026-12-08', hours: 0 },
       { day: '2026-12-09', hours: 2 },
     ])
+  })
+})
+
+describe('interpretCheckOut: what a check-out answer means, for every shape the backend sends', () => {
+  const session = makeSession({ checkOutAt: '2026-12-09T10:00:00.000Z' })
+
+  test('an ordinary answer (voided: false) is a closed session', () => {
+    expect(interpretCheckOut({ ...session, voided: false })).toEqual({ kind: 'closed', session: { ...session, voided: false } })
+  })
+
+  test('a session the system closed because it was forgotten is reported as such', () => {
+    expect(interpretCheckOut({ ...session, autoClosed: true, voided: false }).kind).toBe('autoClosed')
+  })
+
+  test("an EMPLOYEE's voided answer carries the session, voidedAt and voidReason: none of it is exposed, the check-out is not a completed one", () => {
+    const answer = { ...session, voided: true, voidedAt: '2026-12-09T10:00:00.000Z', voidReason: 'ACCIDENTAL_CHECK_OUT' }
+    expect(interpretCheckOut(answer)).toEqual({ kind: 'voided' })
+  })
+
+  test("a MANAGER's voided answer is exactly { voided: true }: no session fields are read or needed", () => {
+    expect(interpretCheckOut({ voided: true })).toEqual({ kind: 'voided' })
+  })
+
+  test('voided is checked before anything else, even when the session says autoClosed', () => {
+    expect(interpretCheckOut({ ...session, autoClosed: true, voided: true })).toEqual({ kind: 'voided' })
+  })
+
+  test('an answer without a session or a flag does not throw', () => {
+    expect(() => interpretCheckOut(undefined)).not.toThrow()
+    expect(() => interpretCheckOut({})).not.toThrow()
+    expect(interpretCheckOut({}).kind).toBe('closed')
   })
 })

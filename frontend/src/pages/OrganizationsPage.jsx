@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { Building2, Eye, MoreHorizontal, Pencil, Plus, Power, X } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
-import { ActiveBadge } from '@/components/common/Badges'
+import { ActiveBadge, SetupBadge } from '@/components/common/Badges'
 import { DataTable } from '@/components/common/DataTable'
 import { PageHeader } from '@/components/common/PageHeader'
 import { Pagination } from '@/components/common/Pagination'
@@ -20,7 +20,7 @@ import { useListParams } from '@/hooks/useListParams'
 import { showsQueryError } from '@/utils/errors'
 import { formatDate, formatNumber } from '@/utils/format'
 
-const FILTERS = ['q', 'status']
+const FILTERS = ['q', 'status', 'setup']
 
 /** Organizations (GET/POST/PATCH /api/organizations): SUPER_ADMIN only. The route is guarded in App.jsx; the backend refuses anybody else. */
 export default function OrganizationsPage() {
@@ -39,6 +39,7 @@ export default function OrganizationsPage() {
     limit,
     search: filters.q,
     isActive: filters.status === 'active' ? true : filters.status === 'inactive' ? false : undefined,
+    setupComplete: filters.setup === 'complete' ? true : filters.setup === 'pending' ? false : undefined,
   })
 
   const [formState, setFormState] = useState({ open: false, organization: null })
@@ -62,6 +63,7 @@ export default function OrganizationsPage() {
       ),
     },
     { id: 'status', header: t('common.status'), cell: (o) => <ActiveBadge active={o.isActive} /> },
+    { id: 'setup', header: t('organizations.setupState'), cell: (o) => <SetupBadge complete={o.setupComplete} /> },
     { id: 'created', header: t('common.created'), cell: (o) => <span className="whitespace-nowrap text-muted-foreground">{formatDate(o.createdAt, lang)}</span> },
     {
       id: 'actions',
@@ -141,7 +143,7 @@ export default function OrganizationsPage() {
         }
       />
 
-      <div className="grid gap-3 rounded-xl border bg-card p-4 shadow-card sm:grid-cols-2 lg:grid-cols-[minmax(0,2fr)_minmax(0,1fr)_auto]">
+      <div className="grid gap-3 rounded-xl border bg-card p-4 shadow-card sm:grid-cols-2 lg:grid-cols-[minmax(0,2fr)_repeat(2,minmax(0,1fr))_auto]">
         <SearchInput value={search} onChange={setSearch} placeholder={t('organizations.searchPlaceholder')} className="sm:col-span-2 lg:col-span-1" />
         <SimpleSelect
           value={filters.status}
@@ -152,6 +154,16 @@ export default function OrganizationsPage() {
           ]}
           emptyLabel={t('users.allStatuses')}
           aria-label={t('common.status')}
+        />
+        <SimpleSelect
+          value={filters.setup}
+          onChange={(setup) => set({ setup })}
+          options={[
+            { value: 'complete', label: t('organizations.setupComplete') },
+            { value: 'pending', label: t('organizations.setupPending') },
+          ]}
+          emptyLabel={t('organizations.allSetupStates')}
+          aria-label={t('organizations.setupState')}
         />
         {hasFilters && (
           <Button

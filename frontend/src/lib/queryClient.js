@@ -28,11 +28,11 @@ export const qk = {
     detail: (id) => ['users', 'detail', id],
     count: (params) => ['users', 'count', params],
   },
-  // The tree is keyed by the Organization it was asked for (a SUPER_ADMIN reads several; everybody else always gets their own),
-  // so the data of one Organization can never be served for another.
+  // The tree is always the caller's own (their Organization, their subtree, their unit), and the cache is cleared on every sign-in and sign-out, so one user's
+  // tree is never served to another.
   orgUnits: {
     all: ['org-units'],
-    tree: (organizationId) => ['org-units', 'tree', organizationId ?? 'own'],
+    tree: () => ['org-units', 'tree'],
     detail: (id) => ['org-units', 'detail', id],
     managers: (id, params) => ['org-units', 'managers', id, params],
   },
@@ -57,5 +57,21 @@ export const qk = {
     teamAll: (params) => ['attendance', 'team-all', params],
     dayCount: (day) => ['attendance', 'day-count', day],
     current: ['attendance', 'current'],
+  },
+  // Subscriptions and modules. Keys nest so that a mutation invalidates by PREFIX exactly what it changed: `organization(id)` is everything cached about one organization
+  // (its subscription, modules, histories, exceptions), `organizations` is that for all of them (a plan or the catalog changed: which organizations are affected is the
+  // backend's business), `plans` is every plan list.
+  subscriptions: {
+    catalog: ['subscriptions', 'catalog'],
+    plans: ['subscriptions', 'plans'],
+    planList: (params) => ['subscriptions', 'plans', params],
+    organizations: ['subscriptions', 'organizations'],
+    organization: (organizationId) => ['subscriptions', 'organizations', organizationId],
+    organizationView: (organizationId) => ['subscriptions', 'organizations', organizationId, 'view'],
+    organizationModules: (organizationId) => ['subscriptions', 'organizations', organizationId, 'modules'],
+    subscriptionHistory: (organizationId, params) => ['subscriptions', 'organizations', organizationId, 'history', params],
+    moduleHistory: (organizationId, code, params) => ['subscriptions', 'organizations', organizationId, 'module-history', code, params],
+    exceptions: (organizationId, code, params) => ['subscriptions', 'organizations', organizationId, 'exceptions', code, params],
+    own: ['subscriptions', 'own'],
   },
 }

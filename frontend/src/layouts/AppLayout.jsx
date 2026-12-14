@@ -2,7 +2,9 @@ import { useEffect, useState } from 'react'
 import { Outlet, useLocation, useMatches } from 'react-router-dom'
 import { useTranslation } from 'react-i18next'
 import { Sheet, SheetContent, SheetDescription, SheetTitle } from '@/components/ui/sheet'
+import { useAuth } from '@/contexts/AuthContext'
 import { cn } from '@/lib/utils'
+import { titleKeyFor } from './navigation'
 import { SidebarContent } from './Sidebar'
 import { Topbar } from './Topbar'
 
@@ -19,9 +21,10 @@ function readCollapsed() {
 /** Keeps the browser tab title in step with the current page and language. */
 function DocumentTitle() {
   const { t } = useTranslation()
+  const { user } = useAuth()
   const matches = useMatches()
   const current = [...matches].reverse().find((match) => match.handle?.titleKey)
-  const title = current ? `${t(current.handle.titleKey)} · ${t('app.name')}` : t('app.name')
+  const title = current ? `${t(titleKeyFor(current.handle, user?.role))} · ${t('app.name')}` : t('app.name')
   useEffect(() => {
     document.title = title
   }, [title])

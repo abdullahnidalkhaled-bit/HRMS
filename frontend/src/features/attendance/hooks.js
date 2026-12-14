@@ -3,11 +3,12 @@ import { qk } from '@/lib/queryClient'
 import * as attendanceService from '@/services/attendance.service'
 import { fetchAllPages } from '@/utils/paging'
 
-export function useMyAttendance(params) {
+export function useMyAttendance(params, options) {
   return useQuery({
     queryKey: qk.attendance.mine(params),
     queryFn: () => attendanceService.listMine(params),
     placeholderData: keepPreviousData,
+    ...options,
   })
 }
 
