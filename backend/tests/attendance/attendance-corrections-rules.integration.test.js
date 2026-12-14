@@ -45,13 +45,19 @@ describe("attendance correction: the rules", () => {
   const withoutCorrectionColumns = (row) => Object.fromEntries(Object.entries(row).filter(([key]) => !CHANGED_BY_A_CORRECTION.includes(key)));
 
   // A session the way an accidental check-out leaves it: closed three seconds after the check-in and VOIDED by that closing (the owner role may do exactly that to an open session).
-  async function seedVoided(user, hoursAgo) {
-    const session = await h.seedSession(user, { checkedInHoursAgo: hoursAgo });
+  async function seedVoided(user, hoursAgo, now) {
+    const session = await h.seedSession(user, { checkedInHoursAgo: hoursAgo, now });
     await h.exec(`UPDATE "Attendance" SET "checkOutAt" = "checkInAt" + interval '3 seconds', "voidedAt" = "checkInAt" + interval '3 seconds', "voidReason" = 'ACCIDENTAL_CHECK_OUT' WHERE "id" = $1`, session.id);
     return fresh(session);
   }
 
   const reasoned = (session, hours, reason = "A reasoned correction") => ({ checkOutAt: at(session, hours), reason });
+  // Noon UTC of yesterday: sessions seeded "N hours before" it have the same work dates whenever the suite runs. Counting back from the CURRENT time is not safe for sessions of one
+  // user that are less than 24 hours apart: between 04:00 and 08:00 UTC, 100 and 80 hours ago are the same day, and the database allows one counted session per user and day.
+  const noonYesterday = () => {
+    const today = new Date();
+    return Date.UTC(today.getUTCFullYear(), today.getUTCMonth(), today.getUTCDate() - 1, 12);
+  };
 
   // ================================================================ who may correct ============================================================================
   describe("who may correct", () => {
@@ -166,9 +172,10 @@ describe("attendance correction: the rules", () => {
     });
 
     test("a VOIDED session is not a session: a correction may run past its check-in; the next one that counts is what bounds it", async () => {
-      const first = await h.seedSession(w.employee, { checkedInHoursAgo: 100, workedHours: 2 });
-      const voided = await seedVoided(w.employee, 80);
-      const next = await h.seedSession(w.employee, { checkedInHoursAgo: 50, workedHours: 2 });
+      const noon = noonYesterday();
+      const first = await h.seedSession(w.employee, { checkedInHoursAgo: 100, workedHours: 2, now: noon });
+      const voided = await seedVoided(w.employee, 80, noon);
+      const next = await h.seedSession(w.employee, { checkedInHoursAgo: 50, workedHours: 2, now: noon });
       assert.equal((await correct(w.admin, first, { checkOutAt: atMs(voided, 60_000), reason: "Past the voided session" })).status, 200);
       assert.equal((await fresh(first)).checkOutAt.getTime(), voided.checkInAt.getTime() + 60_000);
       const tooFar = await correct(w.admin, first, { checkOutAt: atMs(next, 1), reason: "Into the next real session" });
