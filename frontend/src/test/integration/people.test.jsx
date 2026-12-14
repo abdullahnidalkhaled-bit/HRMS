@@ -415,6 +415,19 @@ describe('the histories', () => {
     expect(await within(first).findByText('Not available')).toBeInTheDocument()
   })
 
+  test('an EMPLOYEE reading their own history does not ask for the administrator who made the change (a request the backend always refuses): it says "Not available"', async () => {
+    const api = stubShell(createFakeApi())
+    api.get('/org-units/tree', () => [{ id: 'unit-sales', name: 'Sales', parentId: null, children: [] }])
+    api.get('/users/:id', ({ params }) => (params.id === 'user-me' ? makeUser({ id: 'user-me', name: 'Eve Employee', role: 'EMPLOYEE', orgUnitId: 'unit-sales' }) : fail(403, 'FORBIDDEN', 'You do not have permission')))
+    api.get('/users/:id/transfers', () => pageOf([row({ userId: 'user-me', actorId: 'adm-1' })]))
+    renderApp({ route: '/users/user-me', session: { role: 'EMPLOYEE', orgUnitId: 'unit-sales' }, api })
+
+    const first = (await screen.findAllByText('Team restructure'))[0].closest('tr')
+    expect(await within(first).findByText('Not available')).toBeInTheDocument()
+    expect(api.callsTo('GET', '/users/adm-1')).toHaveLength(0) // nobody was asked about the actor
+    expect(api.calls.filter((c) => c.method === 'GET' && c.path.startsWith('/users/') && !c.path.endsWith('/transfers') && c.path !== '/users/user-me')).toEqual([])
+  })
+
   test('an employee with no recorded transfers sees an honest empty state', async () => {
     const api = peopleApi()
     api.get('/users/:id', () => employee)

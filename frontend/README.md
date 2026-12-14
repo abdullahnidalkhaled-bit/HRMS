@@ -117,7 +117,7 @@ Form + Zod, Recharts, i18next; Vitest + Testing Library + jsdom for tests. Fonts
 - **Attendance.** Check-in belongs to MANAGER and EMPLOYEE only. One session is recorded per work date: once today's is closed the card says so
   instead of offering a check-in that would be refused. A session shows the unit it was **recorded in**, "Not recorded" when it has none, and never
   the employee's current unit. Times are in the session's own zone; the work date is the stored calendar day.
-- **A voided check-out is not a check-out.** A check-out right after the check-in is voided by the backend. The UI reads `voided` first, shows no success, says so with the approved wording and that one retry is allowed, and re-reads
+- **A voided check-out is not a check-out.** A check-out right after the check-in is voided by the backend. The UI reads `voided` first, shows no success, says so with the approved wording (the session was voided; one retry check-in is possible), and re-reads
   the attendance state. A manager's answer is `{ voided: true }` with no session fields. The `includeVoided` option is deliberately not used.
 - **Server state** is only in TanStack Query; filters, page and sort live in the URL so views are shareable and the back button
   works. Mutations invalidate exactly the keys they affect (`lib/queryClient.js`).

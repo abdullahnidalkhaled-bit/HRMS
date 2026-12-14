@@ -96,7 +96,7 @@ export function Topbar({ onOpenMenu }) {
                 navigate('/login', { replace: true })
               }}
             >
-              <LogOut className="size-4" aria-hidden="true" />
+              <LogOut className="rtl-flip size-4" aria-hidden="true" />
               {t('auth.signOut')}
             </DropdownMenuItem>
           </DropdownMenuContent>

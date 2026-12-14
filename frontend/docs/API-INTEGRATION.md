@@ -233,7 +233,7 @@ A MANAGER receives their own sessions plus the sessions of **employees recorded 
 | MANAGER, voided | exactly `{ voided: true }`: **no session fields** |
 
 `features/attendance/utils.js › interpretCheckOut` reads `voided` **first**, so a shape without session fields cannot break the caller. A voided answer is never shown as a success: the card shows a warning, then a notice (dismissible) with the approved text,
-*"The checkout was cancelled because it occurred shortly after check-in. Your work session is still available."* (Arabic equivalent in `attendance.voided.message`) and a line saying that the short session is not counted and one retry is allowed; the attendance state is then re-read.
+*"Your checkout was cancelled because it occurred shortly after check-in. Your attendance session was voided. You can check in again once."* (the approved Arabic text is `attendance.voided.message` in `ar.json`). That one sentence carries the retry rule, which is the backend's: only the first accidental session of a work date is voided, and one retry check-in follows; a second short session is an ordinary closed one. The session is never described as still open or available. The attendance state is then re-read.
 The backend's `includeVoided` list parameter exists; **the application deliberately does not use it** (an owner decision, deferred).
 
 ## How the UI derives what the backend does not provide
@@ -309,6 +309,10 @@ The decisions behind it are in [`IMPLEMENTATION-REPORT.md`](IMPLEMENTATION-REPOR
 5. **Login cannot tell "your Organization was deactivated" from a wrong password**, and a live session of such an Organization is a plain 401: the UI says "your session has ended".
 6. **Deactivated units cannot be listed**, so an account or a session that points at one shows "Inactive or unavailable unit".
 7. **History rows carry only `actorId`**, no actor object.
-8. **`GET /subscription` (the ADMIN view) lists every catalog module, withdrawn ones included, without a `catalogActive` flag**: a withdrawn module is indistinguishable from one that is merely not in the plan.
+8. **`GET /subscription` (the ADMIN view) lists every catalog module, withdrawn ones included, without a `catalogActive` flag.** Verified against the real backend: while ATTENDANCE was withdrawn from the catalog the ADMIN's row was exactly
+   `{ code, name, entitled: false, enabled: true, effective: false }`, the same as after a revoked exception or for a module that is not in the plan, whereas the SUPER_ADMIN's row (`GET /organizations/:id/modules`) said `catalogActive: false`.
+   The ADMIN view therefore shows the three verdicts as sent (Entitled / Activated / Available) and never names a cause: it does not say "withdrawn", "not offered" or "inactive" for an ADMIN, because it cannot know.
 9. **`includeVoided` is not used** (owner decision): voided sessions are not visible anywhere in the UI, so an administrator cannot see that an employee's check-out was voided.
 10. **Recovering an Organization whose administrators are unavailable** (ADMIN recovery) is deferred by the owner and is not implemented here.
+11. **Nothing serializes the first unit of an Organization.** Observed against the real backend: two sessions creating the first unit at the same moment with different names both get 201 and the Organization ends with two root units (the same name gives 201 and `409 DUPLICATE_NAME`).
+    The UI neither prevents nor assumes anything: after a `DUPLICATE_NAME` the setup form re-reads `GET /auth/me` and leaves `/setup` only when the backend says `setupComplete` (a second tab of the same browser is released by the shared session).

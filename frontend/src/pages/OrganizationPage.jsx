@@ -122,7 +122,7 @@ function UnitManagers({ unitId, canAssign, onAssign }) {
   )
 }
 
-function UnitDetails({ unitId, node, canManage, canMembers, canManagers, canAssign, onSelect, onEdit, onAddChild, onDeactivate, onAssign }) {
+function UnitDetails({ unitId, node, canManage, canMembers, canManagers, canAssign, canSelect, onSelect, onEdit, onAddChild, onDeactivate, onAssign }) {
   const { t } = useTranslation()
   const { lang } = useLocale()
   const unit = useOrgUnit(unitId)
@@ -153,9 +153,14 @@ function UnitDetails({ unitId, node, canManage, canMembers, canManagers, canAssi
             {data.parent ? (
               <>
                 {t('organization.partOf')}{' '}
-                <button type="button" onClick={() => onSelect(data.parent.id)} className="font-medium text-brand hover:underline">
-                  {data.parent.name}
-                </button>
+                {/* a MANAGER's or EMPLOYEE's parent lies outside the tree they may open: its name is shown, but it is not offered as a link that goes nowhere */}
+                {canSelect(data.parent.id) ? (
+                  <button type="button" onClick={() => onSelect(data.parent.id)} className="font-medium text-brand hover:underline">
+                    {data.parent.name}
+                  </button>
+                ) : (
+                  <span className="font-medium text-foreground">{data.parent.name}</span>
+                )}
               </>
             ) : (
               t('organization.topLevelUnit')
@@ -355,6 +360,7 @@ export default function OrganizationPage() {
                 canMembers={can('orgUnits:members')}
                 canManagers={can('orgUnits:managers')}
                 canAssign={can('managers:assign')}
+                canSelect={(id) => flat.some((u) => u.id === id)}
                 onSelect={select}
                 onEdit={(unit) => setForm({ open: true, unit, parentId: '' })}
                 onAddChild={(unit) => setForm({ open: true, unit: null, parentId: unit.id })}

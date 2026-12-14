@@ -158,10 +158,7 @@ export function AttendanceStatusCard({ className, stacked = false }) {
       {voidedNotice && (
         <Alert variant="warning" title={t('attendance.voided.title')} className="mb-4">
           <div className="flex items-start justify-between gap-3">
-            <div className="space-y-1">
-              <p>{t('attendance.voided.message')}</p>
-              <p className="text-muted-foreground">{t('attendance.voided.retry')}</p>
-            </div>
+            <p>{t('attendance.voided.message')}</p>
             <Button type="button" variant="ghost" size="icon" className="-my-1 shrink-0" onClick={() => setVoidedNotice(false)} aria-label={t('attendance.voided.dismiss')}>
               <X className="size-4" aria-hidden="true" />
             </Button>

@@ -98,7 +98,7 @@ export function OrganizationModulesTable({ organization, subscription }) {
                 <TableCell className="space-y-1 px-4 py-3">
                   <ExceptionBadge granted={granted} />
                   {granted && (
-                    <div className="max-w-56 space-y-0.5 text-xs text-muted-foreground">
+                    <div className="max-w-56 space-y-0.5 whitespace-normal text-xs text-muted-foreground">
                       <p className="break-words">{module.activeException.reason}</p>
                       <p>
                         {t('subscriptions.modules.exceptionBy', {
@@ -117,7 +117,7 @@ export function OrganizationModulesTable({ organization, subscription }) {
                   {enabled && module.activatedAt && (
                     <p className="text-xs text-muted-foreground">{t('subscriptions.modules.activatedSince', { date: formatDateTime(module.activatedAt, lang) })}</p>
                   )}
-                  {!entitled && !enabled && <p className="max-w-48 text-xs text-muted-foreground">{t('subscriptions.modules.needsEntitlement')}</p>}
+                  {!entitled && !enabled && <p className="max-w-48 whitespace-normal text-xs text-muted-foreground">{t('subscriptions.modules.needsEntitlement')}</p>}
                 </TableCell>
                 <TableCell className="px-4 py-3">
                   <AvailableBadge effective={module.effective} />

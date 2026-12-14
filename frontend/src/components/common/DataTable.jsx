@@ -2,6 +2,11 @@ import { Skeleton } from '@/components/ui/skeleton'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import { cn } from '@/lib/utils'
 
+// The actions column stays at the END of the row while the table scrolls sideways (a tablet's card is narrower than a wide table), so a row's menu is always reachable.
+// A pinned cell needs an opaque background of its own: the colour of the row, which on hover and in the header is the card tinted by `muted` at 50%.
+const PINNED_HEAD = 'sticky end-0 border-s bg-[color-mix(in_srgb,var(--card),var(--muted)_50%)]'
+const PINNED_CELL = 'sticky end-0 border-s bg-card group-hover:bg-[color-mix(in_srgb,var(--card),var(--muted)_50%)]'
+
 /**
  * Responsive data table.
  *  - from the `md` breakpoint: a real <table>;
@@ -31,7 +36,7 @@ export function DataTable({ columns, rows = [], getRowKey, loading = false, skel
           <TableHeader>
             <TableRow className="bg-muted/50 hover:bg-muted/50">
               {columns.map((column) => (
-                <TableHead key={column.id} className={cn('h-11 px-4 text-xs font-semibold uppercase tracking-wide text-muted-foreground rtl:tracking-normal', column.headerClassName)}>
+                <TableHead key={column.id} className={cn('h-11 px-4 text-xs font-semibold uppercase tracking-wide text-muted-foreground rtl:tracking-normal', column === actionsColumn && PINNED_HEAD, column.headerClassName)}>
                   {column.header}
                 </TableHead>
               ))}
@@ -51,7 +56,7 @@ export function DataTable({ columns, rows = [], getRowKey, loading = false, skel
               : rows.map((row, index) => (
                   <TableRow key={getRowKey(row)} className="group">
                     {columns.map((column) => (
-                      <TableCell key={column.id} className={cn('px-4 py-3', column.className)}>
+                      <TableCell key={column.id} className={cn('px-4 py-3', column === actionsColumn && PINNED_CELL, column.className)}>
                         {column.cell(row, index)}
                       </TableCell>
                     ))}

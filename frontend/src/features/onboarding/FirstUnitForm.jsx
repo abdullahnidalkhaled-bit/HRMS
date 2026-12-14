@@ -80,8 +80,12 @@ export function FirstUnitForm() {
           confirmation.mutate()
         },
         onError: (error) => {
-          if (error.code === 'DUPLICATE_NAME') setError('name', { message: 'validation.unitNameTaken' })
-          else if (!applyServerFieldErrors(error, setError, ['name'])) setServerError(getErrorMessage(error))
+          if (error.code === 'DUPLICATE_NAME') {
+            setError('name', { message: 'validation.unitNameTaken' })
+            // An organization in setup has no unit, so a sibling with this name means another session created the first unit meanwhile (this tab never heard of it):
+            // ask the backend whether the setup is complete. The gate opens only if it says so.
+            confirmation.mutate()
+          } else if (!applyServerFieldErrors(error, setError, ['name'])) setServerError(getErrorMessage(error))
         },
       },
     )

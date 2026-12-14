@@ -227,7 +227,7 @@ describe('creating the first unit', () => {
     expect(api.callsTo('POST', '/org-units')).toHaveLength(1)
   })
 
-  test('a name that is taken (409 DUPLICATE_NAME) is said on the field, nothing is re-read, and another name can be tried', async () => {
+  test('a name that is taken (409 DUPLICATE_NAME) is said on the field and the session is re-read once; while the backend still says pending, another name can be tried', async () => {
     const { api } = setupBackend()
     let first = true
     api.post('/org-units', ({ body }) => {
@@ -248,13 +248,54 @@ describe('creating the first unit', () => {
     expect(await screen.findByText('A unit with this name already exists at this level.')).toBeInTheDocument()
     expect(field).toHaveAttribute('aria-invalid', 'true')
     expect(pathOf(router)).toBe('/setup')
-    expect(api.callsTo('GET', '/auth/me')).toHaveLength(1)
+    await waitFor(() => expect(api.callsTo('GET', '/auth/me')).toHaveLength(2)) // the start of the app + the one re-read the conflict triggers: the backend answers "still pending"
+    expect(sessionStore.get().user.organization).toEqual({ setupComplete: false })
+    expect(screen.getByLabelText(/name of the first unit/i)).toBeInTheDocument() // nothing was released and the field is still there
 
     await user.clear(field)
     await user.type(field, 'HQ')
     await user.click(screen.getByRole('button', { name: 'Create first unit' }))
     expect(await dashboardHeading('ada')).toBeInTheDocument()
     expect(api.callsTo('POST', '/org-units').map((call) => call.body)).toEqual([{ name: 'Head Office' }, { name: 'HQ' }])
+  })
+
+  test('the first unit was created by ANOTHER session meanwhile (409 DUPLICATE_NAME here): the re-read says setupComplete and this tab is taken into the application, with no second unit', async () => {
+    const { api, state } = setupBackend()
+    api.post('/org-units', () => {
+      state.complete = true // the other session's unit exists now; this tab never heard of it
+      return fail(409, 'DUPLICATE_NAME', 'A unit with this name already exists')
+    })
+    const { router } = renderApp({ route: '/', session: PENDING, api })
+    await setupHeading()
+
+    await createFirstUnit(userEvent.setup(), 'Head Office')
+
+    expect(await dashboardHeading('ada')).toBeInTheDocument()
+    expect(pathOf(router)).toBe('/')
+    expect(sessionStore.get().user.organization).toEqual({ setupComplete: true }) // because the backend said so
+    expect(api.callsTo('POST', '/org-units')).toHaveLength(1) // nothing was created twice
+    expect(api.callsTo('GET', '/auth/me')).toHaveLength(2)
+    expect(indexOfCall(api, 'GET /users')).toBeGreaterThan(indexOfCall(api, 'GET /auth/me', 1)) // the first ordinary request comes after the re-read
+  })
+
+  test('the re-read after a taken name fails: the name is still said on the field and nothing is released or assumed', async () => {
+    const { api } = setupBackend()
+    api.post('/org-units', () => fail(409, 'DUPLICATE_NAME', 'A unit with this name already exists'))
+    let reads = 0
+    api.get('/auth/me', () => {
+      reads += 1
+      return reads === 1 ? meOf(false) : fail(500, 'INTERNAL_ERROR', 'boom')
+    })
+    const { router } = renderApp({ route: '/', session: PENDING, api })
+    await setupHeading()
+
+    await createFirstUnit(userEvent.setup(), 'Head Office')
+
+    expect(await screen.findByText('A unit with this name already exists at this level.')).toBeInTheDocument()
+    await waitFor(() => expect(api.callsTo('GET', '/auth/me')).toHaveLength(2))
+    expect(pathOf(router)).toBe('/setup')
+    expect(sessionStore.get().user.organization).toEqual({ setupComplete: false })
+    expect(screen.getByLabelText(/name of the first unit/i)).toBeInTheDocument()
   })
 
   test('in Arabic a taken name is said in Arabic on the field', async () => {

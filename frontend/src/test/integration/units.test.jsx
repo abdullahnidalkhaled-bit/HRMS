@@ -223,6 +223,30 @@ describe('managers of a unit', () => {
   })
 })
 
+describe('the parent of a unit', () => {
+  test('an EMPLOYEE\'s parent lies outside their tree: it is named, but it is not offered as a link that goes nowhere', async () => {
+    const api = stubShell(createFakeApi())
+    api.get('/org-units/tree', () => [{ id: 'unit-sales', name: 'Sales', parentId: 'unit-hq', children: [] }])
+    api.get('/org-units/:id', () => salesDetail({ children: 0, users: 7 }))
+    renderApp({ route: '/organization', session: { role: 'EMPLOYEE', orgUnitId: 'unit-sales' }, api })
+
+    const line = (await screen.findByText(/^part of/i)).closest('p')
+    expect(within(line).getByText('Head Office')).toBeInTheDocument()
+    expect(within(line).queryByRole('button', { name: 'Head Office' })).not.toBeInTheDocument()
+  })
+
+  test('for an ADMIN, whose tree contains the parent, it is a link that opens it (the control of the test above)', async () => {
+    const api = structureApi()
+    renderApp({ route: '/organization', session: ADMIN, api })
+    const user = userEvent.setup()
+    await openUnit(user, 'Sales')
+
+    const line = (await screen.findByText(/^part of/i)).closest('p')
+    await user.click(within(line).getByRole('button', { name: 'Head Office' }))
+    expect(await screen.findByRole('heading', { level: 2, name: 'Head Office' })).toBeInTheDocument()
+  })
+})
+
 describe('units that are not in the visible structure are never given a made-up name', () => {
   test('an inactive former employee whose unit was deactivated is shown against an "inactive or unavailable unit", not another unit', async () => {
     const api = stubShell(createFakeApi())

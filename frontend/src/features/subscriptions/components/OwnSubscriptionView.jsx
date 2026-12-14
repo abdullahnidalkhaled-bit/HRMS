@@ -1,12 +1,28 @@
 import { useTranslation } from 'react-i18next'
 import { EmptyState } from '@/components/common/States'
 import { Alert } from '@/components/ui/alert'
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
+import { DataTable } from '@/components/common/DataTable'
 import { useLocale } from '@/contexts/LocaleContext'
 import { ActivatedBadge, AvailableBadge, EntitledBadge, SubscriptionStatusBadge } from '@/features/subscriptions/components/SubscriptionBadges'
 import { formatDateTime } from '@/utils/format'
 
-const COLUMNS = ['subscriptions.modules.module', 'subscriptions.modules.entitled', 'subscriptions.modules.activated', 'subscriptions.modules.available']
+// A phone gets one card per module (DataTable): the three verdicts do not fit side by side in a 360px table.
+const moduleColumns = (t) => [
+  {
+    id: 'module',
+    header: t('subscriptions.modules.module'),
+    mobile: 'title',
+    cell: (module) => (
+      <>
+        <div className="font-medium">{module.name}</div>
+        <div className="ltr-isolate text-xs text-muted-foreground">{module.code}</div>
+      </>
+    ),
+  },
+  { id: 'entitled', header: t('subscriptions.modules.entitled'), cell: (module) => <EntitledBadge entitled={module.entitled} /> },
+  { id: 'activated', header: t('subscriptions.modules.activated'), cell: (module) => <ActivatedBadge enabled={module.enabled} /> },
+  { id: 'available', header: t('subscriptions.modules.available'), cell: (module) => <AvailableBadge effective={module.effective} /> },
+]
 
 function Fact({ label, children }) {
   return (
@@ -56,39 +72,7 @@ export function OwnSubscriptionView({ subscription }) {
             <EmptyState compact title={t('subscriptions.own.noModules')} />
           </div>
         ) : (
-          <div className="overflow-hidden rounded-xl border bg-card shadow-card">
-            <Table>
-              <caption className="sr-only">{t('subscriptions.own.modules')}</caption>
-              <TableHeader>
-                <TableRow className="bg-muted/50 hover:bg-muted/50">
-                  {COLUMNS.map((column) => (
-                    <TableHead key={column} className="h-11 px-4 text-xs font-semibold uppercase tracking-wide text-muted-foreground rtl:tracking-normal">
-                      {t(column)}
-                    </TableHead>
-                  ))}
-                </TableRow>
-              </TableHeader>
-              <TableBody>
-                {modules.map((module) => (
-                  <TableRow key={module.code}>
-                    <TableCell className="px-4 py-3">
-                      <div className="font-medium">{module.name}</div>
-                      <div className="ltr-isolate text-xs text-muted-foreground">{module.code}</div>
-                    </TableCell>
-                    <TableCell className="px-4 py-3">
-                      <EntitledBadge entitled={module.entitled} />
-                    </TableCell>
-                    <TableCell className="px-4 py-3">
-                      <ActivatedBadge enabled={module.enabled} />
-                    </TableCell>
-                    <TableCell className="px-4 py-3">
-                      <AvailableBadge effective={module.effective} />
-                    </TableCell>
-                  </TableRow>
-                ))}
-              </TableBody>
-            </Table>
-          </div>
+          <DataTable columns={moduleColumns(t)} rows={modules} getRowKey={(module) => module.code} caption={t('subscriptions.own.modules')} />
         )}
       </section>
     </div>

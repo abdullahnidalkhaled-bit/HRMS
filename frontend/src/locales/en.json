@@ -410,8 +410,7 @@
     "oneSessionPerDay": "One session is recorded per day. You can check in again tomorrow.",
     "voided": {
       "title": "Check-out cancelled",
-      "message": "The checkout was cancelled because it occurred shortly after check-in. Your work session is still available.",
-      "retry": "That short session is not counted. You can check in again now; one retry is allowed per work day.",
+      "message": "Your checkout was cancelled because it occurred shortly after check-in. Your attendance session was voided. You can check in again once.",
       "dismiss": "Dismiss"
     },
     "moduleUnavailable": {

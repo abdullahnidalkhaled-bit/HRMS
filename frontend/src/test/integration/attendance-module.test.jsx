@@ -14,7 +14,9 @@ const MANAGER = { role: 'MANAGER', orgUnitId: 'unit-sales' }
 const ADMIN = { role: 'ADMIN', orgUnitId: null }
 const SUPER = { role: 'SUPER_ADMIN', orgUnitId: null }
 
-const VOIDED_MESSAGE = 'The checkout was cancelled because it occurred shortly after check-in. Your work session is still available.'
+// The owner's approved wording, written out on purpose: the tests must fail if a locale edit changes it, not follow the edit.
+const VOIDED_MESSAGE = 'Your checkout was cancelled because it occurred shortly after check-in. Your attendance session was voided. You can check in again once.'
+const VOIDED_MESSAGE_AR = 'تم إلغاء تسجيل الخروج لأن العملية حدثت بعد وقت قصير من تسجيل الدخول. تم إلغاء جلسة الحضور، ويمكنك تسجيل الدخول مجدداً مرة واحدة.'
 const attendanceCalls = (api) => api.calls.filter((call) => call.path.startsWith('/attendance'))
 
 afterEach(async () => {
@@ -57,10 +59,13 @@ describe('a voided check-out is not a check-out', () => {
     const user = userEvent.setup()
     await checkInThenOut(user)
 
-    // the card says it, in the owner's words, and says what is true now
+    // the card says it, in the owner's words: the session was voided and exactly one retry is left
     expect(await within(card()).findByText(VOIDED_MESSAGE)).toBeInTheDocument()
-    expect(within(card()).getByText(/you can check in again now; one retry is allowed per work day/i)).toBeInTheDocument()
     await waitFor(() => expect(screen.getAllByText(VOIDED_MESSAGE)).toHaveLength(2)) // the notice on the card AND a warning toast
+
+    // the session is never presented as still open or available, and the retry rule is said once (inside the approved sentence), not twice
+    expect(screen.queryByText(/still available|work session is/i)).not.toBeInTheDocument()
+    expect(screen.queryByText(/one retry is allowed/i)).not.toBeInTheDocument()
 
     // never a success, never "recorded today", never the voided session's own data
     expect(screen.queryByText('You are checked out.')).not.toBeInTheDocument()
@@ -136,9 +141,13 @@ describe('a voided check-out is not a check-out', () => {
     await user.click(await screen.findByRole('button', { name: ar.attendance.checkIn }))
     await user.click(await screen.findByRole('button', { name: ar.attendance.checkOut }))
     const region = await screen.findByRole('region', { name: ar.attendance.myStatus })
-    expect(await within(region).findByText(ar.attendance.voided.message)).toBeInTheDocument()
-    expect(within(region).getByText(ar.attendance.voided.retry)).toBeInTheDocument()
+    expect(await within(region).findByText(VOIDED_MESSAGE_AR)).toBeInTheDocument()
+    expect(ar.attendance.voided.message).toBe(VOIDED_MESSAGE_AR) // the locale file itself carries the approved text
+    expect(screen.queryByText(/لا تزال متاحة|جلسة عملك/)).not.toBeInTheDocument() // the old "still available" claim is gone
     expect(screen.queryByText(ar.attendance.checkedOutToast)).not.toBeInTheDocument()
+    // check-in is offered again, check-out is not: nothing is presented as an open session
+    expect(await within(region).findByRole('button', { name: ar.attendance.checkIn })).toBeInTheDocument()
+    expect(within(region).queryByRole('button', { name: ar.attendance.checkOut })).not.toBeInTheDocument()
   })
 })
 

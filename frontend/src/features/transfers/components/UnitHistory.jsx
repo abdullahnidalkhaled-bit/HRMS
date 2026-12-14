@@ -8,6 +8,7 @@ import { useAuth } from '@/contexts/AuthContext'
 import { useLocale } from '@/contexts/LocaleContext'
 import { useAssignmentHistory, useTransferHistory } from '@/features/transfers/hooks'
 import { useUser } from '@/features/users/hooks'
+import { usePermissions } from '@/hooks/usePermissions'
 import { showsQueryError } from '@/utils/errors'
 import { formatDateTime } from '@/utils/format'
 
@@ -19,7 +20,9 @@ import { formatDateTime } from '@/utils/format'
 export function ActorName({ actorId }) {
   const { t } = useTranslation()
   const { user: me } = useAuth()
-  const actor = useUser(actorId, { enabled: Boolean(actorId) && actorId !== me.id, retry: false })
+  const { can } = usePermissions()
+  // An EMPLOYEE may read only their own record: the administrator who made their transfer is a lookup the backend always refuses, so it is not made.
+  const actor = useUser(actorId, { enabled: Boolean(actorId) && actorId !== me.id && can('users:list'), retry: false })
 
   if (!actorId) return <span className="text-muted-foreground">{t('history.actorNotRecorded')}</span>
   if (actorId === me.id) return <>{t('common.you')}</>
