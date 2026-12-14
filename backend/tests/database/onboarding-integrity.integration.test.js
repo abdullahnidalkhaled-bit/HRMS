@@ -24,7 +24,7 @@ const KEEPS_ADMIN = /Organization \S+ must keep at least one active administrato
 describe("organization setup and the integrity rules behind it (database)", () => {
   before(() => h.start({ app: false }));
   after(() => h.stop());
-  beforeEach(() => h.exec(`TRUNCATE "AuditLog", "Attendance", "User", "OrgUnit", "Organization" CASCADE`));
+  beforeEach(() => h.truncateTables(`"AuditLog", "Attendance", "User", "OrgUnit", "Organization"`));
 
   const insertOrganization = (client, orgId, { pending = false, completedAt = null, active = true } = {}) =>
     client.$executeRawUnsafe(

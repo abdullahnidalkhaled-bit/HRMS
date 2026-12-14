@@ -20,7 +20,7 @@ describe("attendance snapshot integrity (database)", () => {
   });
   after(() => h.stop());
   beforeEach(async () => {
-    await h.exec(`TRUNCATE "AuditLog", "Attendance", "User", "OrgUnit", "Organization" CASCADE`);
+    await h.truncateTables(`"AuditLog", "Attendance", "User", "OrgUnit", "Organization"`);
     await h.exec(`UPDATE "SystemConfiguration" SET "businessTimeZone" = 'UTC'`);
   });
 

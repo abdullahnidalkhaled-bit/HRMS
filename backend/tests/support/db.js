@@ -234,7 +234,16 @@ function splitStatements(text) {
 // ONE transaction (so one connection, and all or nothing): pg_dump orders the functions before the tables that an SQL function refers to, which PostgreSQL accepts only
 // with check_function_bodies off for the transaction (what a restore of the dump does too).
 async function buildSchema(client) {
-  const statements = splitStatements(fs.readFileSync(SCHEMA_SQL, "utf8"));
+  const all = splitStatements(fs.readFileSync(SCHEMA_SQL, "utf8"));
+  // An extension lives in the DATABASE, not in the schema of this file: creating it is a change of a shared catalog (pg_extension) that the test files, which run in parallel,
+  // would race for ("duplicate key" on the first run against a database that lacks it). So it takes the same cross-process lock as the roles do.
+  const extensions = all.filter((statement) => /^CREATE EXTENSION\b/i.test(statement));
+  const statements = all.filter((statement) => !/^CREATE EXTENSION\b/i.test(statement));
+  if (extensions.length > 0) {
+    await exclusiveRoleWork(async (tx) => {
+      for (const statement of extensions) await tx.$executeRawUnsafe(statement);
+    }, client);
+  }
   await client.$transaction(
     async (tx) => {
       await tx.$executeRawUnsafe(`CREATE SCHEMA "${ctx.schema.replace(/"/g, '""')}"`);
@@ -535,9 +544,28 @@ async function environment() {
   return { ...admin, ...app, ...privileged, temporaryApplicationRole: Boolean(ctx.temporaryRole) };
 }
 
+// The trigger that refuses a TRUNCATE of "AuditLog" - for every role, the owner included (prisma/schema.sql, docs/AUDITLOG-APPLIED-CHANGES.sql).
+const AUDIT_TRUNCATE_TRIGGER = "AuditLog_no_truncate";
+
+// TRUNCATE for FIXTURES: empties tables of THIS test's disposable schema (the search_path is the test schema, never another one), the audit trail included - which a cascade from "User",
+// "OrgUnit" or "Organization" reaches as well. The trail cannot be truncated in production (the trigger above refuses it for everybody), so a fixture that must start from nothing switches
+// that ONE trigger off for its own transaction - the owner may, the application role never could - and turns it back on (ALWAYS, as the schema defines it) before the transaction ends.
+// A test that asserts the REFUSAL must not use this: it runs TRUNCATE directly, as the role under test.
+async function truncateTables(tableList, { restartIdentity = false, client = ctx.prisma } = {}) {
+  await client.$transaction(
+    async (tx) => {
+      const present = await tx.$queryRawUnsafe(`SELECT 1 FROM pg_trigger WHERE tgrelid = '"AuditLog"'::regclass AND tgname = $1`, AUDIT_TRUNCATE_TRIGGER);
+      if (present.length > 0) await tx.$executeRawUnsafe(`ALTER TABLE "AuditLog" DISABLE TRIGGER "${AUDIT_TRUNCATE_TRIGGER}"`);
+      await tx.$executeRawUnsafe(`TRUNCATE ${tableList} ${restartIdentity ? "RESTART IDENTITY " : ""}CASCADE`);
+      if (present.length > 0) await tx.$executeRawUnsafe(`ALTER TABLE "AuditLog" ENABLE ALWAYS TRIGGER "${AUDIT_TRUNCATE_TRIGGER}"`);
+    },
+    { timeout: 60_000, maxWait: 30_000 },
+  );
+}
+
 // Empties every table of this test's schema (never another schema: the connection's search_path is the test schema).
 async function reset() {
-  await ctx.prisma.$executeRawUnsafe('TRUNCATE "AuditLog", "PasswordResetToken", "Attendance", "User", "OrgUnit", "Organization" RESTART IDENTITY CASCADE');
+  await truncateTables('"AuditLog", "PasswordResetToken", "Attendance", "User", "OrgUnit", "Organization"', { restartIdentity: true });
   ctx.organizationId = undefined; // the Organization of the previous test is gone
   ctx.mainUnit = undefined;
 }
@@ -757,6 +785,8 @@ module.exports = {
   blockedBackends,
   environment,
   exclusiveRoleWork,
+  AUDIT_TRUNCATE_TRIGGER,
+  truncateTables,
   reset,
   sql,
   exec,

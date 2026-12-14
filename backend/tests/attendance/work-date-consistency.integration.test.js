@@ -253,12 +253,16 @@ describe("attendance: workDate and timeZoneSnapshot are consistent with the busi
       assert.equal(await count(userId), 1);
     });
 
-    test("the open-session rule is unchanged: a second OPEN session on another day is refused by its own index", async () => {
+    test("the open-session rule is unchanged: a second OPEN session on another day is refused (by its own index, and by the non-overlap rule: an open session runs to infinity)", async () => {
       const userId = await employee();
       await insert(userId, { checkIn: "2026-12-10 08:00:00", workDate: "2026-12-10", zone: "UTC" });
       const error = await h.failure(insert(userId, { checkIn: "2026-12-11 08:00:00", workDate: "2026-12-11", zone: "UTC" }));
-      assert.equal(error?.code, "23505");
-      assert.equal(error.key, '"userId"');
+      // Two rules refuse it and PostgreSQL reports the first one it meets: the unique index "Attendance_one_open_per_user" (23505) or the exclusion constraint
+      // "Attendance_no_overlap" (23P01). Either way nothing is stored, and the index is still there (asserted next), so the rule does not depend on the other.
+      assert.ok(["23505", "23P01"].includes(error?.code), `refused with ${error?.code}`);
+      const [{ n }] = await h.sql(`SELECT count(*)::int AS n FROM pg_indexes WHERE schemaname = current_schema() AND indexname = 'Attendance_one_open_per_user' AND indexdef LIKE '%WHERE ("checkOutAt" IS NULL)%'`);
+      assert.equal(n, 1, "the open-session index exists");
+      assert.equal((await h.sql(`SELECT count(*)::int AS n FROM "Attendance" WHERE "userId" = $1`, userId))[0].n, 1, "nothing was stored");
     });
   });
 

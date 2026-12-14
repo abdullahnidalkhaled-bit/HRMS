@@ -33,7 +33,7 @@ describe("subscription & module management (database)", () => {
   });
   after(() => h.stop());
   // truncating the Organizations cascades to every subscription / activation / exception row; the catalog (Module, SubscriptionPlan, PlanModule) stays
-  beforeEach(() => h.exec(`TRUNCATE "AuditLog", "Attendance", "User", "OrgUnit", "Organization" CASCADE`));
+  beforeEach(() => h.truncateTables(`"AuditLog", "Attendance", "User", "OrgUnit", "Organization"`));
 
   // ---- helpers ------------------------------------------------------------------------------------------------------------------------------
   async function makePlan(client, moduleIds, { isActive = true } = {}) {

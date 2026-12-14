@@ -152,7 +152,10 @@ model Attendance {
   voidReason               String?
   // "Attendance_one_open_per_user" (unique, partial: only open sessions), "Attendance_one_session_per_workdate" (unique ("userId", "workDate"), partial: NOT
   // legacyMultiSessionExempt AND NOT voided) and "Attendance_one_void_per_workdate" (unique ("userId", "workDate"), partial: voided) are created by SQL.
-  // Prisma cannot express partial indexes, so they are NOT listed here.
+  // The sessions of one user never OVERLAP: the exclusion constraint "Attendance_no_overlap" (gist, extension btree_gist) over [checkInAt, checkOutAt), an open session running to
+  // infinity, for the sessions that count (not voided, not legacyMultiSessionExempt); back to back is fine. The one-session-per-workday index already refuses two sessions of one
+  // day, so this is what protects a session that crosses midnight and a correction that stretches a session into the next one.
+  // Prisma cannot express partial indexes or exclusion constraints, so they are NOT listed here.
 
   @@index([userId, workDate]) // date-range filters of one employee
   @@index([userId, checkInAt(sort: Desc)]) // GET /api/attendance/me: one employee, newest first
@@ -471,6 +474,7 @@ model OrganizationModuleException {
 //                                         "Module_code_is_stable", "SubscriptionPlan_code_is_stable"   triggers: a catalog code never changes
 //                                         "OrganizationSubscription_plan_must_be_active"   trigger: only an active plan can be assigned
 //                                         "OrganizationModule_activation_requires_entitlement"   trigger: a module is activated only for an entitled organization
+//   attendance_no_overlap                 "Attendance_no_overlap"                   exclusion (gist): the sessions of one user that count never overlap
 //   attendance_accidental_checkout        "Attendance_one_session_per_workdate" now also excludes voided sessions; "Attendance_one_void_per_workdate" unique, partial: one voided
 //                                         session per user and work date; "Attendance_void_columns_together", "Attendance_void_reason_check",
 //                                         "Attendance_void_is_a_plain_closed_session", "SystemConfiguration_accidental_checkout_range"   CHECKs

@@ -35,7 +35,7 @@ describe("subscription plans, modules and exceptions (database)", () => {
   });
   after(() => h.stop());
   // truncating the Organizations cascades to every subscription / activation / exception row; the catalog (Module, SubscriptionPlan, PlanModule) stays
-  beforeEach(() => h.exec(`TRUNCATE "AuditLog", "Attendance", "User", "OrgUnit", "Organization" CASCADE`));
+  beforeEach(() => h.truncateTables(`"AuditLog", "Attendance", "User", "OrgUnit", "Organization"`));
 
   async function makePlan(client, moduleIds) {
     const planId = id("plan");
@@ -389,10 +389,13 @@ describe("subscription plans, modules and exceptions (database)", () => {
     test("the HISTORY is not judged: a session before SystemConfiguration.attendanceSnapshotsSince is accepted without the module, one AT the cutover instant is a new session and is refused", async () => {
       const world = await bare();
       const cutover = `(SELECT "attendanceSnapshotsSince" FROM "SystemConfiguration")`;
-      assert.equal(await h.failure(sessionAt(h.ctx.prisma, world, `${cutover} - interval '1 millisecond'`)), null, "1 ms before the cutover: history");
-      await h.exec(`UPDATE "Attendance" SET "checkOutAt" = "checkInAt" + interval '1 hour' WHERE "userId" = $1`, world.employee.id);
-      refusedByModuleRule(await h.failure(sessionAt(h.ctx.prisma, world, cutover)), "exactly at the cutover");
+      // History is a sequence of CLOSED sessions that never overlap (Attendance_no_overlap: an open session runs to infinity, so an open one three days back would overlap the later ones):
+      // the older session is recorded, and closed, first.
       assert.equal(await h.failure(sessionAt(h.ctx.prisma, world, `${cutover} - interval '3 days'`)), null, "days before the cutover: history (another work date)");
+      await h.exec(`UPDATE "Attendance" SET "checkOutAt" = "checkInAt" + interval '1 hour' WHERE "userId" = $1`, world.employee.id);
+      assert.equal(await h.failure(sessionAt(h.ctx.prisma, world, `${cutover} - interval '1 millisecond'`)), null, "1 ms before the cutover: history");
+      await h.exec(`UPDATE "Attendance" SET "checkOutAt" = "checkInAt" + interval '1 hour' WHERE "userId" = $1 AND "checkOutAt" IS NULL`, world.employee.id);
+      refusedByModuleRule(await h.failure(sessionAt(h.ctx.prisma, world, cutover)), "exactly at the cutover");
       assert.equal(await sessions(world.employee), 2);
     });
 

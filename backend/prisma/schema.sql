@@ -1,10 +1,11 @@
 -- A SNAPSHOT of the structure of the HRMS database, generated with pg_dump (schema only) from the live database "hrms-system-db" on 2026-12-14, after the
--- onboarding / subscription / module / accidental-check-out changes. It is NOT a migration and has no history: it exists so that the integration tests can
+-- onboarding / subscription / module / accidental-check-out / attendance non-overlap changes. It is NOT a migration and has no history: it exists so that the integration tests can
 -- build a disposable schema with the real tables, constraints, indexes, functions and triggers (tests/support/db.js, buildSchema), and as a readable record of
 -- what the database holds. The database of the application is changed directly (README, "Database"); regenerate this file from it afterwards:
 --   pg_dump --schema-only --no-owner --no-privileges -n public --exclude-table=_prisma_migrations ... and strip the "public." qualification.
 -- The privileges of the application role are NOT here: prisma/db-roles.sql grants them (the tests run it, as a deployment does).
 CREATE EXTENSION IF NOT EXISTS pg_trgm WITH SCHEMA public;
+CREATE EXTENSION IF NOT EXISTS btree_gist WITH SCHEMA public;
 
 --
 -- PostgreSQL database dump
@@ -1082,6 +1083,13 @@ CREATE TABLE "User" (
     "organizationId" text,
     CONSTRAINT "User_role_organization_unit_check" CHECK ((((role = 'SUPER_ADMIN'::"Role") AND ("organizationId" IS NULL) AND ("orgUnitId" IS NULL)) OR ((role = 'ADMIN'::"Role") AND ("organizationId" IS NOT NULL) AND ("orgUnitId" IS NULL)) OR ((role = ANY (ARRAY['MANAGER'::"Role", 'EMPLOYEE'::"Role"])) AND ("organizationId" IS NOT NULL) AND (("orgUnitId" IS NOT NULL) OR (NOT "isActive")))))
 );
+
+--
+-- Name: Attendance Attendance_no_overlap; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY "Attendance"
+    ADD CONSTRAINT "Attendance_no_overlap" EXCLUDE USING gist ("userId" WITH =, tsrange("checkInAt", COALESCE("checkOutAt", 'infinity'::timestamp without time zone), '[)'::text) WITH &&) WHERE ((("voidedAt" IS NULL) AND (NOT "legacyMultiSessionExempt")));
 
 --
 -- Name: Attendance Attendance_pkey; Type: CONSTRAINT; Schema: public; Owner: -

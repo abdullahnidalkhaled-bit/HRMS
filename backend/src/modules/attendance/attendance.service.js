@@ -71,12 +71,14 @@ const view = (row) => ({
 // What the API answers: the session without the Organization (an ADMIN's answers never name it; a member does not need it).
 const present = ({ organizationId: _organization, ...visible }) => visible;
 
-// The answer to a check-out: the session, and whether this check-out VOIDED it (it was accidental: the employee may check in again). Who may be told WHEN and WHY is the
-// policy's (voidedAttendanceVisibility): an employee is, a manager is not (interpretation I2) - a manager learns only that the check-out did not count.
+// The answer to a check-out: the session, and whether this check-out VOIDED it (it was accidental: the employee may check in again). Who may see a voided session is the
+// policy's (voidedAttendanceVisibility): an employee sees their own - the session, when and why - and gets it here; a manager does NOT (interpretation I2: not even their own), so
+// a manager whose check-out was voided learns ONLY that it did not count ({ voided: true }): no id, no time, nothing of the session, which for them does not exist.
 function presentCheckOut(actor, row) {
   const { voidedAt, voidReason, ...session } = present(row);
-  const voided = voidedAt != null;
-  return { ...session, voided, ...(voided && permissions.voidedAttendanceVisibility(actor) ? { voidedAt, voidReason } : {}) };
+  if (voidedAt == null) return { ...session, voided: false };
+  if (!permissions.voidedAttendanceVisibility(actor)) return { voided: true };
+  return { ...session, voided: true, voidedAt, voidReason };
 }
 
 // The database's wall clock, as a UTC Date.
@@ -285,7 +287,7 @@ const invalidInterval = (message, details) => new AppError(400, "INVALID_ATTENDA
 const voidedSession = () => new AppError(409, "ATTENDANCE_VOIDED", "A voided attendance session cannot be corrected");
 
 // ---- correction ---------------------------------------------------------------------------------------
-// SUPER_ADMIN (any Organization) and ADMIN (their own) correct the check-out of a session - which is also how an administrator closes a session that is still open. A session of
+// An ADMIN (of their own Organization; SUPER_ADMIN has no attendance access) corrects the check-out of a session - which is also how an administrator closes a session that is still open. A session of
 // ANOTHER Organization does not exist for an ADMIN: the answer is the same 404 as for an unknown id, and the attempt is audited as a refusal. The Organization that decides is the one the
 // session was RECORDED in. What a correction changes is "checkOutAt", "autoClosed" (it is no longer the system's closure) and "correctedAt"; whose session it is, its day, its zone
 // and its snapshot are never touched (the application role has no UPDATE on them, and the database refuses it for every role).
@@ -331,15 +333,23 @@ async function correctAttendance(actor, id, { checkOutAt, reason }) {
       throw new AppError(400, "VALIDATION_ERROR", "Nothing to update");
     }
 
-    const { count } = await tx.attendance.updateMany({
-      where: {
-        id,
-        checkOutAt: current.checkOutAt,
-        autoClosed: current.autoClosed,
-        correctedAt: current.correctedAt,
-      },
-      data: { checkOutAt, autoClosed: false, correctedAt: now },
-    });
+    let count;
+    try {
+      ({ count } = await tx.attendance.updateMany({
+        where: {
+          id,
+          checkOutAt: current.checkOutAt,
+          autoClosed: current.autoClosed,
+          correctedAt: current.correctedAt,
+        },
+        data: { checkOutAt, autoClosed: false, correctedAt: now },
+      }));
+    } catch (err) {
+      // The look at the next session above sees only what was COMMITTED. A check-in that committed in between is caught by the database (exclusion constraint
+      // "Attendance_no_overlap"): the same answer as the service's own check, never the database's text. The failed statement ends the transaction, so nothing is written.
+      if (/Attendance_no_overlap/.test(String(err?.message))) throw invalidInterval("checkOutAt would overlap the employee's next session");
+      throw err;
+    }
     if (count === 0) {
       throw new AppError(
         409,
@@ -421,18 +431,25 @@ function dateCondition({ from, to }) {
   return Object.keys(workDate).length ? { workDate } : {};
 }
 
-// The page and its total do not need to come from one snapshot: two independent reads, in parallel. `withVoided` says that the rows being read may be voided ones and
-// that the answer therefore carries voidedAt and voidReason (only then: an ordinary list never has them).
+// The page and its total come from ONE SNAPSHOT: a list and its total must never contradict each other (a page with more rows than "total"), not even while sessions are
+// being written. Two statements in one REPEATABLE READ transaction see exactly the same committed state (read-only: it takes no row lock, and the organization/unit constraint
+// checks that refuse REPEATABLE READ are about writes). `withVoided` says that the rows being read may be voided ones and that the answer therefore carries voidedAt and
+// voidReason (only then: an ordinary list never has them).
 async function findPage(where, query, include, withVoided = false) {
-  const [data, total] = await Promise.all([
-    prisma.attendance.findMany({
-      where,
-      select: { ...ATTENDANCE_SELECT, ...(withVoided ? { voidedAt: true, voidReason: true } : {}), ...include },
-      orderBy: { checkInAt: "desc" },
-      ...toPrisma(query),
-    }),
-    prisma.attendance.count({ where }),
-  ]);
+  const [data, total] = await prisma.$transaction(
+    [
+      prisma.attendance.findMany({
+        where,
+        select: { ...ATTENDANCE_SELECT, ...(withVoided ? { voidedAt: true, voidReason: true } : {}), ...include },
+        // The id is the tie-breaker: sessions that share a check-in instant (imported or system-made data) must still have ONE place in the order, or page 2 repeats rows of page 1
+        // and skips others (found by the reads tests): the pages partition the set.
+        orderBy: [{ checkInAt: "desc" }, { id: "desc" }],
+        ...toPrisma(query),
+      }),
+      prisma.attendance.count({ where }),
+    ],
+    { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead },
+  );
   return { data, meta: buildMeta(query, total) };
 }
 
@@ -481,6 +498,7 @@ async function listTeam(actor, query) {
 }
 
 module.exports = {
+  presentCheckOut, // pure; exported for the unit tests of what a check-out answers
   checkIn,
   checkOut,
   correctAttendance,

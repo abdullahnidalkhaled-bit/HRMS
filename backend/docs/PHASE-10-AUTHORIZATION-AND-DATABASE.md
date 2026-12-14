@@ -11,6 +11,9 @@ Contents: [Summary](#summary) · [Permission matrix](#permission-matrix) · [Aut
 > **Subscriptions and modules were completed afterwards** (the subscription management work: status columns, the entitlement function, plan updates, subscription suspension, history, the ADMIN read route). The reference for that area is
 > [SUBSCRIPTIONS-AND-MODULES.md](SUBSCRIPTIONS-AND-MODULES.md); **where this document differs on subscriptions, plans, modules or exceptions, that document wins** (the statements affected below are marked *Superseded*).
 
+> **Attendance was reviewed afterwards** (the attendance business logic work, a fourth change to the database: the non-overlap exclusion constraint, a tighter check-out answer for a manager, consistent list reads). The reference
+> for attendance is [ATTENDANCE.md](ATTENDANCE.md); **where this document differs on attendance, that document wins**. The statements affected below are marked *Superseded by ATTENDANCE.md*.
+
 ## Summary
 
 1. **The SUPER_ADMIN is a platform identity.** It creates Organizations and their ADMIN accounts, manages ADMIN accounts, subscription plans, optional modules and exceptions. It has no access to any Organization's
@@ -217,7 +220,9 @@ enforces the rest for every writer:
 
 **Visibility.** A voided session is excluded **server-side** from every list, count and total by default (`meta.total` is of the same set). `includeVoided=true` is honoured only for an ADMIN in `GET /api/attendance` (all voided
 sessions of the Organization) and for an EMPLOYEE in `GET /api/attendance/me` (their own); for a MANAGER (own sessions included, I2) and everybody else it is ignored. The check-out response is the session plus `voided: true|false`;
-`voidedAt` and `voidReason` appear in it only for a role allowed to see voided sessions. Audit: `ATTENDANCE_VOIDED` (reason `ACCIDENTAL_CHECK_OUT`) instead of `ATTENDANCE_CHECKED_OUT`.
+`voidedAt` and `voidReason` appear in it only for a role allowed to see voided sessions. *Superseded by [ATTENDANCE.md](ATTENDANCE.md#12-api-contract-changes-that-affect-the-future-frontend): a MANAGER whose check-out is voided now
+receives **only `{ "voided": true }`** (no id, no times: for a manager a voided session does not exist, I2); an EMPLOYEE still receives the session plus `voided: true`, `voidedAt` and `voidReason`.*
+Audit: `ATTENDANCE_VOIDED` (reason `ACCIDENTAL_CHECK_OUT`) instead of `ATTENDANCE_CHECKED_OUT`.
 
 ## Endpoint changes
 
@@ -235,7 +240,7 @@ sessions of the Organization) and for an EMPLOYEE in `GET /api/attendance/me` (t
 | `GET /api/org-units/:id/managers`, `/api/managers/...`, `POST/GET /api/users/:id/transfer(s)` | SUPER_ADMIN allowed | SUPER_ADMIN **403** |
 | `GET /api/attendance` | SUPER_ADMIN: all; manager: own + any session recorded in the subtree | SUPER_ADMIN **403**; manager: own + **EMPLOYEES'** sessions in the subtree; `includeVoided` (ADMIN) |
 | `GET /api/attendance/me` | every role | MANAGER, EMPLOYEE only; `includeVoided` (EMPLOYEE) |
-| `POST /api/attendance/check-out` | `{ session }` | the session plus `voided` |
+| `POST /api/attendance/check-out` | `{ session }` | the session plus `voided`. *Superseded by [ATTENDANCE.md](ATTENDANCE.md#12-api-contract-changes-that-affect-the-future-frontend): for a voided check-out a MANAGER receives only `{ voided: true }`, an EMPLOYEE the session plus `voided`, `voidedAt`, `voidReason`* |
 | `PATCH /api/attendance/:id` | SUPER_ADMIN and ADMIN | ADMIN only; `409 ATTENDANCE_VOIDED` for a voided session |
 | every attendance route | always available | `403 MODULE_NOT_AVAILABLE` when the module is not available |
 | `GET /api/auth/me` | `user` | `user` plus `organization: { setupComplete }` (null for SUPER_ADMIN) and `modules: [codes]` |
@@ -281,6 +286,11 @@ sessions of the Organization) and for an EMPLOYEE in `GET /api/attendance/me` (t
 180 constraints.** Backfills: the existing subscription `status = ACTIVE`, `assignedAt = createdAt`; the existing activation `activatedAt = createdAt`. Nothing was dropped.
 `schema.prisma` describes the new tables, columns and relations; what Prisma cannot express is listed in the notes at its end. `prisma migrate diff` against the database prints exactly the eleven known statements
 (nine composite same-Organization foreign keys and two `pg_trgm` indexes) and nothing new.
+
+**Fourth change (attendance review, [`ATTENDANCE-APPLIED-CHANGES.sql`](ATTENDANCE-APPLIED-CHANGES.sql)):** the extension `btree_gist` and the exclusion constraint **`Attendance_no_overlap`**
+(`EXCLUDE USING gist ("userId" WITH =, tsrange("checkInAt", COALESCE("checkOutAt", 'infinity'), '[)') WITH &&) WHERE ("voidedAt" IS NULL AND NOT "legacyMultiSessionExempt")`): the sessions of one user that count never
+overlap. No table, column, trigger or function of the application's own was added (30 triggers and 33 functions stand); one more index (the constraint's) and one more constraint than the totals above. The privileges of the
+application role did not change. *Superseded by [ATTENDANCE.md, section 8](ATTENDANCE.md#8-database-constraints-indexes-and-triggers):* the list of objects of `"Attendance"` there is the complete one.
 
 ## Backfills and reference data
 
@@ -376,6 +386,8 @@ The integration tests build every test schema from `prisma/schema.sql` (see the 
   `service-level`), the onboarding gate (`tests/organizations/organizations`), the audit of refusals (`tests/audit`), and the presence, privileges and one-way / append-only behaviour of the new database objects
   (`tests/database/restricted-role`). At the time of writing the new triggers are otherwise exercised through the API suites and by the 49 SQL behaviour checks of the rehearsal (above); dedicated SQL-level suites for the onboarding,
   void and module triggers belong in `tests/database/`, and the final report of the task says which of them exist. The exact list and the results of the runs change with every run, so the directories are the stable reference.
+  *Since then:* `tests/database/attendance-void`, `attendance-no-overlap` and the attendance files of `tests/attendance/` cover the void, the non-overlap rule, the authorization matrix, the reads, the corrections and the
+  concurrency of attendance; they are listed in [ATTENDANCE.md, section 14](ATTENDANCE.md#14-test-coverage).
 - **Subscription and module management** has its own suites (`tests/subscriptions/`, `tests/database/module-integrity` and `subscription-integrity`, the updated `tests/organizations/subscriptions-modules`); they supersede the description of
   `subscriptions-modules` above. The files and what each covers are listed in [SUBSCRIPTIONS-AND-MODULES.md, section 13](SUBSCRIPTIONS-AND-MODULES.md#13-test-coverage); the numbers are in the final report.
 - **The 10.000 s / 10.001 s boundary** cannot be pinned through the API (the clock is the database's), so the exact points are checked in SQL against the `Attendance` table: an open session with `checkInAt = T` accepts a void at
@@ -394,7 +406,7 @@ None of these was settled by guessing: each is implemented as the approved text 
 | Id | Question | Implemented as | The change that flips it |
 |---|---|---|---|
 | I1 | Manager team attendance scope | the manager's own sessions + the sessions of **EMPLOYEES** recorded in their current subtree | `MANAGER_TEAM_ATTENDANCE_ROLES = [EMPLOYEE]` in `src/utils/permissions.js`: add `MANAGER` to include other managers' sessions in the subtree |
-| I2 | Manager access to voided sessions | **none**, their own included (an ADMIN sees all, an EMPLOYEE their own) | `MANAGER_SEES_VOIDED_ATTENDANCE = false` in `permissions.js` (`voidedAttendanceVisibility`): `true` shows a manager their **own** voided sessions with `includeVoided=true` |
+| I2 | Manager access to voided sessions | **none**, their own included (an ADMIN sees all, an EMPLOYEE their own); a manager's own voided check-out answers only `{ voided: true }` ([ATTENDANCE.md](ATTENDANCE.md#12-api-contract-changes-that-affect-the-future-frontend)) | `MANAGER_SEES_VOIDED_ATTENDANCE = false` in `permissions.js` (`voidedAttendanceVisibility`): `true` shows a manager their **own** voided sessions with `includeVoided=true` and gives them the full session in the check-out answer, as for an EMPLOYEE |
 | I3 | Does ADMIN activation/deactivation cover ADMIN accounts? | **no**: only MANAGER and EMPLOYEE; ADMIN accounts only by the SUPER_ADMIN | `MANAGEABLE_ROLES[ADMIN]` (and `CREATABLE_ROLES[ADMIN]`) in `permissions.js`; the last-ADMIN protection already holds |
 | I4 | Is module activation separate from plan assignment? | **yes**: assigning a plan activates nothing; a SUPER_ADMIN activates | a code change in `setSubscription` (create/enable `OrganizationModule` rows for the plan's modules); the database already keeps the two apart |
 | I5 | Are transfers and the assignment/transfer histories core capabilities? | **yes**: not module-gated | add a module for them and `requireModule(code)` on those routers; today there is none and `Module` has only `ATTENDANCE` |

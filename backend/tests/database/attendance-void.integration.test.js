@@ -27,7 +27,7 @@ describe("accidental check-out: what the database enforces", () => {
   });
   after(() => h.stop());
   beforeEach(async () => {
-    await h.exec(`TRUNCATE "AuditLog", "Attendance", "User", "OrgUnit", "Organization" CASCADE`);
+    await h.truncateTables(`"AuditLog", "Attendance", "User", "OrgUnit", "Organization"`);
     await h.exec(`UPDATE "SystemConfiguration" SET "businessTimeZone" = 'UTC', "accidentalCheckoutSeconds" = 10`);
     w = await h.createOrganization(`Org ${id("o")}`, "HQ"); // operational, with the ATTENDANCE module available
   });
@@ -404,9 +404,11 @@ describe("accidental check-out: what the database enforces", () => {
       const first = await open(user, T);
       await close(first, "5 seconds", { voided: true });
       const retry = await open(user, "2027-03-10 09:01:00");
-      const error = await h.failure(open(user, "2027-03-11 09:00:00")); // another day: only the open-session rule can refuse it
-      assert.equal(error?.code, "23505");
-      assert.equal(error.key, '"userId"'); // Attendance_one_open_per_user
+      const error = await h.failure(open(user, "2027-03-11 09:00:00")); // another day: the per-day rule cannot refuse it, the open-session rule and the non-overlap rule do
+      // PostgreSQL reports the first of the two it meets: the unique index "Attendance_one_open_per_user" (23505, key "userId") or "Attendance_no_overlap" (23P01: an open session runs
+      // to infinity). The open-session index is asserted to exist below, so neither rule depends on the other.
+      assert.ok(["23505", "23P01"].includes(error?.code), `refused with ${error?.code}`);
+      if (error.code === "23505") assert.equal(error.key, '"userId"'); // Attendance_one_open_per_user
       assert.ok(retry);
     });
 

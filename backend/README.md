@@ -87,7 +87,7 @@ Since Phase 10 it also covers the six subscription and module tables (below; the
 | `OrganizationSubscription` | SELECT, INSERT, UPDATE **on seven columns** | the plan and the state of an Organization's subscription: `planId`, `status` (`ACTIVE` / `SUSPENDED`), `assignedAt`, `assignedById`, `statusChangedAt`, `statusChangedById`, `updatedAt`; never deleted (`planId` NULL = no plan) |
 | `OrganizationModule` | SELECT, INSERT, UPDATE **on four columns** | whether a SUPER_ADMIN activated a module for an Organization: `isEnabled`, `activatedAt`, `changedById`, `updatedAt`; never deleted |
 | `OrganizationModuleException` | SELECT, INSERT, UPDATE **on three columns** | Phase 10: a grant is a row that is **never deleted**; only `revokedAt`, `revokedById`, `revokeReason` are set, once (trigger `OrganizationModuleException_guard`) |
-| `AuditLog` | **SELECT, INSERT only** | append-only: **no UPDATE, no DELETE, no TRUNCATE**. The trigger `AuditLog_append_only` refuses them for everybody as well; privilege rule and trigger are two independent layers |
+| `AuditLog` | **SELECT, INSERT only** | append-only: **no UPDATE, no DELETE, no TRUNCATE** for this role. The row-level trigger `AuditLog_append_only` refuses UPDATE and DELETE for everybody as well; privilege rule and trigger are two independent layers (a `TRUNCATE` by the **owner** role is not intercepted by a row-level trigger: a pending decision, see [docs/ATTENDANCE.md](docs/ATTENDANCE.md#13-known-limitations)) |
 | `ManagerAssignmentHistory` | **SELECT, INSERT only** | Phase 3, the manager assignment history: append-only exactly like `AuditLog` (privilege rule **and** trigger `ManagerAssignmentHistory_append_only`, both SQLSTATE `42501`). The rows are written by a trigger of `"User"` that runs **as the invoker**, which is why the application role needs INSERT |
 | `PasswordResetToken` | SELECT, INSERT, UPDATE, DELETE | created, marked used, cleaned up |
 | anything else (also `_prisma_migrations`, if a restored dump still has that table) | nothing | the app never reads or writes it |
@@ -146,8 +146,9 @@ run again and again: every run uses its own names and e-mail addresses. From a t
 prisma/            schema.prisma (the model, kept equal to the database), schema.sql (pg_dump snapshot of the database structure), db-roles.sql (the privileges of
                    the application role), seed.js, bootstrap-super-admin.js. NO migrations: they were retired on purpose (see "Database")
 docs/              PHASE-7-RELEASE-REPORT, PHASE-8-DATABASE-INITIALIZATION, PHASE-10-AUTHORIZATION-AND-DATABASE (reference of the Phase 10 changes),
-                   PHASE-10-APPLIED-CHANGES.sql, PHASE-10-APPLIED-CHANGES-2-VOID-INSERT-GUARD.sql, SUBSCRIPTIONS-APPLIED-CHANGES.sql (the records of the SQL applied to hrms-system-db: documentation, not a migration; each refuses a database that already has the change),
-                   SUBSCRIPTIONS-AND-MODULES (the reference of subscription and module management)
+                   PHASE-10-APPLIED-CHANGES.sql, PHASE-10-APPLIED-CHANGES-2-VOID-INSERT-GUARD.sql, SUBSCRIPTIONS-APPLIED-CHANGES.sql, ATTENDANCE-APPLIED-CHANGES.sql (the records of the SQL applied to hrms-system-db: documentation, not a migration; each refuses a database that already has the change),
+                   SUBSCRIPTIONS-AND-MODULES (the reference of subscription and module management),
+                   ATTENDANCE (the reference of the attendance business logic: rules, lifecycle, authorization, database objects, concurrency, audit, API, contract changes, limitations)
 postman/           Postman collection and environment (not updated for Phase 10)
 src/
   config/          env validation, Prisma client
@@ -669,7 +670,7 @@ The correction is the only way a recorded session changes after the fact, and th
 |---|---|
 | Who | **ADMIN**: the Organization the session was **recorded in** (another Organization's session is `404`, the same answer as an unknown id). **SUPER_ADMIN** (*superseded in Phase 10*: it corrected in any Organization before), **MANAGER** and **EMPLOYEE**: never, not even their own session (`403`). A **voided** session cannot be corrected (`409 ATTENDANCE_VOIDED`) |
 | Body | `{ "checkOutAt": "2026-12-04T17:30:00Z", "reason": "…" }`, nothing else (unknown fields such as `userId`, `orgUnitId`, `workDate`, `checkInAt`, `autoClosed`, `timeZoneSnapshot` are `400`). `checkOutAt` is ISO 8601 **with** an offset; `reason` is required, 3 to 500 characters after trimming |
-| Dates | not before the check-in, not in the future, not after the same employee's **next** session's check-in (`400 INVALID_ATTENDANCE_INTERVAL`, with `details.checkInAt` / `details.nextCheckInAt`). The same time as the current check-out is `400 VALIDATION_ERROR` ("Nothing to update"), except for an automatic closure, where confirming the time is a real correction |
+| Dates | not before the check-in, not in the future, not after the same employee's **next** session's check-in (`400 INVALID_ATTENDANCE_INTERVAL`, with `details.checkInAt` / `details.nextCheckInAt`; since the attendance review the database's exclusion constraint `Attendance_no_overlap` catches an overlap created by a race and the answer is the same `400`). The same time as the current check-out is `400 VALIDATION_ERROR` ("Nothing to update"), except for an automatic closure, where confirming the time is a real correction |
 | Open sessions | an administrator may also close a session that is still open with this route (reason and audit included) |
 | Effect | `checkOutAt` is set, `autoClosed` becomes `false`, `correctedAt` is the database clock. Owner, Organization, unit, day, check-in and zone are untouched (they cannot be changed by this role, and a trigger refuses it for the others). It cannot break one-session-per-work-date: it moves nothing the index looks at |
 | Success | `200` `{ id, userId, workDate, checkInAt, checkOutAt, autoClosed, correctedAt, orgUnitId, timeZoneSnapshot }` |
@@ -685,7 +686,7 @@ The correction is the only way a recorded session changes after the fact, and th
   it. The Phase 4 fallback (a session without a unit snapshot judged by where its employee is **now**) is **gone**: a session of the history is **never** a manager's, whatever happens afterwards.
 - **ADMIN**: every session recorded in their Organization, history included. **SUPER_ADMIN**: none (403; it could read all of them, or one Organization with `?organizationId=`, before Phase 10). An ADMIN or a manager who names another Organization gets `403`.
 - **EMPLOYEE**: their own sessions (`GET /api/attendance/me`), history included; no team list. `GET /api/attendance/me` is for a MANAGER or an EMPLOYEE only since Phase 10 (an ADMIN and a SUPER_ADMIN get `403`: they have no attendance of their own).
-- The Organization that decides is the one the session was recorded in (`Attendance.organizationId`), not the employee's current one. The count (`meta.total`) is of the same set as the page.
+- The Organization that decides is the one the session was recorded in (`Attendance.organizationId`), not the employee's current one. The count (`meta.total`) is of the same set as the page, read **in the same snapshot** and ordered by `checkInAt` desc, then `id` desc (since the attendance review: [docs/ATTENDANCE.md](docs/ATTENDANCE.md#12-api-contract-changes-that-affect-the-future-frontend)).
 
 ### Audit, Phase 5
 
@@ -721,7 +722,8 @@ The decisions are made by PostgreSQL, not by a read followed by a write: check-i
 correction is a compare-and-swap, the cleanup job takes an advisory lock and `FOR UPDATE SKIP LOCKED`. A check-in locks the account, then its unit and its Organization, `FOR SHARE`, so that a transfer or a
 deactivation waits for it (or it for them) instead of racing it: the snapshot written is the assignment as it was when the locks were taken.
 Tested with 12 simultaneous check-ins of one employee, parallel employees, check-in racing check-out, two administrators correcting one record, a correction racing the cleanup job and the employee's check-out, and four
-concurrent cleanup runs over thirty sessions.
+concurrent cleanup runs over thirty sessions. The attendance review added the scenarios of the accidental check-out and its retry, corrections against check-in and check-out, operations against a module being switched
+off, and lists read while sessions change: [docs/ATTENDANCE.md, section 9](docs/ATTENDANCE.md#9-transactions-and-concurrency).
 
 ### Decisions and limits of Phase 5
 
@@ -810,9 +812,24 @@ A session that its **own** employee closes within `SystemConfiguration.accidenta
   any other void, a void of a forgotten session, a corrected one or a legacy one.
 - **One void, so one retry, per user and work date** (`Attendance_one_void_per_workdate`). After a void the employee may check in again for that day; a second short session is an **ordinary** closed session
   (the decision is taken inside the check-out statement, not by a failed insert); a third check-in is `409 ALREADY_RECORDED_FOR_DATE`.
-- The check-out response is the session plus `voided: true|false`.
+- The check-out response is the session plus `voided: true|false` - **except that a MANAGER whose check-out is voided now gets only `{ "voided": true }`** (no id, no times; an EMPLOYEE gets the session plus `voided: true`,
+  `voidedAt` and `voidReason`). *Superseded by the attendance review, below.*
 - **Who sees voided sessions:** an ADMIN, all of their Organization's (`GET /api/attendance?includeVoided=true`); an EMPLOYEE, their own (`GET /api/attendance/me?includeVoided=true`); a MANAGER and the SUPER_ADMIN, none (for a
   manager that includes their own: an approved reading of the requirement, see the open decisions in the Phase 10 document). For everybody else `includeVoided` is ignored.
+
+### The attendance review (fourth database change, 2026-12-14)
+
+The attendance business logic was reviewed end to end (rules, authorization, database integrity, concurrency, audit, tests). The reference is [docs/ATTENDANCE.md](docs/ATTENDANCE.md); what changed:
+
+- **The sessions of one user never overlap, enforced by PostgreSQL.** The exclusion constraint `Attendance_no_overlap` (`EXCLUDE USING gist ("userId" WITH =, tsrange("checkInAt", COALESCE("checkOutAt", 'infinity'), '[)') WITH &&)`
+  over the sessions that count: not voided, not `legacyMultiSessionExempt`; an open session runs to infinity; back to back is fine) needs the extension **`btree_gist`** (created in `public`, like `pg_trgm`). One session per work
+  date already refuses two sessions of one day, so this protects a session that **crosses midnight** and a correction that stretches a session into the next day's, and any writer that skips the service. A check-in refused by an
+  overlap answers `409 CONFLICT` (retryable); a correction answers `400 INVALID_ATTENDANCE_INTERVAL`; any other exclusion violation (`23P01`) is mapped by the error layer to `409 CONFLICT`. Applied directly by the owner role in
+  one transaction after a verified backup and a rehearsal on a restored copy ([docs/ATTENDANCE-APPLIED-CHANGES.sql](docs/ATTENDANCE-APPLIED-CHANGES.sql): documentation, not a migration). 30 triggers, 33 functions, 15 tables.
+- **A manager's voided check-out answers only `{ "voided": true }`** (interpretation I2: a manager sees no voided session, their own included). **API contract change for the future frontend.**
+- **Lists are ordered by `checkInAt` desc, then `id` desc, and read with their total in one `REPEATABLE READ` read-only transaction**, so pages partition the set and a page never holds more rows than `meta.total`.
+- Tests: six new files (authorization matrix, reads, corrections rules, concurrency, a no-database unit file, the exclusion constraint); the harness creates extensions under a cross-process lock.
+- Still not done, on purpose: ADMIN recovery; the frontend and the Postman collection. There are **no server-side aggregations** (no hours, no totals): only `meta.total`.
 
 ## Rate limiting
 
@@ -966,13 +983,13 @@ made are all live in the database (and in `prisma/schema.sql`).
 ### The structure snapshot: `prisma/schema.sql`
 
 A `pg_dump --schema-only` of the database, cleaned (no `SET`, no `\restrict`, no owner, no `public.` qualification except the `pg_trgm` operator class, no `_prisma_migrations`), with
-`CREATE EXTENSION IF NOT EXISTS pg_trgm WITH SCHEMA public` in front and the reference rows at the end (`SystemConfiguration` in `UTC`, the module `ATTENDANCE`, the plan `LEGACY_FULL` with that module). It is
+`CREATE EXTENSION IF NOT EXISTS pg_trgm WITH SCHEMA public` and `CREATE EXTENSION IF NOT EXISTS btree_gist WITH SCHEMA public` (for `Attendance_no_overlap`) in front and the reference rows at the end (`SystemConfiguration` in `UTC`, the module `ATTENDANCE`, the plan `LEGACY_FULL` with that module). It is
 **not a migration and has no history**: it is the readable record of the structure, the way to build a new database, and what the tests build their schemas from. To regenerate it after a change:
 
 ```bash
 pg_dump --schema-only --no-owner --no-privileges --no-comments --no-tablespaces -n public --exclude-table=_prisma_migrations "$MIGRATE_DATABASE_URL" > snapshot.sql
 # then: remove SET / set_config / \restrict lines, CREATE SCHEMA and CREATE EXTENSION; replace "public." by nothing except in "public.gin_trgm_ops";
-# put the CREATE EXTENSION line and the header comment in front, and the reference rows (INSERT INTO "SystemConfiguration" / "Module" / "SubscriptionPlan" / "PlanModule") at the end.
+# put the two CREATE EXTENSION lines (pg_trgm, btree_gist) and the header comment in front, and the reference rows (INSERT INTO "SystemConfiguration" / "Module" / "SubscriptionPlan" / "PlanModule") at the end.
 ```
 
 Compare the objects of a database built from it with the live one (counts and a digest) before trusting a regenerated file; the Phase 10 version was checked against the live database after the change
@@ -1006,6 +1023,7 @@ The objects, grouped by the phase that introduced them. (Each phase created them
 | 4 | `EmployeeUnitHistory` (same pattern, `User_record_employee_unit`, no baseline); `OrgUnit_organization_is_immutable` and the column-level UPDATE on `OrgUnit` |
 | 5 | `Attendance.organizationId` NOT NULL; `SystemConfiguration.attendanceSnapshotsSince`; `Attendance_snapshot_guard` and `Attendance_snapshot_is_immutable`; the column-level UPDATE on `Attendance`; `AuditLog.ipAddress` |
 | 10 | `Organization.setupCompletedAt` and its three triggers; the six subscription and module tables, `organization_module_effective`, `OrganizationModuleException_guard`, `Attendance_new_session_module_enabled`; `Attendance.voidedAt` / `voidReason`, `Attendance_one_void_per_workdate`, `Attendance_void_guard`, `SystemConfiguration.accidentalCheckoutSeconds`; the privileges for all of it. See [the Phase 10 reference](docs/PHASE-10-AUTHORIZATION-AND-DATABASE.md). Subscription management (a third change, 2026-12-14): the status columns above, `organization_module_entitled` (and `organization_module_effective` redefined as entitled AND activated), `catalog_code_is_stable`, `organization_subscription_requires_active_plan`, `organization_module_activation_requires_entitlement` and four triggers; 30 triggers and 33 functions in total |
+| Attendance review (a fourth change, 2026-12-14) | the extension `btree_gist` and the exclusion constraint `Attendance_no_overlap` (the sessions of one user never overlap); no table, column, trigger or function of the application's own (the extension brings its operator classes); one more index (the constraint's) and one more constraint than the totals of the third change (65 and 180 became 66 and 181, counted on the live database on the same basis). See [docs/ATTENDANCE.md](docs/ATTENDANCE.md#8-database-constraints-indexes-and-triggers) and [docs/ATTENDANCE-APPLIED-CHANGES.sql](docs/ATTENDANCE-APPLIED-CHANGES.sql) |
 
 What `schema.prisma` cannot express (and `prisma migrate diff` therefore cannot see, or lists as "to drop") is summarized in the notes at the end of `prisma/schema.prisma`.
 
@@ -1051,8 +1069,10 @@ superuser: that is a deliberate act of a privileged role, as for the audit trigg
 
 ### Concurrency, isolation and deadlocks
 
-- **Supported isolation level: READ COMMITTED**, PostgreSQL's default and the only one the project uses (nothing sets another). The unit and
+- **Supported isolation level: READ COMMITTED**, PostgreSQL's default and the one every **write** of the project uses. The unit and
   Organization checks run at COMMIT and rely on every statement of the check seeing the newest commit; they wait for each other at the gate.
+  **One read-only exception:** the attendance lists read a page and its total in a single `REPEATABLE READ` transaction (a consistent snapshot, no row lock, no write, so none of the unit or Organization
+  checks is involved: [docs/ATTENDANCE.md, section 9](docs/ATTENDANCE.md#9-transactions-and-concurrency)).
 - **REPEATABLE READ is NOT supported, and the database enforces it**: a snapshot cannot contain the commit it waited for, so two transactions
   would both pass (measured: an active Organization was left with no active unit). A REPEATABLE READ transaction that deletes, deactivates or
   moves a unit, or re-activates an Organization, is refused with SQLSTATE `0A000`; changes that need no check (rename, create, activate) are not.
@@ -1106,7 +1126,8 @@ npm test
 `TEST_DATABASE_URL` is always explicit (there is no default) and is refused unless: its database name ends with `_test`; its host is
 local (`ALLOW_REMOTE_TEST_DB=true` overrides this, for a throw-away server only); and it is not the database in `DATABASE_URL` or
 `MIGRATE_DATABASE_URL`. Each test file works in its own PostgreSQL schema, built from `prisma/schema.sql` and dropped afterwards, so files
-run in parallel and nothing outside those schemas is touched. The role needs to create schemas and the `pg_trgm` extension. Without
+run in parallel and nothing outside those schemas is touched. The role needs to create schemas and the `pg_trgm` and `btree_gist` extensions (the harness creates extensions first, under a cross-process lock, because
+parallel `CREATE EXTENSION IF NOT EXISTS` calls race on a database that lacks one). Without
 the variable, or without a reachable database, the integration tests **fail with instructions**; they are never skipped silently.
 Credentials are never printed.
 
@@ -1183,6 +1204,13 @@ diagnostics. PostgreSQL 18 is not tested and not claimed.
 | Phase 5: the audit trail of attendance (every event, the denials, atomicity with revoked privileges and failing triggers, the address, no secrets, append-only) | `tests/attendance/attendance-audit…` |
 | Phase 5: who sees which session, end to end (snapshot ∩ current subtree, transfers, moved units, NULL snapshot denied to managers, Organization isolation) | `tests/attendance/attendance-visibility…`, `tests/managers/manager-visibility…`, `tests/employees/employee-transfer-visibility…` |
 | Phase 5: PostgreSQL's own guarantees (the snapshot guard, the cutover to the millisecond, immutability and its maintenance declaration, the column-level privilege, DST and midnight zones, the audit address) | `tests/database/attendance-snapshot-integrity…`, `tests/database/db-roles-script…` |
+| Attendance review: the authorization matrix (every identity x every endpoint, the service called directly, the order of the gates) | `tests/attendance/attendance-authorization-matrix…` |
+| Attendance review: the reads (voided sessions never leak, every list walked against an oracle, manager scope, tenant isolation at route, service and query level, work date and time) | `tests/attendance/attendance-reads…` |
+| Attendance review: corrections rule by rule (every boundary, voided final, the one audit row, atomicity) | `tests/attendance/attendance-corrections-rules…` |
+| Attendance review: real concurrency (check-in, check-out, the accidental check-out against the retry, corrections, a module switched off, lists read while sessions change) with invariants checked after every round | `tests/attendance/attendance-concurrency…` |
+| Attendance review: the rules that need no database (schemas, the 16 h / 8 h policy, the default threshold of exactly 10 s, `presentCheckOut`, the mapping of `23P01`) | `tests/attendance/attendance-rules.unit.test.js` |
+| Attendance review: PostgreSQL's non-overlap rule `Attendance_no_overlap` (owner role and application role, the exempt rows, the statement the service uses, what the API answers) | `tests/database/attendance-no-overlap…` |
+| the files and what each covers, for all of attendance | [docs/ATTENDANCE.md, section 14](docs/ATTENDANCE.md#14-test-coverage) |
 
 ## Endpoints
 
@@ -1227,10 +1255,12 @@ All routes except the public ones below require `Authorization: Bearer <token>`.
 | POST, DELETE | /api/organizations/:id/modules/:code/exception | SUPER_ADMIN | Grant / revoke an exception `{ reason }` (entitles while the subscription is active and has a plan, never activates) |
 | GET | /api/subscription | ADMIN (own Organization) | What an ADMIN may read about their own plan and modules (read only; SUPER_ADMIN, MANAGER, EMPLOYEE: 403) |
 | POST | /api/attendance/check-in | MANAGER, EMPLOYEE | Start a work session, recorded with the employee's Organization, unit and zone (SUPER_ADMIN and ADMIN: 403; `403 MODULE_NOT_AVAILABLE` without the module; see [Phase 5](#attendance-rules-historical-snapshots-and-audit-integrity-phase-5)) |
-| POST | /api/attendance/check-out | MANAGER, EMPLOYEE | End the open session; an accidental one (<= the threshold) is voided, the answer says `voided` (SUPER_ADMIN and ADMIN: 403) |
-| GET | /api/attendance/me | MANAGER, EMPLOYEE (SUPER_ADMIN and ADMIN: 403) | Own records, filters `from, to` (YYYY-MM-DD), `includeVoided` (EMPLOYEE only) |
-| GET | /api/attendance | ADMIN (own Organization; `includeVoided`), MANAGER (own sessions and their EMPLOYEES' in their subtree); SUPER_ADMIN 403 | Team records, filters `from, to, userId` (`organizationId` must equal your own) |
-| PATCH | /api/attendance/:id | ADMIN (own Organization) | Correct a session's check-out, with a mandatory reason (audited); never a voided session; contract in [Phase 5](#correction-patch-apiattendanceid) |
+| POST | /api/attendance/check-out | MANAGER, EMPLOYEE | End the open session; an accidental one (<= the threshold) is voided, the answer says `voided`: the session plus `voided: false`; for a voided one an EMPLOYEE gets the session plus `voided: true`, `voidedAt`, `voidReason`, a MANAGER **only `{ "voided": true }`** (SUPER_ADMIN and ADMIN: 403) |
+| GET | /api/attendance/me | MANAGER, EMPLOYEE (SUPER_ADMIN and ADMIN: 403) | Own records, newest check-in first (`checkInAt` desc, `id` desc; page and total from one snapshot), filters `from, to` (YYYY-MM-DD), `includeVoided` (EMPLOYEE only) |
+| GET | /api/attendance | ADMIN (own Organization; `includeVoided`), MANAGER (own sessions and their EMPLOYEES' in their subtree); SUPER_ADMIN 403 | Team records, same order and snapshot, filters `from, to, userId` (`organizationId` must equal your own) |
+| PATCH | /api/attendance/:id | ADMIN (own Organization) | Correct a session's check-out, with a mandatory reason (audited); never a voided session; contract in [Phase 5](#correction-patch-apiattendanceid); a correction that overlaps the next session is `400 INVALID_ATTENDANCE_INTERVAL` |
+
+The complete attendance reference (rules, lifecycle, every error code, the contract changes) is [docs/ATTENDANCE.md](docs/ATTENDANCE.md).
 
 While an Organization is in setup every route except `GET /api/auth/me`, `POST /api/auth/logout`, `PATCH /api/users/<own id>`, `GET /api/org-units/tree` and `POST /api/org-units` answers `403 ORGANIZATION_SETUP_REQUIRED`.
 
@@ -1271,6 +1301,8 @@ While an Organization is in setup every route except `GET /api/auth/me`, `POST /
     -> one **non-voided** session per user per work date for every new row; the old duplicates are exempt, not deleted. With
     `UNIQUE INDEX "Attendance_one_void_per_workdate" ON "Attendance"("userId", "workDate") WHERE "voidedAt" IS NOT NULL` (at most one voided session per user and day) it makes one accidental retry possible and no more.
   - `UNIQUE INDEX "OrganizationModuleException_one_active"` (one non-revoked exception per Organization and module).
+  - `EXCLUDE USING gist ("userId" WITH =, tsrange("checkInAt", COALESCE("checkOutAt", 'infinity'), '[)') WITH &&) WHERE ("voidedAt" IS NULL AND NOT "legacyMultiSessionExempt")` (`Attendance_no_overlap`, extension
+    `btree_gist`) -> the sessions of one user that count never overlap; an open session runs to infinity, back to back is allowed (SQLSTATE `23P01`).
   - `CHECK ("checkOutAt" IS NULL OR "checkOutAt" >= "checkInAt")`, and `CHECK` that an auto-closed session has a check-out.
   - The case-insensitive organization-unit name indexes, the `pg_trgm` GIN indexes for the user search, the append-only
     trigger of `AuditLog`, the SQL function `hr_work_date`, the composite same-organization foreign keys, the role/organization
@@ -1310,7 +1342,9 @@ While an Organization is in setup every route except `GET /api/auth/me`, `POST /
 - **Attendance:** one session per user per work date: after a check-out, a second check-in the same day is refused (409
   `ALREADY_RECORDED_FOR_DATE`, with the date; an open session is `ALREADY_CHECKED_IN`). No second check-in while one is open, no check-out without check-in, race conditions covered
   by the partial unique index and a conditional update (check-in is one `INSERT`, check-out one `UPDATE … RETURNING`),
-  timestamps from the database clock, `workDate` in the company time zone, date filters validated (real calendar dates, `from <= to`).
+  timestamps from the database clock, `workDate` in the company time zone, date filters validated (real calendar dates, `from <= to`). The sessions of one user never overlap (`Attendance_no_overlap`, so a session
+  that crosses midnight cannot be run into by the next one, and a correction cannot stretch one into the next), and an accidental check-out is voided once per work date (the retry). The edge cases of the whole
+  area are in [docs/ATTENDANCE.md](docs/ATTENDANCE.md).
 
 ## Security measures
 
@@ -1327,7 +1361,7 @@ password hashes never selected in responses, internal errors never leaked (singl
 - Timestamps are stored as UTC in `timestamp without time zone` columns (a move to `timestamptz` is a separate, deliberate migration that was not combined with the clock fix). `workDate` follows the business time zone of the installation (`SystemConfiguration.businessTimeZone`); there is one time zone per installation.
 - **Historical time zone.** The 28 sessions that existed before Phase 1 carry `timeZoneSnapshot = 'UTC'`. *Historical UTC is strongly supported by the available source code, configuration, and data evidence, but cannot be conclusively proven for every historical record.* The evidence: the first versions of the attendance service computed the work date with `startOfUtcDay()` (explicit UTC, not the server's zone: the development server's zone is `Asia/Damascus`); the later database function defaults to `COMPANY_TIMEZONE = UTC`, which the installation's `.env` also states, unchanged since before the last 24 sessions were written; and every stored `workDate` is the UTC date of its check-in. What it cannot show: the process environment at the moment of each write is not recorded, and these values cannot tell UTC from a zone between UTC+0 and UTC+3 (no check-in fell between 21:00 and 23:59 UTC). The migration therefore verifies only *consistency with UTC*. No historical value was recalculated or rewritten, and none will be without an explicit decision.
 - **The business zone is changed by the owner, with one statement.** Nothing in the database stops a privileged role (the owner, a superuser) from disabling a trigger, truncating `SystemConfiguration` or changing the zone: that is a deliberate act of the privileged role, like dropping the audit trigger, and visible in the database log. The application role cannot do any of it. Sessions written before a change keep their zone and are final.
-- **READ COMMITTED is required** by the Organization triggers (see "Concurrency, isolation and deadlocks"). REPEATABLE READ is refused by the database; SERIALIZABLE is unsupported. There is no automatic retry of a deadlock victim: it is answered as a retryable 409.
+- **READ COMMITTED is required** by the Organization triggers (see "Concurrency, isolation and deadlocks"). REPEATABLE READ is refused by the database for the writes that need those checks (the read-only attendance list snapshot is the one place that uses it); SERIALIZABLE is unsupported. There is no automatic retry of a deadlock victim: it is answered as a retryable 409.
 - The forgotten-session rules are the audit's example numbers (16 h / 8 h), not a company policy: confirm them (and whether night shifts or per-unit hours are needed). Only the check-out can be corrected; correcting a check-in or reopening a session is not implemented (the automatic closures are audited since Phase 5).
 - **"An active user belongs to an active unit" is kept by the services, not by a database constraint.** Before the deactivation correction the foreign key (`ON DELETE RESTRICT`) made "delete the unit" and "put a user into it" mutually exclusive; a deactivation has no such guard in PostgreSQL. The two services take paired row locks (see "What happens to the people of a deactivated unit"), measured: 119 of 120 concurrent rounds broke the rule before the locks, 0 of 120 after. A privileged operator's direct `UPDATE "OrgUnit" SET "isActive" = false` (or a future code path that does not take the lock) is **not** covered. A deferred constraint trigger on `"User"` and `"OrgUnit"`, in the style of the Organization checks, would make it a database guarantee: not done, because it is a schema change and the services already close every path of this API.
 - **Former employees and the Organization page.** `GET /api/org-units/:id` still reports `_count.users` as ALL users, former employees included, and the frontend's Organization page disables its Delete button when that count is above zero. The API deactivates a unit that has only former employees; the page will not offer it until `_count.users` counts active users only (a one-line change that alters a returned number, so it is not made without a decision) or the page changes. A manager's users list can show a former employee whose unit is deactivated: its id no longer resolves (`GET /api/org-units/:id` is 404); listing deactivated units is a later phase.
@@ -1345,6 +1379,13 @@ password hashes never selected in responses, internal errors never leaked (singl
   `GET /api/attendance/me` is `403` for an ADMIN and a SUPER_ADMIN; a manager's team attendance no longer contains other managers' sessions; a manager sees every other manager's account information and may activate or deactivate
   the employees of their subtree; every attendance route is `403 MODULE_NOT_AVAILABLE` for an Organization without the module; the check-out response has `voided`. **The frontend and the Postman collection were not
   updated**: the SUPER_ADMIN screens that list units or employees, and the "first unit" field of the organization dialog, will fail against this backend and need a follow-up.
+- **API compatibility notes (attendance review).** A MANAGER whose check-out is voided now receives only `{ "voided": true }` (no session id or times; an EMPLOYEE still gets the session plus `voided`, `voidedAt`, `voidReason`);
+  attendance lists are ordered by `checkInAt` desc then `id` desc and their `meta.total` comes from the same snapshot as the page; a correction that overlaps the next session is `400 INVALID_ATTENDANCE_INTERVAL` even when
+  a race created the overlap, and any other exclusion violation is `409 CONFLICT`. **The frontend and the Postman collection were not changed**: the screens that read the check-out answer must branch on `voided` before reading
+  any other field. Details: [docs/ATTENDANCE.md, section 12](docs/ATTENDANCE.md#12-api-contract-changes-that-affect-the-future-frontend).
+- **Attendance limits worth knowing** (full list in [docs/ATTENDANCE.md, section 13](docs/ATTENDANCE.md#13-known-limitations)): session times are the database's transaction-start clock (a check-out that waited for a lock records
+  the instant it started); the application role can `INSERT` a session, so the database cannot refuse a back-dated check-in written outside the service; no database trigger demands an audit row (the service transaction does);
+  the owner role can still `TRUNCATE` `AuditLog`; a manager's team list judges the employee by their *current* role; ADMIN recovery is deferred.
 - **A NUL byte in a text field still answers `500`** (PostgreSQL text cannot hold it): a Phase 7 finding of severity Low, unchanged; the tests that describe the right behaviour (`400`) are marked `todo`.
 - **Open decisions of Phase 10** (no temporary-password generation for ADMIN recovery, the readings I1 to I6, the 1 to 60 second range of the threshold, the shape of the ADMIN-management API) are listed with the one-line change
   that would flip each in [docs/PHASE-10-AUTHORIZATION-AND-DATABASE.md](docs/PHASE-10-AUTHORIZATION-AND-DATABASE.md#open-decisions).

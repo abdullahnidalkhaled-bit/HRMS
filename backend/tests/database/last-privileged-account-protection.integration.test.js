@@ -28,7 +28,7 @@ describe("the last active ADMIN of an Organization and the last active SUPER_ADM
     rt = h.runtimeClient("rt");
   });
   after(() => h.stop());
-  beforeEach(() => h.exec(`TRUNCATE "AuditLog", "Attendance", "User", "OrgUnit", "Organization" CASCADE`));
+  beforeEach(() => h.truncateTables(`"AuditLog", "Attendance", "User", "OrgUnit", "Organization"`));
 
   // Fixtures come from the harness's own privileged client. An Organization with `admins` active ADMINs (and one unit).
   async function organization(admins = 1) {
@@ -249,7 +249,7 @@ describe("the last active ADMIN of an Organization and the last active SUPER_ADM
 
     test("FREE-RUNNING: the last two SUPER_ADMINs, repeatedly: never zero", async () => {
       for (let round = 0; round < 6; round += 1) {
-        await h.exec(`TRUNCATE "User" CASCADE`);
+        await h.truncateTables(`"User"`);
         const [a, b] = await supers(2);
         const together = meeting(2);
         const remove = (client, userId) =>

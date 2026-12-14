@@ -24,7 +24,7 @@ describe("the unit hierarchy cannot contain a cycle (database)", () => {
     rt = h.runtimeClient("tree-rt");
   });
   after(() => h.stop());
-  beforeEach(() => h.exec(`TRUNCATE "AuditLog", "Attendance", "User", "OrgUnit", "Organization" CASCADE`));
+  beforeEach(() => h.truncateTables(`"AuditLog", "Attendance", "User", "OrgUnit", "Organization"`));
 
   // root > child > grandchild, and a sibling of root; one Organization.
   async function tree() {

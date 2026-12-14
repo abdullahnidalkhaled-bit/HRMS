@@ -24,7 +24,7 @@ describe("manager assignment history (database)", () => {
     rt = h.runtimeClient("history-rt");
   });
   after(() => h.stop());
-  beforeEach(() => h.exec(`TRUNCATE "AuditLog", "Attendance", "User", "OrgUnit", "Organization" CASCADE`));
+  beforeEach(() => h.truncateTables(`"AuditLog", "Attendance", "User", "OrgUnit", "Organization"`));
 
   // An Organization with three units, and its first ADMIN (so that nothing else interferes).
   async function world() {
